@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Run pnpm for viewer/ (KAN-43): the local pnpm if installed, otherwise the official Node image.
 # The container runs as the current user so node_modules/ and dist/ stay owned by you; corepack
 # and the pnpm store are cached in ~/.cache/drone-scan/node. PORT (if set) is the dev/preview

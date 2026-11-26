@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from "vitest";
-import { FloorMap, quantileSorted } from "../src/floor";
+import { FloorMap, estimateLevels, quantileSorted } from "../src/floor";
 import { CABINET, ROOM, roomPositions } from "./room";
 
 describe("quantileSorted", () => {
@@ -8,6 +8,34 @@ describe("quantileSorted", () => {
     expect(quantileSorted([0, 10], 0.5)).toBe(5);
     expect(quantileSorted([1, 2, 3], 0)).toBe(1);
     expect(quantileSorted([1, 2, 3], 1)).toBe(3);
+  });
+});
+
+describe("estimateLevels", () => {
+  it("finds floor and ceiling despite floaters far outside the room", () => {
+    /** Given a room plus 20 % floaters up to ±150 units, When levels are estimated, Then floor and ceiling are the room planes. */
+    const room = roomPositions(5000);
+    const floaters = Float32Array.from({ length: room.length / 3 / 5 }, (_, i) => Math.sin(i * 12.9898) * 150);
+    const ys = Float32Array.from([...Array.from({ length: room.length / 3 }, (_, i) => room[3 * i + 1] as number), ...floaters]);
+    const levels = estimateLevels(ys)!;
+    expect(levels.floorY).toBeCloseTo(0, 0);
+    expect(levels.ceilingY).toBeCloseTo(ROOM.height, 0);
+  });
+
+  it("takes the lower plane as floor even if the ceiling is denser", () => {
+    const ys = Float32Array.from([...Array(300).fill(0), ...Array(600).fill(3), ...Array.from({ length: 300 }, (_, i) => (i / 300) * 3)]);
+    expect(estimateLevels(ys)).toMatchObject({ floorY: expect.closeTo(0, 1), ceilingY: expect.closeTo(3, 1) });
+  });
+
+  it("does not take the flank of the floor peak for the ceiling", () => {
+    /** Given a floor peak with a long tail below it (as in kurz.mp4), When estimated, Then the weaker ceiling peak above wins. */
+    const tail = Array.from({ length: 3000 }, (_, i) => -3 * (i / 3000) ** 2); // dense near 0, thinning to -3
+    const ys = Float32Array.from([...Array(4000).fill(0), ...tail, ...Array(1200).fill(2.5), ...Array.from({ length: 600 }, (_, i) => (i / 600) * 2.5)]);
+    expect(estimateLevels(ys)).toMatchObject({ floorY: expect.closeTo(0, 0), ceilingY: expect.closeTo(2.5, 0) });
+  });
+
+  it("returns null for a single plane", () => {
+    expect(estimateLevels(new Float32Array(500))).toBeNull();
   });
 });
 
