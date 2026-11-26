@@ -28,6 +28,14 @@ export interface FloorMapOptions {
   readonly obstacleMinDensity: number;
   /** Largest floor step (fraction of the room height) the walker climbs. */
   readonly maxStepRatio: number;
+  /** Fewer splat centres than this: no map (too little to tell floor from ceiling). */
+  readonly minPoints: number;
+  /** Lower-half points a cell needs for a local floor. */
+  readonly minFloorPoints: number;
+  /** Percentile (0..1) of a cell's lower-half points used as its local floor. */
+  readonly cellFloorPercentile: number;
+  /** Body-band points a cell needs at least to count as an obstacle. */
+  readonly minObstaclePoints: number;
 }
 
 export const DEFAULT_FLOOR_OPTIONS: FloorMapOptions = {
@@ -41,6 +49,10 @@ export const DEFAULT_FLOOR_OPTIONS: FloorMapOptions = {
   obstacleShare: 0.3,
   obstacleMinDensity: 0.2,
   maxStepRatio: 0.15,
+  minPoints: 100,
+  minFloorPoints: 3,
+  cellFloorPercentile: 0.09,
+  minObstaclePoints: 3,
 };
 
 /** Value at quantile q (0..1) of an already sorted array. */
@@ -102,7 +114,7 @@ export class FloorMap {
     options: FloorMapOptions = DEFAULT_FLOOR_OPTIONS,
   ): FloorMap | null {
     const count = Math.floor(positions.length / 3);
-    if (count < 100) return null;
+    if (count < options.minPoints) return null;
     const xs = new Float32Array(count);
     const ys = new Float32Array(count);
     const zs = new Float32Array(count);
@@ -146,10 +158,9 @@ export class FloorMap {
     }
     const cellFloor = new Float32Array(nx * nz).fill(Number.NaN);
     buckets.forEach((bucket, c) => {
-      if (bucket.length < 3) return;
+      if (bucket.length < options.minFloorPoints) return;
       bucket.sort((a, b) => a - b);
-      // a cell whose lowest points float far above the floor has no floor (table top, sill)
-      cellFloor[c] = Math.max(floorY, quantileSorted(bucket, options.floorPercentile * 3));
+      cellFloor[c] = Math.max(floorY, quantileSorted(bucket, options.cellFloorPercentile));
     });
 
     // Pass 2: points in the body band above the local (or global) floor -> obstacles. Walls and
@@ -166,7 +177,7 @@ export class FloorMap {
       if (rel >= options.bodyBandLow && rel <= options.bodyBandHigh) band[c] = (band[c] as number) + 1;
     }
     const nonEmpty = Float32Array.from([...total].filter((n) => n > 0)).sort();
-    const minBand = Math.max(3, options.obstacleMinDensity * quantileSorted(nonEmpty, 0.5));
+    const minBand = Math.max(options.minObstaclePoints, options.obstacleMinDensity * quantileSorted(nonEmpty, 0.5));
     const obstacle = new Uint8Array(nx * nz);
     band.forEach((n, c) => {
       obstacle[c] = n >= minBand && n >= options.obstacleShare * (total[c] as number) ? 1 : 0;
@@ -200,27 +211,39 @@ export class FloorMap {
     return c < 0 || this.obstacle[c] === 1;
   }
 
+  /** Whether the cell at (x, z) has its own floor points (not just the global floor). */
+  hasFloor(x: number, z: number): boolean {
+    const c = this.cell(x, z);
+    return c >= 0 && !Number.isNaN(this.cellFloor[c] as number);
+  }
+
   /**
-   * Whether the walker may move from (fromX, fromZ) to (toX, toZ): the target must lie inside
-   * the scene, must not be an obstacle (unless the walker already stands in one, so it can get
-   * out) and must not be a floor step higher than `maxStep`.
+   * Whether the walker may make one short step (at most half a cell, see `walk`) from
+   * (fromX, fromZ) to (toX, toZ): the target must lie inside the scene, must not be an obstacle
+   * (a walker standing in one can only step out of it) and must not be a floor step higher
+   * than `maxStep`.
    */
   canMove(fromX: number, fromZ: number, toX: number, toZ: number): boolean {
     const target = this.floorAt(toX, toZ);
     if (target === null) return false;
-    if (this.isObstacle(toX, toZ) && !this.isObstacle(fromX, fromZ)) return false;
+    if (this.isObstacle(toX, toZ)) return false;
     const current = this.floorAt(fromX, fromZ);
     return current === null || target - current <= this.maxStep;
   }
 
-  /** The free cell centre closest to (x, z), e.g. to place the walker when switching modes. */
+  /**
+   * The free spot closest to (x, z), e.g. to place the walker when switching modes. Only cells
+   * with their own floor points count, so the walker does not land in an empty corner of the
+   * bounding box (outside an L-shaped flat).
+   */
   nearestFree(x: number, z: number): { x: number; z: number } | null {
-    if (!this.isObstacle(x, z)) return { x, z };
+    if (!this.isObstacle(x, z) && this.hasFloor(x, z)) return { x, z };
     let best: { x: number; z: number } | null = null;
     let bestDist = Infinity;
     for (let iz = 0; iz < this.nz; iz++) {
       for (let ix = 0; ix < this.nx; ix++) {
-        if (this.obstacle[iz * this.nx + ix] === 1) continue;
+        const c = iz * this.nx + ix;
+        if (this.obstacle[c] === 1 || Number.isNaN(this.cellFloor[c] as number)) continue;
         const cx = this.minX + (ix + 0.5) * this.cellSize;
         const cz = this.minZ + (iz + 0.5) * this.cellSize;
         const d = (cx - x) ** 2 + (cz - z) ** 2;

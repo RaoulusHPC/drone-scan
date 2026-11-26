@@ -38,8 +38,7 @@ export function horizontalAxes(yaw: number): { fx: number; fz: number; rx: numbe
 
 /**
  * Moves `forward`/`strafe` scene units in the horizontal plane. With a floor map the walker
- * keeps eye height above the local floor; a blocked move is retried along x and z alone so the
- * walker slides along walls instead of sticking to them.
+ * keeps eye height above the local floor and stops at walls and furniture (sliding along them).
  */
 export function walk(
   state: WalkState,
@@ -52,6 +51,19 @@ export function walk(
   const dz = fz * forward + rz * strafe;
   if (dx === 0 && dz === 0) return state;
   if (!floor) return { ...state, x: state.x + dx, z: state.z + dz };
+  // sub-steps of at most half a cell, so a fast move cannot jump over a thin wall
+  const steps = Math.max(1, Math.ceil(Math.hypot(dx, dz) / (floor.cellSize / 2)));
+  let current = state;
+  for (let i = 0; i < steps; i++) {
+    const next = step(current, dx / steps, dz / steps, floor);
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+/** One short step; a blocked step is retried along x and z alone (sliding along walls). */
+function step(state: WalkState, dx: number, dz: number, floor: FloorMap): WalkState {
   const candidates: [number, number][] = [
     [state.x + dx, state.z + dz],
     [state.x + dx, state.z],

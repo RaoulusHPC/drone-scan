@@ -16,6 +16,13 @@ const KEY_SPEED = 0.5;
 /** Two-finger/wheel movement: a drag over the full screen height moves this many room heights. */
 const DRAG_DISTANCE = 1.5;
 const WHEEL_STEP = 0.0015;
+/** Start view in orbit mode: camera offset from the scene centre, in units (up, back). */
+const ORBIT_START_UP = 0.3;
+const ORBIT_START_BACK = 1.2;
+/** Orbit target distance ahead of the walker when switching back to orbit, in units. */
+const ORBIT_TARGET_AHEAD = 0.8;
+/** Near/far clipping planes as fractions/multiples of the unit. */
+const CLIP_RATIO = 200;
 
 export interface SceneFrame {
   /** Characteristic size (room height, or bounding box height without a floor map). */
@@ -61,12 +68,13 @@ export class ViewerControls {
   setScene(frame: SceneFrame): void {
     this.frame = frame;
     const { center, unit } = frame;
-    this.camera.near = unit / 200;
-    this.camera.far = unit * 200;
+    this.camera.near = unit / CLIP_RATIO;
+    this.camera.far = unit * CLIP_RATIO;
     this.camera.updateProjectionMatrix();
     this.orbit.target.copy(center);
-    this.camera.position.copy(center).add(new THREE.Vector3(0, unit * 0.3, unit * 1.2));
+    this.camera.position.copy(center).add(new THREE.Vector3(0, unit * ORBIT_START_UP, unit * ORBIT_START_BACK));
     this.orbit.update();
+    if (this._mode === "walk") this.placeWalkerAtCamera(); // a new scene while walking
   }
 
   setMode(mode: Mode): void {
@@ -76,15 +84,11 @@ export class ViewerControls {
     const frame = this.frame;
     if (mode === "walk") {
       this.orbit.enabled = false;
-      const dir = this.camera.getWorldDirection(new THREE.Vector3());
-      const yaw = Math.atan2(-dir.x, -dir.z);
-      const p = this.camera.position;
-      this.walker = placeWalker(p.x, p.z, yaw, frame?.center.y ?? p.y, frame?.floor ?? null);
-      this.applyWalker();
+      this.placeWalkerAtCamera();
     } else {
       this.orbit.enabled = true;
       const { fx, fz } = horizontalAxes(this.walker.yaw);
-      const d = (frame?.unit ?? 1) * 0.8;
+      const d = (frame?.unit ?? 1) * ORBIT_TARGET_AHEAD;
       this.orbit.target.set(this.camera.position.x + fx * d, this.camera.position.y, this.camera.position.z + fz * d);
       this.orbit.update();
     }
@@ -116,6 +120,15 @@ export class ViewerControls {
   dispose(): void {
     this.abort.abort();
     this.orbit.dispose();
+  }
+
+  /** Puts the walker on the floor below the current camera, looking the same way. */
+  private placeWalkerAtCamera(): void {
+    const dir = this.camera.getWorldDirection(new THREE.Vector3());
+    const yaw = Math.atan2(-dir.x, -dir.z);
+    const p = this.camera.position;
+    this.walker = placeWalker(p.x, p.z, yaw, this.frame?.center.y ?? p.y, this.frame?.floor ?? null);
+    this.applyWalker();
   }
 
   private applyWalker(): void {

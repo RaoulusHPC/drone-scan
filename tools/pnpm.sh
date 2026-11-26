@@ -12,6 +12,11 @@ NODE_IMAGE="${DRONESCAN_NODE_IMAGE:-node:22-bookworm-slim}"
 BIND="${BIND:-127.0.0.1}"
 if [ -n "${SCAN:-}" ]; then
 	# the dev/preview server serves this scan directory under /scan/ (viewer/vite.config.ts)
+	if [ ! -d "$SCAN" ]; then
+		echo "Scan-Ordner '$SCAN' nicht gefunden. Abhilfe: SCAN=workspace/<id> auf einen" \
+			"vorhandenen Scan setzen (mit compress/scene.spz)." >&2
+		exit 10
+	fi
 	SCAN="$(cd "$SCAN" && pwd)"
 	export SCAN
 fi

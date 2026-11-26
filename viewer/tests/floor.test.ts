@@ -12,7 +12,7 @@ describe("quantileSorted", () => {
 });
 
 describe("FloorMap (AC 1: walk mode at eye height with coarse floor collision)", () => {
-  const map = FloorMap.fromPositions(roomPositions()) as FloorMap;
+  const map = FloorMap.fromPositions(roomPositions(20000)) as FloorMap;
 
   it("finds floor, ceiling and an eye height relative to the room height", () => {
     /** Given a synthetic 2.5 m room, When the map is built, Then the eye height is about 1.6 m. */
@@ -37,10 +37,26 @@ describe("FloorMap (AC 1: walk mode at eye height with coarse floor collision)",
     expect(map.canMove(2, 2, 2, -1)).toBe(false);
   });
 
-  it("lets a walker that starts inside an obstacle leave it", () => {
+  it("lets a walker inside an obstacle step out, but not along inside it", () => {
     const inside = { x: CABINET.x0 + 0.02, z: 1 };
     expect(map.isObstacle(inside.x, inside.z)).toBe(true);
-    expect(map.canMove(inside.x, inside.z, 2.5, 1)).toBe(true);
+    expect(map.canMove(inside.x, inside.z, CABINET.x0 - 0.2, 1)).toBe(true);
+    expect(map.canMove(inside.x, inside.z, inside.x, 1.1)).toBe(false);
+  });
+
+  it("places the walker only on cells with floor points", () => {
+    /** Given an L-shaped room (one quarter has no floor), When placed in that quarter, Then the spot has floor points. */
+    const pts = roomPositions(20000);
+    const kept: number[] = [];
+    for (let i = 0; i < pts.length; i += 3) {
+      const [x, y, z] = [pts[i] as number, pts[i + 1] as number, pts[i + 2] as number];
+      if (x < 2 && z < 1.5 && y < 0.1) continue; // no floor in the corner x < 2, z < 1.5
+      kept.push(x, y, z);
+    }
+    const l = FloorMap.fromPositions(Float32Array.from(kept)) as FloorMap;
+    const spot = l.nearestFree(0.5, 0.5) as { x: number; z: number };
+    expect(l.hasFloor(spot.x, spot.z)).toBe(true);
+    expect(spot.x >= 2 || spot.z >= 1.5).toBe(true);
   });
 
   it("finds the nearest free spot", () => {

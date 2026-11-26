@@ -96,5 +96,7 @@ viewer-build: ## Static viewer bundle in viewer/dist/
 viewer-serve: viewer-build ## Serve viewer/dist/ in the LAN (phone measurements, Q-7); SCAN=workspace/<id>
 	BIND=0.0.0.0 PORT=4173 $(PNPM) exec vite preview
 
-viewer-e2e: ## Playwright smoke tests (Chromium; needs `pnpm exec playwright install chromium`)
-	$(PNPM) exec playwright test
+viewer-e2e: ## Playwright smoke tests (Chromium with software WebGL; runs in the Playwright image without local pnpm)
+	@# the node image has no browsers: without a local pnpm use the official Playwright image
+	@if command -v pnpm >/dev/null 2>&1; then $(PNPM) exec playwright test; else \
+		DRONESCAN_NODE_IMAGE=mcr.microsoft.com/playwright:v1.65.1-noble CI=1 $(PNPM) exec playwright test; fi

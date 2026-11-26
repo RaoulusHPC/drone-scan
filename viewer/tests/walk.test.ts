@@ -4,7 +4,7 @@ import { FloorMap } from "../src/floor";
 import { MAX_PITCH, horizontalAxes, look, placeWalker, walk } from "../src/walk";
 import { CABINET, roomPositions } from "./room";
 
-const map = FloorMap.fromPositions(roomPositions()) as FloorMap;
+const map = FloorMap.fromPositions(roomPositions(20000)) as FloorMap;
 
 describe("walk mode", () => {
   it("looks along -z at yaw 0 and has the right vector on +x", () => {
@@ -36,6 +36,14 @@ describe("walk mode", () => {
     const next = walk(s, 0.3, 0, map);
     expect(next.x).toBeLessThan(CABINET.x0);
     expect(next.z).toBeLessThan(s.z);
+  });
+
+  it("does not jump over the cabinet with one long step", () => {
+    /** Given a walker in front of the cabinet, When one step longer than the cabinet is made, Then it stops before it. */
+    const s = { x: CABINET.x0 - 0.2, y: 1.6, z: 1, yaw: -Math.PI / 2, pitch: 0 }; // facing +x
+    const next = walk(s, 1.5, 0, map);
+    expect(next.x).toBeLessThan(CABINET.x0);
+    expect(next.x).toBeGreaterThan(s.x);
   });
 
   it("moves freely without a floor map", () => {

@@ -34,3 +34,8 @@ export function loadFailed(detail: string): string {
     "„compress“ des Scans fertig ist (drone-scan compress --scan <Scan>), und die Seite neu laden."
   );
 }
+
+export const FOREIGN_URL =
+  "Die angegebene Szenen- oder Qualitätsadresse liegt auf einem anderen Server und wird nicht " +
+  "geladen (der Viewer arbeitet offline). Abhilfe: eine relative Adresse verwenden, z. B. " +
+  "?scene=scan/compress/scene.spz, oder die Datei hierher ziehen.";

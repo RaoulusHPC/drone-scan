@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from "vitest";
-import { NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "../src/loading";
-import { DEFAULT_QUALITY, DEFAULT_SCENE, parseParams } from "../src/params";
+import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "../src/loading";
+import { DEFAULT_QUALITY, DEFAULT_SCENE, parseParams, sameOrigin } from "../src/params";
 import { parseQuality, qualityView } from "../src/quality";
 import { hasWebGL2 } from "../src/webgl";
 
@@ -27,29 +27,43 @@ describe("loading indicator and WebGL2 fallback (AC 3)", () => {
   });
 
   it("gives cause and remedy in the messages", () => {
-    for (const text of [WEBGL2_MISSING, NO_SCENE, loadFailed("HTTP 404")]) {
+    for (const text of [WEBGL2_MISSING, NO_SCENE, FOREIGN_URL, loadFailed("HTTP 404")]) {
       expect(text).toMatch(/Abhilfe/);
     }
     expect(loadFailed("HTTP 404")).toContain("HTTP 404");
   });
 });
 
+const BASE = "http://192.168.1.20:4173/viewer/index.html";
+
 describe("URL parameters", () => {
+  it("never loads scene or quality from another host (offline rule)", () => {
+    /** Given ?scene=https://other.example/x.spz, When parsed, Then it is ignored and flagged. */
+    const p = parseParams("?scene=https://other.example/x.spz&quality=//cdn.example/m.json", BASE);
+    expect(p.scene).toBe(DEFAULT_SCENE);
+    expect(p.quality).toBe(DEFAULT_QUALITY);
+    expect(p.foreignUrl).toBe(true);
+    expect(sameOrigin("/scan/a.spz", BASE)).toBe("/scan/a.spz");
+    expect(sameOrigin("http://192.168.1.20:4173/a.spz", BASE)).toBe("http://192.168.1.20:4173/a.spz");
+    expect(sameOrigin("http://192.168.1.20:9999/a.spz", BASE)).toBeNull();
+  });
+
   it("defaults to the scan layout next to the page and orbit mode", () => {
-    expect(parseParams("")).toEqual({
+    expect(parseParams("", BASE)).toEqual({
       scene: DEFAULT_SCENE,
       quality: DEFAULT_QUALITY,
       sceneGiven: false,
       mode: "orbit",
       stats: false,
+      foreignUrl: false,
     });
   });
 
   it("reads scene, quality, mode and stats", () => {
-    const p = parseParams("?scene=a/b.spz&quality=m.json&mode=walk&stats=1");
+    const p = parseParams("?scene=a/b.spz&quality=m.json&mode=walk&stats=1", BASE);
     expect(p).toMatchObject({ scene: "a/b.spz", quality: "m.json", sceneGiven: true, mode: "walk", stats: true });
-    expect(parseParams("?stats=0").stats).toBe(false);
-    expect(parseParams("?stats").stats).toBe(true);
+    expect(parseParams("?stats=0", BASE).stats).toBe(false);
+    expect(parseParams("?stats", BASE).stats).toBe(true);
   });
 });
 

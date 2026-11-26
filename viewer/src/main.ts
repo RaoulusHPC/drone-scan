@@ -7,7 +7,7 @@ import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 import * as THREE from "three";
 import { type SceneFrame, ViewerControls } from "./controls";
 import { FloorMap } from "./floor";
-import { NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
+import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
 import { type Mode, parseParams } from "./params";
 import { parseQuality, qualityView } from "./quality";
 import { FpsMeter } from "./stats";
@@ -15,8 +15,13 @@ import { hasWebGL2 } from "./webgl";
 
 /** Upper bound of splat centres used for the floor map (stride sampling above). */
 const FLOOR_SAMPLES = 300_000;
+/** Render at most at this device pixel ratio (phones report 3; splat cost grows with pixels). */
+const MAX_PIXEL_RATIO = 2;
+const FOV_DEGREES = 65;
+/** Longest frame time used for movement, in s (no jumps after a stalled tab). */
+const MAX_FRAME_SECONDS = 0.1;
 
-const params = parseParams(window.location.search);
+const params = parseParams(window.location.search, window.location.href);
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -189,13 +194,13 @@ function start(): void {
   }
 
   const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO));
   renderer.setSize(window.innerWidth, window.innerHeight);
   ui.app.append(renderer.domElement);
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x101418);
-  const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.01, 1000);
+  const camera = new THREE.PerspectiveCamera(FOV_DEGREES, window.innerWidth / window.innerHeight, 0.01, 1000);
   scene.add(new SparkRenderer({ renderer }));
 
   const controls = new ViewerControls(camera, renderer.domElement, updateModeUi);
@@ -214,7 +219,7 @@ function start(): void {
   let info = "";
   const clock = new THREE.Clock();
   renderer.setAnimationLoop((time) => {
-    controls.update(Math.min(clock.getDelta(), 0.1));
+    controls.update(Math.min(clock.getDelta(), MAX_FRAME_SECONDS));
     renderer.render(scene, camera);
     if (meter) {
       meter.frame(time);
@@ -247,8 +252,8 @@ function start(): void {
     ui.message.hidden = true;
     ui.toolbar.hidden = false;
     document.body.dataset["state"] = "ready";
-    // for automated checks (Playwright) and measurements; numbers only, no scene content
-    Object.assign(window, {
+    // measurement hook (Q-7, Playwright) only with ?stats=1; numbers only, no scene content
+    if (params.stats) Object.assign(window, {
       __viewer: {
         splats: mesh.numSplats,
         loadSeconds: seconds,
@@ -295,6 +300,10 @@ function start(): void {
     if (e.dataTransfer?.files.length) void loadFiles(e.dataTransfer.files);
   });
 
+  if (params.foreignUrl) {
+    showMessage(FOREIGN_URL, true);
+    return;
+  }
   void fetchQuality(params.quality);
   void (async () => {
     const t0 = performance.now();
