@@ -1,0 +1,171 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* System fonts only: the viewer works offline and needs no font CDN (KAN-43). */
+:root {
+  color-scheme: dark;
+  --bg: #101418;
+  --panel: rgb(16 20 24 / 82%);
+  --text: #e8edf2;
+  --muted: #a9b4bf;
+  --accent: #4fa3ff;
+  --green: #2fbf71;
+  --yellow: #f2c230;
+  --red: #e5484d;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  overscroll-behavior: none;
+}
+
+#app,
+#app canvas {
+  position: fixed;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none; /* the viewer handles all touch gestures itself */
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  padding: 1.5rem;
+  text-align: center;
+  background: var(--bg);
+}
+
+.overlay p {
+  max-width: 34rem;
+  line-height: 1.5;
+}
+
+#loading progress {
+  width: min(20rem, 80vw);
+  accent-color: var(--accent);
+}
+
+.button {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid rgb(255 255 255 / 25%);
+  border-radius: 999px;
+  padding: 0.6rem 1.1rem;
+  min-height: 44px; /* touch target */
+  cursor: pointer;
+}
+
+.button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#toolbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem max(0.75rem, env(safe-area-inset-right)) max(0.75rem, env(safe-area-inset-bottom))
+    max(0.75rem, env(safe-area-inset-left));
+  pointer-events: none;
+}
+
+#toolbar > * {
+  pointer-events: auto;
+}
+
+#help {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+  text-shadow: 0 1px 2px #000;
+}
+
+#quality {
+  position: fixed;
+  top: max(0.75rem, env(safe-area-inset-top));
+  left: max(0.75rem, env(safe-area-inset-left));
+  max-width: min(24rem, calc(100vw - 1.5rem));
+  background: var(--panel);
+  border-radius: 0.75rem;
+  padding: 0.5rem 0.9rem;
+  font-size: 0.9rem;
+}
+
+#quality summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 32px;
+}
+
+#quality ul {
+  margin: 0.4rem 0;
+  padding-left: 1.2rem;
+}
+
+#quality ul.flights {
+  list-style: none;
+  padding-left: 0;
+}
+
+#quality ul.flights li {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.lamp {
+  display: inline-block;
+  width: 0.85rem;
+  height: 0.85rem;
+  border-radius: 50%;
+  flex: none;
+  box-shadow: 0 0 6px currentcolor;
+}
+
+.lamp.green {
+  background: var(--green);
+  color: var(--green);
+}
+
+.lamp.yellow {
+  background: var(--yellow);
+  color: var(--yellow);
+}
+
+.lamp.red {
+  background: var(--red);
+  color: var(--red);
+}
+
+#stats {
+  position: fixed;
+  top: max(0.75rem, env(safe-area-inset-top));
+  right: max(0.75rem, env(safe-area-inset-right));
+  margin: 0;
+  padding: 0.4rem 0.6rem;
+  background: var(--panel);
+  border-radius: 0.5rem;
+  font: 0.8rem ui-monospace, monospace;
+}

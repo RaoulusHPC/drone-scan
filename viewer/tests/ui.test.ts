@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { describe, expect, it } from "vitest";
+import { NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "../src/loading";
+import { DEFAULT_QUALITY, DEFAULT_SCENE, parseParams } from "../src/params";
+import { parseQuality, qualityView } from "../src/quality";
+import { hasWebGL2 } from "../src/webgl";
+
+describe("loading indicator and WebGL2 fallback (AC 3)", () => {
+  it("shows percent and size while loading", () => {
+    /** Given 12.3 of 29.1 MB loaded, When the text is built, Then it shows percent and MB in German. */
+    const mb = 1024 * 1024;
+    expect(progressText(12.3 * mb, 29.1 * mb)).toBe("Szene wird geladen … 42 % (12,3 von 29,1 MB)");
+    expect(progressText(2 * mb, null)).toBe("Szene wird geladen … 2,0 MB");
+    expect(progressFraction(5, 10)).toBe(0.5);
+    expect(progressFraction(5, null)).toBeNull();
+    expect(progressFraction(20, 10)).toBe(1);
+  });
+
+  it("detects missing WebGL2", () => {
+    expect(hasWebGL2(() => ({ getContext: () => ({}) }))).toBe(true);
+    expect(hasWebGL2(() => ({ getContext: () => null }))).toBe(false);
+    expect(
+      hasWebGL2(() => {
+        throw new Error("no canvas");
+      }),
+    ).toBe(false);
+  });
+
+  it("gives cause and remedy in the messages", () => {
+    for (const text of [WEBGL2_MISSING, NO_SCENE, loadFailed("HTTP 404")]) {
+      expect(text).toMatch(/Abhilfe/);
+    }
+    expect(loadFailed("HTTP 404")).toContain("HTTP 404");
+  });
+});
+
+describe("URL parameters", () => {
+  it("defaults to the scan layout next to the page and orbit mode", () => {
+    expect(parseParams("")).toEqual({
+      scene: DEFAULT_SCENE,
+      quality: DEFAULT_QUALITY,
+      sceneGiven: false,
+      mode: "orbit",
+      stats: false,
+    });
+  });
+
+  it("reads scene, quality, mode and stats", () => {
+    const p = parseParams("?scene=a/b.spz&quality=m.json&mode=walk&stats=1");
+    expect(p).toMatchObject({ scene: "a/b.spz", quality: "m.json", sceneGiven: true, mode: "walk", stats: true });
+    expect(parseParams("?stats=0").stats).toBe(false);
+    expect(parseParams("?stats").stats).toBe(true);
+  });
+});
+
+describe("quality ampel ([PM] AC: KAN-34 report as traffic light with hints)", () => {
+  const manifest = {
+    stage: "ingest",
+    metrics: {
+      quality: {
+        overall: "gelb",
+        flights: { f01: "grün", f02: "gelb" },
+        hints: ["Langsamer bewegen.", "Licht einschalten."],
+      },
+    },
+  };
+
+  it("reads metrics.quality from ingest/manifest.json", () => {
+    /** Given an ingest manifest with a yellow scan, When parsed, Then light, flights and hints are shown. */
+    const view = qualityView(parseQuality(manifest)!);
+    expect(view.light).toBe("gelb");
+    expect(view.cssClass).toBe("yellow");
+    expect(view.title).toBe("Aufnahmequalität eingeschränkt");
+    expect(view.flights.map((f) => f.label)).toEqual(["Flug f01: grün", "Flug f02: gelb"]);
+    expect(view.hints).toEqual(["Langsamer bewegen.", "Licht einschalten."]);
+  });
+
+  it("lists no flights for a single flight and no hints when green", () => {
+    const view = qualityView({ overall: "grün", flights: { f01: "grün" }, hints: ["x"] });
+    expect(view.flights).toEqual([]);
+    expect(view.hints).toEqual([]);
+    expect(view.cssClass).toBe("green");
+  });
+
+  it("returns null without a valid report", () => {
+    expect(parseQuality(null)).toBeNull();
+    expect(parseQuality({ metrics: {} })).toBeNull();
+    expect(parseQuality({ metrics: { quality: { overall: "blau" } } })).toBeNull();
+    expect(parseQuality({ metrics: { quality: { overall: "rot" } } })).toEqual({ overall: "rot", flights: {}, hints: [] });
+  });
+});
