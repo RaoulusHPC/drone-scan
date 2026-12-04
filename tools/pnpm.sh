@@ -8,7 +8,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VIEWER="$ROOT/viewer"
-NODE_IMAGE="${DRONESCAN_NODE_IMAGE:-node:22-bookworm-slim}"
+# pinned in the Makefile (NODE_IMAGE); the same digest serves as default for direct calls
+NODE_IMAGE="${DRONESCAN_NODE_IMAGE:-node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb}"
 
 BIND="${BIND:-127.0.0.1}"
 if [ -n "${SCAN:-}" ]; then

@@ -22,8 +22,16 @@ export interface FloorMapOptions {
   readonly heightFenceSteps: number;
   /** A second peak must be this many times denser than the valley before it ... */
   readonly peakProminence: number;
-  /** ... and hold at least this share of the strongest peak's density. */
+  /** ... and hold at least this share of the strongest peak's density ... */
   readonly minPeakShare: number;
+  /** ... and lie at least this share of the inner height span (percentiles [q, 1 - q]) away from it. */
+  readonly minPeakSeparation: number;
+  readonly separationPercentile: number;
+  /** Final histogram range: y percentiles [q, 1 - q], after all fences failed. */
+  readonly lastRangePercentile: number;
+  /** The room must be at least this share of the footprint span high (rejects a low plane such as a
+   *  sofa seat as ceiling; a table top over a small room still passes, that limit is documented). */
+  readonly minHeightToSpan: number;
   readonly heightBins: number;
   /** A density peak ends where the density drops below this share of its maximum. */
   readonly floorPeakDrop: number;
@@ -61,6 +69,10 @@ export const DEFAULT_FLOOR_OPTIONS: FloorMapOptions = {
   heightFenceSteps: 4,
   peakProminence: 1.5,
   minPeakShare: 0.05,
+  minPeakSeparation: 0.05,
+  separationPercentile: 0.1,
+  lastRangePercentile: 0.01,
+  minHeightToSpan: 0.08,
   heightBins: 400,
   floorPeakDrop: 0.25,
   floorBand: 0.05,
@@ -109,10 +121,17 @@ export function estimateLevels(
   const q1 = quantileSorted(sorted, 0.25);
   const q3 = quantileSorted(sorted, 0.75);
   const iqr = q3 - q1;
+  const ranges: [number, number][] = [];
   for (let i = 0, k = options.heightFence; i < options.heightFenceSteps; i++, k *= 2) {
-    const lo = Math.max(sorted[0] as number, q1 - k * iqr);
-    const hi = Math.min(sorted[sorted.length - 1] as number, q3 + k * iqr);
-    const levels = twoPeaks(ys, lo, hi, options);
+    ranges.push([Math.max(sorted[0] as number, q1 - k * iqr), Math.min(sorted[sorted.length - 1] as number, q3 + k * iqr)]);
+  }
+  // last resort independent of the IQR, which is mere floor noise if most splats are floor
+  ranges.push([quantileSorted(sorted, options.lastRangePercentile), quantileSorted(sorted, 1 - options.lastRangePercentile)]);
+  const minSeparation =
+    options.minPeakSeparation *
+    (quantileSorted(sorted, 1 - options.separationPercentile) - quantileSorted(sorted, options.separationPercentile));
+  for (const [lo, hi] of ranges) {
+    const levels = twoPeaks(ys, lo, hi, minSeparation, options);
     if (levels) return levels;
   }
   return null;
@@ -122,6 +141,7 @@ function twoPeaks(
   ys: Float32Array,
   lo: number,
   hi: number,
+  minSeparation: number,
   options: FloorMapOptions,
 ): { floorY: number; ceilingY: number } | null {
   if (!(hi > lo)) return null;
@@ -164,7 +184,8 @@ function twoPeaks(
   const second = candidates.reduce((a, b) => (at(b) > at(a) ? b : a));
   const floorY = lo + (Math.min(first, second) + 0.5) * width;
   const ceilingY = lo + (Math.max(first, second) + 0.5) * width;
-  return { floorY, ceilingY };
+  // two peaks within the noise band of one plane are no room
+  return ceilingY - floorY >= minSeparation ? { floorY, ceilingY } : null;
 }
 
 export class FloorMap {
@@ -238,6 +259,7 @@ export class FloorMap {
     const q = options.footprintPercentile;
     const [x0, x1] = [quantileSorted(sx, q), quantileSorted(sx, 1 - q)];
     const [z0, z1] = [quantileSorted(sz, q), quantileSorted(sz, 1 - q)];
+    if (height < options.minHeightToSpan * Math.max(x1 - x0, z1 - z0)) return null;
     const margin = options.footprintMargin * Math.max(x1 - x0, z1 - z0);
     const minX = x0 - margin;
     const maxX = x1 + margin;

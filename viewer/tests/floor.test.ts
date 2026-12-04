@@ -34,12 +34,24 @@ describe("estimateLevels", () => {
     expect(estimateLevels(ys)).toMatchObject({ floorY: expect.closeTo(0, 0), ceilingY: expect.closeTo(2.5, 0) });
   });
 
+  it("finds the ceiling when most splats are floor", () => {
+    /** Given 80 % noisy floor, 10 % ceiling, 10 % walls, When estimated, Then the IQR-independent last range finds both. */
+    const r = (i: number): number => Math.sin(i * 78.233) * 0.02;
+    const ys = Float32Array.from([
+      ...Array.from({ length: 8000 }, (_, i) => r(i)),
+      ...Array(1000).fill(2.5),
+      ...Array.from({ length: 1000 }, (_, i) => (i / 1000) * 2.5),
+    ]);
+    expect(estimateLevels(ys)).toMatchObject({ floorY: expect.closeTo(0, 0), ceilingY: expect.closeTo(2.5, 0) });
+  });
+
   it("returns null for a single plane", () => {
     expect(estimateLevels(new Float32Array(500))).toBeNull();
   });
 });
 
 describe("FloorMap (AC 1: walk mode at eye height with coarse floor collision)", () => {
+  // dense enough that every 8 cm cell has its own floor points (needed by nearestFree)
   const map = FloorMap.fromPositions(roomPositions(20000)) as FloorMap;
 
   it("finds floor, ceiling and an eye height relative to the room height", () => {
@@ -92,6 +104,16 @@ describe("FloorMap (AC 1: walk mode at eye height with coarse floor collision)",
     const spot = map.nearestFree(4, 1) as { x: number; z: number };
     expect(map.isObstacle(spot.x, spot.z)).toBe(false);
     expect(Math.hypot(spot.x - 4, spot.z - 1)).toBeLessThan(1.5);
+  });
+
+  it("rejects a low plane as ceiling (room too low for its footprint)", () => {
+    /** Given a 5 m wide scene without ceiling but with a full-width 0.3 m plane, When mapped, Then there is no map. */
+    const pts: number[] = [];
+    for (let i = 0; i < 20000; i++) {
+      const [x, z] = [(i * 0.6180339) % 5, (i * 0.4142136) % 4];
+      pts.push(x, 0, z, x, 0.3, z);
+    }
+    expect(FloorMap.fromPositions(Float32Array.from(pts))).toBeNull();
   });
 
   it("returns null for too few points or a flat scene", () => {
