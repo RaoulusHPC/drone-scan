@@ -40,6 +40,7 @@ from dronescan.capture.scan import (
     SCAN_FILE,
     FlightMeta,
     ScanError,
+    ScanInfo,
     ScanMeta,
     add_flight,
     create_scan,
@@ -60,7 +61,13 @@ from dronescan.server.queue import (
     StageName,
     stage_command,
 )
-from dronescan.server.scans import ScanStatus, disk_usage, purge_trash, scan_status
+from dronescan.server.scans import (
+    ScanStatus,
+    disk_usage,
+    purge_trash,
+    remove_trash,
+    scan_status,
+)
 from dronescan.server.source_notice import SourceNotice, build_notice
 from dronescan.server.store import DB_NAME, FINAL, Job, JobEvent, JobStore
 from dronescan.server.uploads import (
@@ -136,6 +143,13 @@ class ScanSummary(BaseModel):
 class ScanUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=NAME_MAX)
     notes: str | None = Field(default=None, max_length=NOTES_MAX)
+
+    @field_validator("name")
+    @classmethod
+    def _not_blank(cls, name: str | None) -> str | None:
+        if name is not None and not name.strip():
+            raise ValueError("Der Name darf nicht nur aus Leerzeichen bestehen")
+        return name
 
 
 class StageResult(BaseModel):
@@ -315,8 +329,10 @@ def create_app(
     def summary(path: Path, meta: ScanMeta, latest_job: Job | None) -> ScanSummary:
         try:
             info = load_info(path)
-        except ScanError as exc:
-            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+        except ScanError:
+            # Keep the scan visible (it can still be renamed, which rewrites info.yaml, or deleted).
+            log.warning("scan_info_unreadable")
+            info = ScanInfo()
         return ScanSummary(
             id=meta.id,
             name=display_name(meta, info),
@@ -342,7 +358,7 @@ def create_app(
                 continue  # also skips scans being deleted (.deleted-*)
             try:
                 scans.append(summary(path, load_scan(path), latest.get(path.name)))
-            except (ScanError, ApiError):
+            except ScanError:
                 log.warning("scan_unreadable")
         return sorted(scans, key=lambda scan: (scan.created, scan.id), reverse=True)
 
@@ -370,8 +386,8 @@ def create_app(
         meta = read_scan(scan_id)
         try:
             update_info(path, body.name, body.notes)
-        except ScanError as exc:
-            raise ApiError(422, "server.invalid_request", str(exc)) from exc
+        except ScanError as exc:  # unreadable or deleted meanwhile (body checked by the model)
+            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
         return summary(path, meta, latest_job(scan_id))
 
     @app.delete(f"{API_PREFIX}/scans/{{scan_id}}", status_code=204, tags=["scans"])
@@ -385,7 +401,11 @@ def create_app(
             trash = queue.delete_scan(scan_id)
         except JobStateError as exc:
             raise ApiError(409, exc.code) from exc
-        shutil.rmtree(trash, ignore_errors=True)  # leftovers: purge_trash at the next start
+        except (ScanError, FileNotFoundError) as exc:  # a parallel DELETE was faster
+            raise ApiError(404, "server.scan_not_found") from exc
+        except OSError as exc:
+            raise ApiError(500, "server.scan_delete_failed") from exc
+        remove_trash(trash)  # leftovers: purge_trash at the next start
         return Response(status_code=204)
 
     @app.get(f"{API_PREFIX}/scans/{{scan_id}}/flights", tags=["flights"])
@@ -538,7 +558,10 @@ def create_app(
                 return JSONResponse(status_.model_dump(mode="json"), status_code=202)
             try:
                 video = part.dir / name
-                part.data.rename(video)
+                try:
+                    part.data.rename(video)
+                except FileNotFoundError as exc:  # scan deleted during the upload
+                    raise ApiError(404, "server.scan_not_found") from exc
                 flight = await import_flight(target_dir, video, profile)
             except BaseException:
                 await run_in_threadpool(part.discard)  # invalid video: resuming cannot help

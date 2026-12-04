@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import time
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -24,8 +26,10 @@ from dronescan.capture.scan import (
     SCAN_FILE,
     FlightMeta,
     ScanError,
+    add_flight,
     load_info,
     load_scan,
+    scan_lock,
     update_info,
 )
 from dronescan.common.stage import MANIFEST_NAME
@@ -349,3 +353,81 @@ def test_delete_with_a_foreign_origin_is_refused(client: TestClient, workspace: 
 
     assert response.status_code == 403
     assert (workspace / scan_id).is_dir()
+
+
+def test_delete_waits_for_a_running_import_and_later_imports_fail(
+    client: TestClient, workspace: Path, tmp_path: Path
+) -> None:
+    """Given a scan whose scan lock is held (a flight import or rename in progress)
+    When it is deleted meanwhile
+    Then the deletion waits until the lock is released, then removes the scan; an import or
+    edit arriving afterwards fails with a ScanError and recreates nothing.
+    """
+    scan_id = new_scan(client, workspace)
+    scan = workspace / scan_id
+    answers: list[int] = []
+    with scan_lock(scan):
+        deleter = threading.Thread(
+            target=lambda: answers.append(client.delete(f"/api/scans/{scan_id}").status_code)
+        )
+        deleter.start()
+        time.sleep(0.3)
+        assert (scan / SCAN_FILE).is_file()  # still waiting for the import
+    deleter.join(timeout=10)
+
+    assert answers == [204]
+    assert not scan.exists()
+    video = tmp_path / "flug.mp4"
+    video.write_bytes(b"x")
+    with pytest.raises(ScanError):  # before the lock ("nicht lesbar") or inside ("gelöscht")
+        add_flight(scan, video)
+    with pytest.raises(ScanError, match="gelöscht"):
+        update_info(scan, notes="spät")
+    assert not scan.exists()
+
+
+def test_second_delete_of_the_same_scan_is_404(client: TestClient, workspace: Path) -> None:
+    """Given a deleted scan
+    When it is deleted again
+    Then the answer is 404 server.scan_not_found, not a server error."""
+    scan_id = new_scan(client, workspace)
+    assert client.delete(f"/api/scans/{scan_id}").status_code == 204
+
+    response = client.delete(f"/api/scans/{scan_id}")
+
+    assert response.status_code == 404
+    assert response.json()["code"] == "server.scan_not_found"
+
+
+def test_scan_with_unreadable_info_stays_listed_and_repairable(
+    client: TestClient, workspace: Path
+) -> None:
+    """Given a scan with a broken info.yaml
+    When the list is requested and the scan is renamed
+    Then it is listed with its original name, and PATCH reports capture.scan_invalid."""
+    scan_id = new_scan(client, workspace)
+    (workspace / scan_id / INFO_FILE).write_text("notes: [")
+
+    assert scans_by_id(client)[scan_id]["name"] == "Testraum"
+    response = client.patch(f"/api/scans/{scan_id}", json={"notes": "x"})
+    assert response.status_code == 422
+    assert response.json()["code"] == "capture.scan_invalid"
+    assert client.delete(f"/api/scans/{scan_id}").status_code == 204
+
+
+def test_deleting_a_symlinked_scan_removes_only_the_link(
+    client: TestClient, workspace: Path, tmp_path: Path
+) -> None:
+    """Given a scan directory that is a symlink to a folder outside the workspace
+    When the scan is deleted
+    Then the link is gone, no trash stays behind and the target is untouched."""
+    scan_id = new_scan(client, workspace)
+    outside = tmp_path / "elsewhere"
+    (workspace / scan_id).rename(outside)
+    (workspace / scan_id).symlink_to(outside, target_is_directory=True)
+
+    assert client.delete(f"/api/scans/{scan_id}").status_code == 204
+
+    assert not (workspace / scan_id).is_symlink()
+    assert list(workspace.glob(f"{TRASH_PREFIX}*")) == []
+    assert (outside / SCAN_FILE).is_file()

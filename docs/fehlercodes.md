@@ -57,6 +57,7 @@ Quelle ist `src/dronescan/common/error_catalog.yaml`; die Tabelle wird daraus er
 | `server.job_interrupted` | 1 | Der Server wurde beendet, während der Job lief. | Abhilfe: Job fortsetzen (POST /api/jobs/{id}/resume); fertige Stufen werden übersprungen. |
 | `server.job_not_cancellable` | 1 | Der Job ist bereits beendet und kann nicht mehr abgebrochen werden. | Abhilfe: nichts zu tun; zum Fortsetzen POST /api/jobs/{id}/resume verwenden. |
 | `server.job_not_resumable` | 1 | Nur fehlgeschlagene, abgebrochene oder unterbrochene Jobs lassen sich fortsetzen. | Abhilfe: den Job abwarten bzw. für einen erfolgreichen Scan einen neuen Job starten. |
+| `server.scan_delete_failed` | 1 | Der Scan konnte nicht gelöscht werden (fehlende Schreibrechte oder Ordner in Benutzung). | Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, Schreibrechte im Workspace prüfen und erneut löschen. |
 | `server.stage_crashed` | 1 | Der Prozess einer Stufe endete, ohne ein Manifest zu schreiben (z. B. vom System beendet). | Abhilfe: Job fortsetzen (POST /api/jobs/{id}/resume); tritt es wieder auf, das Job-Log `<scan>/jobs/<job-id>.log` an das Entwicklungsteam geben. |
 | `server.upload_disk_full` | 1 | Auf dem Server ist nicht genug Speicherplatz für das ganze Video frei. | Abhilfe: alte Scans oder Dateien im Workspace löschen und den Upload fortsetzen. |
 | `server.upload_failed` | 1 | Das Video konnte nicht gespeichert werden (Verbindung abgebrochen oder Speicher voll). | Abhilfe: freien Speicherplatz prüfen und den Upload wiederholen. |

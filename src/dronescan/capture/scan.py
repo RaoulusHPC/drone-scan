@@ -30,6 +30,7 @@ from dronescan.capture.probe import ProbeError, VideoMeta, probe_video
 
 SCAN_FILE = "scan.yaml"
 INFO_FILE = "info.yaml"
+# Schema limits of info.yaml (like the field patterns), not tuning values: no profile setting.
 NAME_MAX = 200
 NOTES_MAX = 4000
 LOCK_FILE = ".scan.lock"
@@ -88,9 +89,18 @@ def _write_yaml(path: Path, model: BaseModel) -> None:
 
 
 @contextlib.contextmanager
-def _scan_lock(scan_dir: Path) -> Iterator[None]:
-    """Serialise read-modify-write of scan.yaml between concurrent imports."""
-    with (scan_dir / LOCK_FILE).open("a") as handle:
+def scan_lock(scan_dir: Path) -> Iterator[None]:
+    """Serialise read-modify-write of scan.yaml between imports, edits and deletion.
+
+    Holders must re-read ``scan.yaml`` inside: the scan may have been deleted while waiting.
+    """
+    try:
+        handle = (scan_dir / LOCK_FILE).open("a")
+    except FileNotFoundError as exc:
+        raise ScanError(
+            f"Scan '{scan_dir.name}' gibt es nicht mehr (gelöscht). Abhilfe: Scan neu anlegen."
+        ) from exc
+    with handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield
@@ -160,7 +170,8 @@ def update_info(scan_dir: Path, name: str | None = None, notes: str | None = Non
     """Rename the scan and/or replace its notes; the id (directory name) stays the same."""
     if name is not None and not name.strip():
         raise ScanError("Der Name ist leer. Abhilfe: einen Namen wie 'Haus Muster EG' eingeben.")
-    with _scan_lock(scan_dir):
+    with scan_lock(scan_dir):
+        load_scan(scan_dir)  # deleted while waiting for the lock?
         info = load_info(scan_dir)
         update: dict[str, str] = {}
         if name is not None:
@@ -213,8 +224,9 @@ def add_flight(
         raise ScanError(str(exc)) from exc
 
     scan_flights = scan_dir / "flights"
-    with _scan_lock(scan_dir):
-        # Reload under the lock so flights added by parallel imports are kept.
+    with scan_lock(scan_dir):
+        # Reload under the lock so flights added by parallel imports are kept; a scan deleted
+        # meanwhile fails here (deletion renames the directory under this lock).
         meta = load_scan(scan_dir)
         created_flights_dir = not scan_flights.exists()
         flight_dir: Path | None = None

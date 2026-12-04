@@ -65,13 +65,20 @@ def move_to_trash(workspace: Path, scan_id: str) -> Path:
     return trash
 
 
+def remove_trash(trash: Path) -> None:
+    """Remove a renamed scan; a scan directory that was a symlink only loses the link."""
+    if trash.is_symlink():
+        trash.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(trash, ignore_errors=True)
+
+
 def purge_trash(workspace: Path) -> int:
     """Remove directories of deletions a crash cut off; returns the count."""
     removed = 0
     for entry in workspace.glob(f"{TRASH_PREFIX}*"):
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry, ignore_errors=True)
-            removed += 1
+        remove_trash(entry)
+        removed += 1
     if removed:
         log.info("deleted_scans_purged", count=removed)
     return removed

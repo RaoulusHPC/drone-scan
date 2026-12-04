@@ -36,7 +36,7 @@ from typing import IO, Literal
 
 import structlog
 
-from dronescan.capture.scan import SCAN_FILE
+from dronescan.capture.scan import SCAN_FILE, scan_lock
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, ServerSettings, load_settings
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
@@ -178,7 +178,9 @@ class JobQueue:
         with self._lock:
             if self.active_job(scan_id) is not None:
                 raise JobStateError("server.job_conflict")
-            trash = move_to_trash(self.workspace, scan_id)
+            # The scan lock waits for a running flight import (upload) and edits of info.yaml.
+            with scan_lock(self.workspace / scan_id):
+                trash = move_to_trash(self.workspace, scan_id)
             self.store.delete_jobs(scan_id)
         log.info("scan_deleted")  # no id: ids are slugs of names
         return trash

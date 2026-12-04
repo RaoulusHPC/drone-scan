@@ -434,6 +434,12 @@ codes:
     cause: Der Server wurde beendet, während der Job lief.
     hints:
       - "Abhilfe: Job fortsetzen (POST /api/jobs/{id}/resume); fertige Stufen werden übersprungen."
+  - id: server.scan_delete_failed
+    exit_code: 1
+    scope: server
+    cause: Der Scan konnte nicht gelöscht werden (fehlende Schreibrechte oder Ordner in Benutzung).
+    hints:
+      - "Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, Schreibrechte im Workspace prüfen und erneut löschen."
   - id: server.stage_crashed
     exit_code: 1
     scope: server
