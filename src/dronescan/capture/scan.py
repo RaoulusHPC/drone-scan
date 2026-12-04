@@ -3,6 +3,9 @@
 
 ``workspace/<scan_id>/scan.yaml`` lists the flights; each flight video is copied to
 ``flights/<flight_id>/video.<ext>``. ``scan.yaml`` is written atomically.
+
+Name changes and notes (KAN-55) go to ``info.yaml`` next to it: ``scan.yaml`` is an input of
+``ingest`` and ``sfm``, so editing it would invalidate their cached results.
 """
 
 from __future__ import annotations
@@ -26,6 +29,10 @@ from dronescan.capture.camera import CameraProfile
 from dronescan.capture.probe import ProbeError, VideoMeta, probe_video
 
 SCAN_FILE = "scan.yaml"
+INFO_FILE = "info.yaml"
+# Schema limits of info.yaml (like the field patterns), not tuning values: no profile setting.
+NAME_MAX = 200
+NOTES_MAX = 4000
 LOCK_FILE = ".scan.lock"
 _HASH_CHUNK = 1024 * 1024
 _MAX_ID_TRIES = 1000
@@ -50,30 +57,50 @@ class ScanMeta(BaseModel):
     flights: list[FlightMeta] = Field(default_factory=list)
 
 
+class ScanInfo(BaseModel):
+    """Labels editable after creation; no stage reads them."""
+
+    name: str | None = Field(default=None, max_length=NAME_MAX, description="None: as created.")
+    notes: str = Field(default="", max_length=NOTES_MAX)
+
+
 def slugify(name: str) -> str:
     ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-")
 
 
 def _write_scan(scan_dir: Path, meta: ScanMeta) -> None:
+    _write_yaml(scan_dir / SCAN_FILE, meta)
+
+
+def _write_yaml(path: Path, model: BaseModel) -> None:
     text = yaml.safe_dump(
-        meta.model_dump(mode="json"), sort_keys=False, allow_unicode=True, default_flow_style=False
+        model.model_dump(mode="json"), sort_keys=False, allow_unicode=True, default_flow_style=False
     )
-    fd, tmp = tempfile.mkstemp(dir=scan_dir, prefix=".scan-", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".scan-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         os.chmod(tmp, 0o644)
-        os.replace(tmp, scan_dir / SCAN_FILE)
+        os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
 @contextlib.contextmanager
-def _scan_lock(scan_dir: Path) -> Iterator[None]:
-    """Serialise read-modify-write of scan.yaml between concurrent imports."""
-    with (scan_dir / LOCK_FILE).open("a") as handle:
+def scan_lock(scan_dir: Path) -> Iterator[None]:
+    """Serialise read-modify-write of scan.yaml between imports, edits and deletion.
+
+    Holders must re-read ``scan.yaml`` inside: the scan may have been deleted while waiting.
+    """
+    try:
+        handle = (scan_dir / LOCK_FILE).open("a")
+    except FileNotFoundError as exc:
+        raise ScanError(
+            f"Scan '{scan_dir.name}' gibt es nicht mehr (gelöscht). Abhilfe: Scan neu anlegen."
+        ) from exc
+    with handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield
@@ -125,6 +152,47 @@ def load_scan(scan_dir: Path) -> ScanMeta:
         ) from exc
 
 
+def load_info(scan_dir: Path) -> ScanInfo:
+    """Labels of the scan; defaults if ``info.yaml`` does not exist yet."""
+    path = scan_dir / INFO_FILE
+    if not path.exists():
+        return ScanInfo()
+    try:
+        return ScanInfo.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+    except (OSError, yaml.YAMLError, ValidationError) as exc:
+        raise ScanError(
+            f"{INFO_FILE} in '{scan_dir.name}' ist nicht lesbar. Abhilfe: Datei löschen (Name "
+            "und Notizen gehen verloren) oder reparieren."
+        ) from exc
+
+
+def update_info(scan_dir: Path, name: str | None = None, notes: str | None = None) -> ScanInfo:
+    """Rename the scan and/or replace its notes; the id (directory name) stays the same."""
+    if name is not None and not name.strip():
+        raise ScanError("Der Name ist leer. Abhilfe: einen Namen wie 'Haus Muster EG' eingeben.")
+    with scan_lock(scan_dir):
+        load_scan(scan_dir)  # deleted while waiting for the lock?
+        info = load_info(scan_dir)
+        update: dict[str, str] = {}
+        if name is not None:
+            update["name"] = name.strip()
+        if notes is not None:
+            update["notes"] = notes.strip()
+        try:
+            info = ScanInfo.model_validate({**info.model_dump(), **update})
+        except ValidationError as exc:
+            raise ScanError(
+                f"Name (höchstens {NAME_MAX} Zeichen) oder Notizen (höchstens {NOTES_MAX} "
+                "Zeichen) sind zu lang. Abhilfe: kürzen."
+            ) from exc
+        _write_yaml(scan_dir / INFO_FILE, info)
+    return info
+
+
+def display_name(meta: ScanMeta, info: ScanInfo) -> str:
+    return info.name or meta.name
+
+
 def flight_video(scan_dir: Path, flight: FlightMeta) -> Path:
     """Path of the imported video (``flights/<id>/video.<ext>``); may not exist."""
     flight_dir = scan_dir / "flights" / flight.id
@@ -156,8 +224,9 @@ def add_flight(
         raise ScanError(str(exc)) from exc
 
     scan_flights = scan_dir / "flights"
-    with _scan_lock(scan_dir):
-        # Reload under the lock so flights added by parallel imports are kept.
+    with scan_lock(scan_dir):
+        # Reload under the lock so flights added by parallel imports are kept; a scan deleted
+        # meanwhile fails here (deletion renames the directory under this lock).
         meta = load_scan(scan_dir)
         created_flights_dir = not scan_flights.exists()
         flight_dir: Path | None = None

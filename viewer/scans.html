@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#101418" />
+    <meta name="description" content="Alle Scans mit Status, Datum und Speicherbedarf verwalten" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <title>drone-scan Scans</title>
+  </head>
+  <body class="upload-page scans-page" data-state="loading">
+    <main>
+      <h1>Scans</h1>
+      <p class="actions"><a class="button primary" href="./upload.html">Neuer Scan / Video hochladen</a></p>
+
+      <div id="scans-error" role="alert" hidden>
+        <p id="scans-error-text"></p>
+        <ul id="scans-error-hints"></ul>
+      </div>
+
+      <p id="scans-loading" role="status">Scans werden geladen …</p>
+      <p id="scans-empty" hidden>Noch keine Scans. Lege mit „Neuer Scan / Video hochladen“ den ersten an.</p>
+      <ul id="scan-list" aria-label="Scans"></ul>
+      <p id="scans-total"></p>
+
+      <p class="back"><a href="./">Zur Begehung</a></p>
+
+      <footer id="about">
+        <p id="about-license">drone-scan steht unter der GNU Affero General Public License, Version 3 oder neuer (AGPL-3.0-or-later).</p>
+        <p id="about-version"></p>
+        <p><a id="source-link" href="https://github.com/RaoulusHPC/drone-scan" rel="noopener noreferrer">Quellcode ansehen</a></p>
+      </footer>
+    </main>
+
+    <dialog id="delete-dialog" aria-labelledby="delete-title">
+      <form method="dialog">
+        <h2 id="delete-title">Scan löschen?</h2>
+        <p id="delete-text"></p>
+        <p>Videos, Zwischenstände und die Begehung werden endgültig entfernt. Das lässt sich nicht rückgängig machen.</p>
+        <div class="actions">
+          <button id="delete-cancel" type="submit" value="cancel" class="button" autofocus>Abbrechen</button>
+          <button id="delete-confirm" type="submit" value="delete" class="button danger">Endgültig löschen</button>
+        </div>
+      </form>
+    </dialog>
+
+    <noscript>Für die Scan-Übersicht wird JavaScript benötigt. Abhilfe: JavaScript im Browser aktivieren.</noscript>
+    <script type="module" src="./src/scans.ts"></script>
+  </body>
+</html>

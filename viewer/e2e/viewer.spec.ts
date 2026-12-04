@@ -45,6 +45,7 @@ test("offers the file picker when no scene exists", async ({ page }) => {
   await expect(page.locator("#message-text")).toContainText("Keine Szene gefunden");
   await expect(page.locator("#file-picker")).toBeVisible();
   await expect(page.locator("#upload-link")).toHaveAttribute("href", "./upload.html");
+  await expect(page.locator("#scans-link")).toHaveAttribute("href", "./scans.html");
 });
 
 test("explains a missing WebGL2 (AC 3)", async ({ page }) => {
