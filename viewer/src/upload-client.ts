@@ -139,21 +139,30 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
   const statusUrl = `${scanPath}/uploads/${encodeURIComponent(uploadId)}`;
   const chunkUrl = `${scanPath}/flights?filename=${encodeURIComponent(file.name)}`;
 
+  /** The flight once the upload is complete (its final answer may have been lost). */
+  let finished: Flight | null = null;
   /** Stored offset on the server; 0 if it does not know the upload (or cannot answer now). */
   const serverOffset = async (): Promise<number> => {
     try {
       const response = await http(statusUrl, { signal: signal ?? null });
       if (!response.ok) return 0;
-      const status = (await response.json()) as { offset: number; total: number };
-      return status.total === file.size ? status.offset : 0;
-    } catch (err) {
+      const status = (await response.json()) as { offset: number; total: number; flight?: Flight | null };
+      if (status.total !== file.size) return 0;
+      finished = status.flight ?? null;
+      return status.offset;
+    } catch {
       if (signal?.aborted) throw new UploadPaused();
-      void err;
       return 0;
     }
   };
+  const done = (flight: Flight): Flight => {
+    store.removeItem(key);
+    options.onProgress?.({ sent: file.size, total: file.size });
+    return flight;
+  };
 
   let offset = stored ? await serverOffset() : 0;
+  if (finished) return done(finished);
   if (offset > 0) options.onResume?.(offset);
   options.onProgress?.({ sent: offset, total: file.size });
   let failures = 0;
@@ -179,11 +188,7 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
       failure = new UploadError(CONNECTION_LOST, null, [], true);
     }
 
-    if (response?.status === 201) {
-      store.removeItem(key);
-      options.onProgress?.({ sent: file.size, total: file.size });
-      return (await response.json()) as Flight;
-    }
+    if (response?.status === 201) return done((await response.json()) as Flight);
     if (response?.status === 202) {
       offset = ((await response.json()) as { offset: number }).offset;
       failures = 0;
@@ -195,12 +200,15 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
       const error = await apiError(response);
       if (error.code === "server.upload_offset_mismatch") {
         offset = header !== null && /^\d+$/.test(header) ? Number(header) : await serverOffset();
+        if (finished) return done(finished);
         options.onProgress?.({ sent: offset, total: file.size });
         continue;
       }
       throw error;
     }
     if (response) failure = await apiError(response);
+    // the server discarded the invalid video: a new attempt must start from scratch
+    if (failure?.code === "capture.scan_invalid") store.removeItem(key);
     if (!failure?.retryable) throw failure ?? new UploadError(CONNECTION_LOST, null, [], true);
     if (failures >= delays.length) throw failure;
     const delay = delays[failures] ?? 0;
@@ -209,6 +217,7 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
     await sleep(delay, signal);
     if (signal?.aborted) throw new UploadPaused();
     offset = await serverOffset(); // bytes of the failed chunk may have been stored
+    if (finished) return done(finished);
     options.onProgress?.({ sent: offset, total: file.size });
   }
 }

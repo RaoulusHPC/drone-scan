@@ -212,6 +212,41 @@ describe("chunked upload (AC 1)", () => {
     });
   });
 
+  it("takes the flight from the status when the final answer got lost", async () => {
+    /** Given a server that stores the flight but whose 201 never arrives,
+     *  When the client retries, Then it learns the flight from the status and sends nothing again. */
+    const server = new FakeUploadServer();
+    server.loseFinalAnswer = true;
+    const store = new MemoryStore();
+
+    const flight = await uploadFlight({
+      scanId: "wohnung-eg",
+      file: video(15),
+      fetch: fetchFor(server),
+      store,
+      chunkBytes: 10,
+      sleep: noSleep,
+    });
+
+    expect(flight.id).toBe("f01");
+    expect(server.flights).toHaveLength(1);
+    expect(server.chunkLog).toEqual(["0-9/15", "10-14/15"]);
+    expect(store.items.size).toBe(0);
+  });
+
+  it("forgets the upload when the server refuses the video as invalid", async () => {
+    /** Given a finished upload the server rejects (no video), When the error arrives,
+     *  Then the stored id is removed so a new attempt does not try to resume. */
+    const invalid: typeof fetch = async () =>
+      new Response(JSON.stringify({ code: "capture.scan_invalid", cause: "Kein Video.", hints: [] }), { status: 422 });
+    const store = new MemoryStore();
+
+    await expect(uploadFlight({ scanId: "s", file: video(5), fetch: invalid, store })).rejects.toMatchObject({
+      code: "capture.scan_invalid",
+    });
+    expect(store.items.size).toBe(0);
+  });
+
   it("refuses an empty file before contacting the server", async () => {
     const run = uploadFlight({ scanId: "s", file: video(0), fetch: fetchFor(new FakeUploadServer()), store: new MemoryStore() });
     await expect(run).rejects.toThrow(/leer.*Abhilfe/);

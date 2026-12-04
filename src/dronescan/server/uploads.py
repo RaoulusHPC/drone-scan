@@ -5,7 +5,9 @@ The flight upload (``POST /api/scans/{id}/flights``) takes either the whole vide
 body or, with the headers ``Upload-Id`` and ``Content-Range: bytes <first>-<last>/<total>``, one
 chunk of it. Chunks are appended to ``<scan>/.uploads/part-<upload_id>/data``; the client asks
 ``GET …/uploads/{upload_id}`` for the stored offset after an interruption. Bytes received before a
-connection drop are kept: they are a correct prefix of the chunk.
+connection drop are kept: they are a correct prefix of the chunk. A completed upload leaves
+``done-<upload_id>.json`` with the flight, so a client whose final answer was lost learns the
+result instead of uploading the video a second time.
 """
 
 from __future__ import annotations
@@ -20,6 +22,8 @@ import structlog
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
+
+from dronescan.capture.scan import FlightMeta
 
 UPLOAD_DIR = ".uploads"
 PART_PREFIX = "part-"
@@ -36,6 +40,14 @@ class UploadStatus(BaseModel):
     filename: str
     offset: int = Field(ge=0, description="Bytes stored so far.")
     total: int = Field(gt=0, description="Size of the whole video in bytes.")
+    flight: FlightMeta | None = Field(
+        default=None, description="Set once the upload is complete (offset == total)."
+    )
+
+
+class _Done(BaseModel):
+    total: int
+    flight: FlightMeta
 
 
 class _PartMeta(BaseModel):
@@ -85,6 +97,7 @@ class PartialUpload:
         self.dir = uploads_dir / f"{PART_PREFIX}{upload_id}"
         self.data = self.dir / "data"
         self._meta = self.dir / "upload.json"
+        self._done = uploads_dir / f"done-{upload_id}.json"
 
     def meta(self) -> _PartMeta | None:
         try:
@@ -98,7 +111,27 @@ class PartialUpload:
         except FileNotFoundError:
             return 0
 
+    def finished(self) -> _Done | None:
+        try:
+            return _Done.model_validate_json(self._done.read_text(encoding="utf-8"))
+        except (OSError, ValidationError):
+            return None
+
+    def finish(self, total: int, flight: FlightMeta) -> None:
+        """Remember the result (for a lost final answer) and remove the partial data."""
+        self._done.write_text(_Done(total=total, flight=flight).model_dump_json(), "utf-8")
+        self.discard()
+
     def status(self) -> UploadStatus | None:
+        done = self.finished()
+        if done is not None:
+            return UploadStatus(
+                upload_id=self.upload_id,
+                filename=done.flight.source_name,
+                offset=done.total,
+                total=done.total,
+                flight=done.flight,
+            )
         meta = self.meta()
         if meta is None:
             return None
@@ -114,6 +147,11 @@ class PartialUpload:
 
     def discard(self) -> None:
         shutil.rmtree(self.dir, ignore_errors=True)
+
+    def forget(self) -> None:
+        """Remove partial data and the result marker (DELETE)."""
+        self.discard()
+        self._done.unlink(missing_ok=True)
 
 
 def check_chunk(

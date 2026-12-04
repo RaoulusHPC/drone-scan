@@ -40,6 +40,9 @@ interface Part {
 /** Server state; ``failNext`` lets a test drop chunk requests or keep only a prefix. */
 export class FakeUploadServer {
   readonly parts = new Map<string, Part>();
+  readonly done = new Map<string, { flight: FakeFlight; total: number }>();
+  /** Per upcoming final chunk: true stores the flight but loses the 201 answer. */
+  loseFinalAnswer = false;
   readonly flights: FakeFlight[] = [];
   readonly scans = [{ id: "wohnung-eg", name: "Wohnung EG", created: "2026-12-04T10:00:00Z", flights: 0 }];
   readonly chunkLog: string[] = [];
@@ -62,6 +65,11 @@ export class FakeUploadServer {
     const upload = path.match(/^\/api\/scans\/([^/]+)\/uploads\/([^/]+)$/);
     if (upload) {
       const id = decodeURIComponent(upload[2] ?? "");
+      const finished = this.done.get(id);
+      if (finished && req.method === "GET") {
+        const { flight, total } = finished;
+        return ok({ upload_id: id, filename: flight.source_name, offset: total, total, flight });
+      }
       const part = this.parts.get(id);
       if (!part) return error(404, "server.upload_not_found");
       if (req.method === "DELETE") {
@@ -113,6 +121,11 @@ export class FakeUploadServer {
       added: "2026-12-04T12:00:00Z",
     };
     this.flights.push(flight);
+    this.done.set(id, { flight, total });
+    if (this.loseFinalAnswer) {
+      this.loseFinalAnswer = false;
+      return "network-error";
+    }
     return { status: 201, headers: {}, json: flight };
   }
 }

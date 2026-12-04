@@ -413,6 +413,17 @@ def create_app(
         except ScanError as exc:
             raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
 
+    @asynccontextmanager
+    async def upload_lock(key: str) -> AsyncIterator[None]:
+        """One request per upload at a time; the entry goes once nobody holds or awaits it."""
+        lock = upload_locks.setdefault(key, anyio.Lock())
+        try:
+            async with lock:
+                yield
+        finally:
+            if not lock.locked() and lock.statistics().tasks_waiting == 0:
+                upload_locks.pop(key, None)
+
     async def upload_chunk(
         request: Request,
         target_dir: Path,
@@ -432,8 +443,10 @@ def create_app(
                 "Content-Range: bytes <erstes>-<letztes>/<gesamt>.",
             )
         part = PartialUpload(target_dir / UPLOAD_DIR, upload_id)
-        key = f"{target_dir.name}/{upload_id}"
-        async with upload_locks.setdefault(key, anyio.Lock()):
+        async with upload_lock(f"{target_dir.name}/{upload_id}"):
+            done = await run_in_threadpool(part.finished)
+            if done is not None and (done.total, done.flight.source_name) == (chunk.total, name):
+                return done.flight  # repeated last chunk: the first answer got lost
             try:
                 await run_in_threadpool(check_chunk, part, chunk, name, camera, limit)
                 offset = await receive_chunk(request, part, chunk)
@@ -447,24 +460,26 @@ def create_app(
                 status_ = UploadStatus(
                     upload_id=upload_id, filename=name, offset=offset, total=chunk.total
                 )
-                return JSONResponse(status_.model_dump(), status_code=202)
-            upload_locks.pop(key, None)
+                return JSONResponse(status_.model_dump(mode="json"), status_code=202)
             try:
                 video = part.dir / name
                 part.data.rename(video)
-                return await import_flight(target_dir, video, profile)
-            finally:
-                await run_in_threadpool(part.discard)
+                flight = await import_flight(target_dir, video, profile)
+            except BaseException:
+                await run_in_threadpool(part.discard)  # invalid video: resuming cannot help
+                raise
+            await run_in_threadpool(part.finish, chunk.total, flight)
+            return flight
 
     def partial_upload(scan_id: str, upload_id: str) -> PartialUpload:
-        part = PartialUpload(scan_dir(scan_id) / UPLOAD_DIR, upload_id)
-        if not UPLOAD_ID.fullmatch(upload_id) or part.meta() is None:
+        if not UPLOAD_ID.fullmatch(upload_id):
             raise ApiError(404, "server.upload_not_found")
-        return part
+        return PartialUpload(scan_dir(scan_id) / UPLOAD_DIR, upload_id)
 
     @app.get(f"{API_PREFIX}/scans/{{scan_id}}/uploads/{{upload_id}}", tags=["flights"])
     def upload_status(scan_id: str, upload_id: str) -> UploadStatus:
-        """Stored offset of a chunked upload: the next chunk starts there."""
+        """Stored offset of a chunked upload: the next chunk starts there. A completed upload
+        reports offset == total and its flight (until it is purged as stale)."""
         status_ = partial_upload(scan_id, upload_id).status()
         if status_ is None:
             raise ApiError(404, "server.upload_not_found")
@@ -476,9 +491,10 @@ def create_app(
     async def discard_upload(scan_id: str, upload_id: str) -> Response:
         """Discard a partial upload (stale ones are also removed at server start)."""
         part = partial_upload(scan_id, upload_id)
-        async with upload_locks.setdefault(f"{scan_id}/{upload_id}", anyio.Lock()):
-            await run_in_threadpool(part.discard)
-        upload_locks.pop(f"{scan_id}/{upload_id}", None)
+        async with upload_lock(f"{scan_id}/{upload_id}"):
+            if part.status() is None:
+                raise ApiError(404, "server.upload_not_found")
+            await run_in_threadpool(part.forget)
         return Response(status_code=204)
 
     # --- results -----------------------------------------------------------------------

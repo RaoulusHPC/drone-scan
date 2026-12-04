@@ -95,6 +95,7 @@ def test_chunked_upload_registers_the_flight_with_metadata(
         "filename": "flug1.mp4",
         "offset": cuts[1],
         "total": size,
+        "flight": None,
     }
     flight = answers[2].json()
     assert flight["id"] == "f01" and flight["source_name"] == "flug1.mp4"
@@ -102,9 +103,57 @@ def test_chunked_upload_registers_the_flight_with_metadata(
     assert [f["id"] for f in listed] == ["f01"]
     assert listed[0]["width"] > 0 and listed[0]["fps"] > 0 and listed[0]["duration_s"] > 0
     assert listed[0]["sha256"] == flight["sha256"]
-    assert parts(workspace, scan_id) == []
-    status = client.get(f"/api/scans/{scan_id}/uploads/{UPLOAD_ID}")
-    assert status.status_code == 404 and status.json()["code"] == "server.upload_not_found"
+    assert parts(workspace, scan_id) == [f"done-{UPLOAD_ID}.json"]  # no video data left
+    status = client.get(f"/api/scans/{scan_id}/uploads/{UPLOAD_ID}").json()
+    assert status["offset"] == status["total"] == size
+    assert status["flight"]["id"] == "f01"
+
+
+@needs_ffmpeg
+def test_repeated_last_chunk_after_a_lost_answer_creates_no_second_flight(
+    client: TestClient, workspace: Path, tmp_path: Path
+) -> None:
+    """Given a completed chunked upload whose 201 answer never reached the phone
+    When the client retries the last chunk (or asks for the status)
+    Then it gets the same flight back and the scan still has exactly one flight.
+    """
+    scan_id = new_scan(client, workspace)
+    data = write_video(tmp_path / "clip.mp4", panning(12)).read_bytes()
+    size, half = len(data), len(data) // 2
+    put_chunk(client, scan_id, data[:half], 0, size)
+    first = put_chunk(client, scan_id, data[half:], half, size)
+
+    again = put_chunk(client, scan_id, data[half:], half, size)
+
+    assert first.status_code == again.status_code == 201
+    assert again.json() == first.json()
+    assert [f["id"] for f in client.get(f"/api/scans/{scan_id}/flights").json()] == ["f01"]
+    url = f"/api/scans/{scan_id}/uploads/{UPLOAD_ID}"
+    assert client.delete(url).status_code == 204
+    assert client.get(url).status_code == 404
+
+
+def test_chunks_and_deletes_from_a_foreign_origin_are_refused(
+    client: TestClient, workspace: Path, plenty_of_disk: None
+) -> None:
+    """Given a web page of another site in the local browser
+    When it posts a chunk or deletes an upload (CSRF)
+    Then the answer is 403 server.host_not_allowed and nothing is stored or removed."""
+    scan_id = new_scan(client, workspace)
+    assert put_chunk(client, scan_id, b"a" * 10, 0, 100).status_code == 202
+    foreign = {"origin": "https://evil.example"}
+
+    post = client.post(
+        f"/api/scans/{scan_id}/flights",
+        params={"filename": "flug1.mp4"},
+        content=b"b" * 10,
+        headers={**foreign, "upload-id": UPLOAD_ID, "content-range": "bytes 10-19/100"},
+    )
+    delete = client.delete(f"/api/scans/{scan_id}/uploads/{UPLOAD_ID}", headers=foreign)
+
+    assert post.status_code == delete.status_code == 403
+    assert post.json()["code"] == "server.host_not_allowed"
+    assert client.get(f"/api/scans/{scan_id}/uploads/{UPLOAD_ID}").json()["offset"] == 10
 
 
 async def _post_and_disconnect(
@@ -174,7 +223,7 @@ def test_interrupted_chunk_keeps_the_received_bytes_and_the_upload_resumes(
     assert offset == half + received
     done = put_chunk(client, scan_id, data[offset:], offset, size)
     assert done.status_code == 201, done.text
-    assert parts(workspace, scan_id) == []
+    assert parts(workspace, scan_id) == [f"done-{UPLOAD_ID}.json"]
 
 
 def test_chunk_at_the_wrong_offset_is_a_conflict_with_the_current_offset(
