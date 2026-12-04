@@ -12,9 +12,14 @@ the end-to-end test that runs the real `ingest` on a synthetic video.
 from __future__ import annotations
 
 import json
+import os
+import signal
+import sqlite3
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
@@ -28,7 +33,8 @@ from dronescan.common import error_catalog as catalog
 from dronescan.common.config import Settings, load_settings
 from dronescan.server import is_loopback
 from dronescan.server.api import create_app
-from dronescan.server.queue import JobQueue, stage_command
+from dronescan.server.procs import process_start_ticks
+from dronescan.server.queue import JobQueue, JobStateError, stage_command
 from dronescan.server.store import FINAL, Job, JobStore
 from tests.test_ingest import needs_ffmpeg, panning, require_ffmpeg, write_video  # noqa: F401
 
@@ -321,7 +327,7 @@ def test_results_list_manifests_and_serve_only_listed_files(
     results = client.get(f"/api/scans/{scan_id}/results").json()
     base = f"/api/scans/{scan_id}/results/recon"
 
-    assert [r["stage"] for r in results] == ["ingest", "sfm", "recon"]
+    assert [r["stage"] for r in results] == ["ingest", "sfm", "recon", "compress"]
     assert results[0]["warnings"] == ["Flug f01: unscharf"]
     assert results[2]["files"] == ["splat/scene.ply"]
     assert client.get(base).json()["status"] == "ok"
@@ -329,6 +335,47 @@ def test_results_list_manifests_and_serve_only_listed_files(
     assert client.get(f"{base}/files/splat/secret.txt").status_code == 404
     assert client.get(f"{base}/files/../fake.json").status_code == 404
     assert client.get(f"/api/scans/{scan_id}/results/search").status_code == 422
+
+
+def test_compress_result_serves_scene_spz_for_the_viewer(
+    client: TestClient, workspace: Path
+) -> None:
+    """Given a finished job whose compress stage produced scene.spz
+    When the file is requested at the URL the viewer uses (?scene=...)
+    Then it is served from the API as binary data, listed in the results, and other files
+    of the stage, other spellings and paths outside the stage stay 404 (server.result_not_found).
+    """
+    fake = {"compress": {"files": {"scene.spz": "spz", "secret.txt": "x"}}}
+    scan_id = new_scan(client, workspace, fake)
+    assert wait_for(client, submit(client, scan_id)["id"])["status"] == "succeeded"
+    base = f"/api/scans/{scan_id}/results/compress"
+
+    spz = client.get(f"{base}/files/scene.spz")
+
+    assert (spz.status_code, spz.content) == (200, b"spz")
+    assert spz.headers["content-type"] == "application/octet-stream"
+    assert client.get(f"/api/scans/{scan_id}/results").json()[3]["files"] == ["scene.spz"]
+    for path in ("secret.txt", "manifest.json", "sub/../secret.txt", "Scene.spz"):
+        response = client.get(f"{base}/files/{path}")
+        assert response.status_code == 404, path
+        assert response.json()["code"] == "server.result_not_found"
+
+
+def test_compress_result_is_hidden_when_the_stage_failed(
+    client: TestClient, workspace: Path
+) -> None:
+    """Given a compress stage that failed after writing scene.spz
+    When the file is requested
+    Then it is 404 and not listed (only an ok stage exposes its files).
+    """
+    fake = {"compress": {"exit": 20, "files": {"scene.spz": "spz"}}}
+    scan_id = new_scan(client, workspace, fake)
+    assert wait_for(client, submit(client, scan_id)["id"])["status"] == "failed"
+
+    response = client.get(f"/api/scans/{scan_id}/results/compress/files/scene.spz")
+
+    assert response.status_code == 404
+    assert client.get(f"/api/scans/{scan_id}/results").json()[3]["files"] == []
 
 
 def test_missing_result_is_404(client: TestClient, workspace: Path) -> None:
@@ -411,8 +458,8 @@ def test_serve_refuses_non_loopback_hosts() -> None:
 def test_job_runs_all_stages_in_order(client: TestClient, workspace: Path) -> None:
     """Given a scan
     When a job without explicit stages is submitted
-    Then ingest, sfm and recon run in order with the server's profile, and the job succeeds
-    with 100 % progress.
+    Then ingest, sfm, recon and compress run in order with the server's profile, and the job
+    succeeds with 100 % progress.
     """
     scan_id = new_scan(client, workspace)
 
@@ -420,11 +467,12 @@ def test_job_runs_all_stages_in_order(client: TestClient, workspace: Path) -> No
 
     assert job["status"] == "succeeded"
     assert job["progress"] == 100.0
-    assert job["stages_done"] == 3
+    assert job["stages_done"] == 4
     assert calls(workspace, scan_id) == [
         "ingest low_vram_6gb 0",
         "sfm low_vram_6gb 0",
         "recon low_vram_6gb 0",
+        "compress low_vram_6gb 0",
     ]
     assert (workspace / scan_id / "jobs" / f"{job['id']}.log").is_file()
 
@@ -434,7 +482,7 @@ def test_jobs_never_run_stages_in_parallel(client: TestClient, workspace: Path) 
     When a job is submitted for each at the same time
     Then all succeed one after another: never two stage processes at once (GPU = 1).
     """
-    fake = {stage: {"sleep": 0.15} for stage in ("ingest", "sfm", "recon")}
+    fake = {stage: {"sleep": 0.15} for stage in ("ingest", "sfm", "recon", "compress")}
     jobs = [submit(client, new_scan(client, workspace, fake))["id"] for _ in range(3)]
 
     finished = [wait_for(client, job_id) for job_id in jobs]
@@ -523,7 +571,7 @@ def test_oom_is_retried_once_with_the_smaller_profile(client: TestClient, worksp
     job = wait_for(client, submit(client, scan_id, profile="default_8gb")["id"])
 
     assert job["status"] == "succeeded"
-    assert calls(workspace, scan_id)[-2:] == ["recon default_8gb 0", "recon low_vram_6gb 0"]
+    assert calls(workspace, scan_id)[-3:-1] == ["recon default_8gb 0", "recon low_vram_6gb 0"]
     assert any("low_vram_6gb" in w for w in job["warnings"])
 
 
@@ -619,7 +667,13 @@ def test_resume_continues_with_the_interrupted_stage(client: TestClient, workspa
 
     assert response.status_code == 200 and response.json()["status"] == "queued"
     assert job["status"] == "succeeded"
-    assert [c.split()[0] for c in calls(workspace, scan_id)] == ["ingest", "sfm", "sfm", "recon"]
+    assert [c.split()[0] for c in calls(workspace, scan_id)] == [
+        "ingest",
+        "sfm",
+        "sfm",
+        "recon",
+        "compress",
+    ]
     assert all(c.endswith(" 1") for c in calls(workspace, scan_id))  # --force is kept
 
 
@@ -733,6 +787,188 @@ def test_jobs_survive_a_restart_and_running_ones_become_interrupted(
     assert wait_for(restarted, "crashed")["status"] == "succeeded"
 
 
+def start_orphan(workspace: Path, scan_id: str, stage: str = "ingest") -> subprocess.Popen[bytes]:
+    """A stage process in its own session, as if started by a server that was then killed."""
+    proc = subprocess.Popen(
+        fake_command(stage, workspace / scan_id, "-", False),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    wait_for_process(workspace, scan_id, stage)
+    return proc
+
+
+def store_running_job(
+    workspace: Path, scan_id: str, pgid: int | None, started: int | None
+) -> JobStore:
+    store = JobStore(workspace / "jobs.sqlite3")
+    store.add(
+        Job(
+            id="orphan",
+            scan_id=scan_id,
+            stages=["ingest"],
+            profile=None,
+            force=False,
+            status="running",
+            current_stage="ingest",
+            stage_pgid=pgid,
+            stage_started=started,
+        )
+    )
+    return store
+
+
+def test_restart_stops_the_stage_process_of_a_hard_killed_server(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given a running job in the store whose stage process survived a hard-killed server
+    When the server starts again
+    Then the verified stage process group is stopped, the job is interrupted with a warning
+    and can be resumed.
+    """
+    client = make_client(run_queue=False)
+    scan_id = new_scan(client, workspace, {"ingest": {"sleep": 60}})
+    orphan = start_orphan(workspace, scan_id)
+    store_running_job(workspace, scan_id, orphan.pid, process_start_ticks(orphan.pid))
+    (workspace / scan_id / "fake.json").write_text("{}")  # the resumed run is fast
+
+    restarted = make_client(stage_marker="fake_stage")
+
+    assert orphan.wait(timeout=TIMEOUT_S) is not None
+    job = restarted.get("/api/jobs/orphan").json()
+    assert job["status"] == "interrupted" and job["error_code"] == "server.job_interrupted"
+    assert "weiter" in job["warnings"][0]
+    assert job["stage_pgid"] is None
+    restarted.post("/api/jobs/orphan/resume")
+    assert wait_for(restarted, "orphan")["status"] == "succeeded"
+
+
+def test_restart_kills_an_orphan_that_ignores_sigint(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given an orphaned stage process that ignores SIGINT
+    When the server starts again
+    Then it is killed with SIGKILL after server.cancel_grace_s.
+    """
+    client = make_client(run_queue=False)
+    scan_id = new_scan(client, workspace, {"ingest": {"sleep": 60, "ignore_sigint": True}})
+    orphan = start_orphan(workspace, scan_id)
+    store_running_job(workspace, scan_id, orphan.pid, process_start_ticks(orphan.pid))
+
+    make_client(server_settings(cancel_grace_s=0.3), stage_marker="fake_stage")
+
+    assert orphan.wait(timeout=TIMEOUT_S) == -signal.SIGKILL
+
+
+@pytest.mark.parametrize("case", ["other_command", "pid_reused", "not_a_leader", "unknown"])
+def test_restart_never_kills_a_process_it_cannot_verify(
+    make_client: Callable[..., TestClient], workspace: Path, case: str
+) -> None:
+    """Given a stored pgid whose process is not the recorded stage (other command line, pid
+    reused: other start time, not a group leader) or whose start time was never recorded
+    When the server starts again
+    Then the process is left alone; the job is still marked interrupted.
+    """
+    client = make_client(run_queue=False)
+    scan_id = new_scan(client, workspace, {"ingest": {"sleep": 60}})
+    orphan = start_orphan(workspace, scan_id)
+    pgid, started = orphan.pid, process_start_ticks(orphan.pid)
+    marker = "fake_stage"
+    if case == "other_command":
+        marker = "something-else"
+    elif case == "pid_reused":
+        started = (started or 0) + 1
+    elif case == "not_a_leader":
+        pgid, started = os.getpid(), process_start_ticks(os.getpid())  # pytest leads no group
+    else:
+        started = None
+    store_running_job(workspace, scan_id, pgid, started)
+    try:
+        restarted = make_client(server_settings(cancel_grace_s=0.2), stage_marker=marker)
+
+        assert restarted.get("/api/jobs/orphan").json()["status"] == "interrupted"
+        assert orphan.poll() is None  # still running
+    finally:
+        orphan.kill()
+        orphan.wait()
+
+
+def test_running_stage_is_recorded_for_the_orphan_check(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given a running job
+    When its stage process runs
+    Then the process group and start time are stored in the job (and cleared afterwards).
+    """
+    client = make_client()
+    scan_id = new_scan(client, workspace, {"ingest": {"sleep": 60}})
+    job_id = submit(client, scan_id)["id"]
+    wait_for_process(workspace, scan_id, "ingest")
+    store = JobStore(workspace / "jobs.sqlite3")
+
+    job = store.get(job_id)
+
+    assert job is not None and job.stage_pgid is not None and job.stage_started is not None
+    assert process_start_ticks(job.stage_pgid) == job.stage_started
+    client.post(f"/api/jobs/{job_id}/cancel")
+    wait_for(client, job_id)
+    cleared = store.get(job_id)
+    assert cleared is not None and cleared.stage_pgid is None
+
+
+def test_job_status_is_an_indexed_column_and_old_databases_are_migrated(tmp_path: Path) -> None:
+    """Given a jobs.sqlite3 of KAN-52 (no status column) with a queued and a failed job
+    When the store opens it
+    Then the column and its index exist, are filled, and jobs can be listed by status.
+    """
+    path = tmp_path / "jobs.sqlite3"
+    queued = Job(id="a", scan_id="s", stages=["ingest"], profile=None, force=False)
+    failed = queued.model_copy(update={"id": "b", "status": "failed"})
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE jobs (id TEXT PRIMARY KEY, scan_id TEXT NOT NULL,"
+            " created TEXT NOT NULL, data TEXT NOT NULL)"
+        )
+        for job in (queued, failed):
+            conn.execute(
+                "INSERT INTO jobs VALUES (?, ?, ?, ?)",
+                (job.id, job.scan_id, job.created.isoformat(), job.model_dump_json()),
+            )
+
+    store = JobStore(path)
+
+    assert [j.id for j in store.jobs(status="failed")] == ["b"]
+    assert [j.id for j in store.jobs("s", status="queued")] == ["a"]
+    claimed = store.claim_next()
+    assert claimed is not None and claimed.id == "a"
+    assert store.jobs(status="running")[0].id == "a" and store.jobs(status="queued") == []
+    with closing(sqlite3.connect(path)) as conn:
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(jobs)")}
+    assert "jobs_status" in indexes
+
+
+def test_second_server_on_the_same_workspace_is_refused(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given a running server on a workspace
+    When a second server starts on it
+    Then it refuses with server.workspace_locked and leaves the first server's stage alone.
+    """
+    client = make_client()
+    scan_id = new_scan(client, workspace, {"ingest": {"sleep": 60}})
+    job_id = submit(client, scan_id)["id"]
+    wait_for_process(workspace, scan_id, "ingest")
+
+    with pytest.raises(JobStateError) as refused:
+        make_client()
+
+    assert refused.value.code == "server.workspace_locked"
+    assert client.get(f"/api/jobs/{job_id}").json()["status"] == "running"
+    client.post(f"/api/jobs/{job_id}/cancel")
+    wait_for(client, job_id)
+
+
 def test_stopping_the_server_interrupts_the_running_job(
     make_client: Callable[..., TestClient], workspace: Path
 ) -> None:
@@ -773,9 +1009,9 @@ def test_events_report_stage_percent_warnings_and_hints(
     stages = [(d["stage"], d["stage_status"], d["percent"]) for d in data if d["type"] == "stage"]
     assert stages == [
         ("ingest", "running", 0.0),
-        ("ingest", "ok", 33.3),
-        ("sfm", "running", 33.3),
-        ("sfm", "quality_insufficient", 33.3),
+        ("ingest", "ok", 25.0),
+        ("sfm", "running", 25.0),
+        ("sfm", "quality_insufficient", 25.0),
     ]
     ingest_done = next(d for d in data if d["stage"] == "ingest" and d["stage_status"] == "ok")
     assert ingest_done["warnings"] == ["Flug f01: zu dunkel"]
