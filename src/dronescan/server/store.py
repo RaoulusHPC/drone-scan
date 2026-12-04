@@ -16,7 +16,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -73,6 +73,12 @@ class Job(BaseModel):
     created: datetime = Field(default_factory=_now)
     started: datetime | None = None
     finished: datetime | None = None
+    stage_pgid: int | None = Field(
+        default=None, description="Process group of the running stage (orphan cleanup, KAN-82)."
+    )
+    stage_started: int | None = Field(
+        default=None, description="Start time (clock ticks) of that process: pid reuse check."
+    )
 
 
 class JobEvent(BaseModel):
@@ -106,6 +112,24 @@ class JobStore:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            self._add_status_column(conn)
+
+    @staticmethod
+    def _add_status_column(conn: sqlite3.Connection) -> None:
+        """``status`` as indexed column next to the JSON (job listing without parsing all rows).
+
+        The JSON stays the source of truth; databases of KAN-52 get the column filled once.
+        """
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        if "status" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN status TEXT")
+        # Rows without status (new column, or a crash before the backfill ended) are filled.
+        for job_id, data in conn.execute("SELECT id, data FROM jobs WHERE status IS NULL"):
+            conn.execute(
+                "UPDATE jobs SET status = ? WHERE id = ?",
+                (Job.model_validate_json(data).status, job_id),
+            )
+        conn.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs (status, created)")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -116,8 +140,8 @@ class JobStore:
     def add(self, job: Job, event: JobEvent | None = None) -> Job:
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO jobs (id, scan_id, created, data) VALUES (?, ?, ?, ?)",
-                (job.id, job.scan_id, job.created.isoformat(), job.model_dump_json()),
+                "INSERT INTO jobs (id, scan_id, created, status, data) VALUES (?, ?, ?, ?, ?)",
+                (job.id, job.scan_id, job.created.isoformat(), job.status, job.model_dump_json()),
             )
             if event is not None:
                 self._insert_event(conn, event)
@@ -128,20 +152,30 @@ class JobStore:
             row = conn.execute("SELECT data FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return None if row is None else Job.model_validate_json(row[0])
 
-    def jobs(self, scan_id: str | None = None) -> list[Job]:
-        """Jobs, newest first."""
-        query = "SELECT data FROM jobs"
-        args: tuple[Any, ...] = ()
+    def jobs(self, scan_id: str | None = None, status: JobStatus | None = None) -> list[Job]:
+        """Jobs, newest first; optionally only those of one scan and/or one status."""
+        conditions: list[str] = []
+        args: list[str] = []
         if scan_id is not None:
-            query, args = query + " WHERE scan_id = ?", (scan_id,)
+            conditions.append("scan_id = ?")
+            args.append(scan_id)
+        if status is not None:
+            conditions.append("status = ?")
+            args.append(status)
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
         with self._connect() as conn:
-            rows = conn.execute(query + " ORDER BY created DESC, rowid DESC", args).fetchall()
+            rows = conn.execute(
+                f"SELECT data FROM jobs{where} ORDER BY created DESC, rowid DESC", args
+            ).fetchall()
         return [Job.model_validate_json(row[0]) for row in rows]
 
     def save(self, job: Job, event: JobEvent | None = None) -> Job:
         """Store the new state of ``job`` (and its event) atomically."""
         with self._connect() as conn:
-            conn.execute("UPDATE jobs SET data = ? WHERE id = ?", (job.model_dump_json(), job.id))
+            conn.execute(
+                "UPDATE jobs SET status = ?, data = ? WHERE id = ?",
+                (job.status, job.model_dump_json(), job.id),
+            )
             if event is not None:
                 self._insert_event(conn, event)
         return job
@@ -150,16 +184,19 @@ class JobStore:
         """Oldest queued job, already switched to ``running`` (no event yet)."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            for (data,) in conn.execute("SELECT data FROM jobs ORDER BY created, rowid"):
-                job = Job.model_validate_json(data)
-                if job.status == "queued":
-                    job.status = "running"
-                    job.started = job.started or _now()
-                    conn.execute(
-                        "UPDATE jobs SET data = ? WHERE id = ?", (job.model_dump_json(), job.id)
-                    )
-                    return job
-        return None
+            row = conn.execute(
+                "SELECT data FROM jobs WHERE status = 'queued' ORDER BY created, rowid LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            job = Job.model_validate_json(row[0])
+            job.status = "running"
+            job.started = job.started or _now()
+            conn.execute(
+                "UPDATE jobs SET status = ?, data = ? WHERE id = ?",
+                (job.status, job.model_dump_json(), job.id),
+            )
+            return job
 
     def events_after(self, job_id: str, seq: int) -> list[JobEvent]:
         with self._connect() as conn:
