@@ -1,0 +1,114 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Upload page (KAN-30): a scrolling form on top of the viewer's colours (style.css). */
+html:has(body.upload-page),
+body.upload-page {
+  height: auto;
+  min-height: 100%;
+  overflow: auto;
+}
+
+.upload-page main {
+  box-sizing: border-box;
+  max-width: 36rem;
+  margin: 0 auto;
+  padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+    max(1.5rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
+  line-height: 1.5;
+}
+
+.upload-page h1 {
+  font-size: 1.5rem;
+  margin: 0.5rem 0 1rem;
+}
+
+.upload-page h2 {
+  font-size: 1.1rem;
+  margin: 1.5rem 0 0.5rem;
+}
+
+#upload-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+#upload-form label {
+  margin-top: 0.6rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+#upload-form select,
+#upload-form input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px; /* touch target */
+  font: inherit;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid rgb(255 255 255 / 25%);
+  border-radius: 0.5rem;
+  padding: 0.5rem 0.7rem;
+}
+
+#new-scan {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.upload-page .actions {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.upload-page .button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #06121f;
+  font-weight: 600;
+}
+
+.upload-page .button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+#progress-panel {
+  margin-top: 1.25rem;
+}
+
+#upload-progress {
+  width: 100%;
+  height: 1.1rem;
+  accent-color: var(--accent);
+}
+
+#upload-status {
+  margin: 0.4rem 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+#upload-error {
+  margin-top: 1rem;
+  padding: 0.6rem 0.9rem;
+  border-left: 4px solid var(--red);
+  background: rgb(229 72 77 / 12%);
+  border-radius: 0.5rem;
+}
+
+#upload-error p,
+#upload-error ul {
+  margin: 0.2rem 0;
+}
+
+#flight-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  overflow-wrap: anywhere;
+}
+
+.upload-page .back a {
+  color: var(--accent);
+}

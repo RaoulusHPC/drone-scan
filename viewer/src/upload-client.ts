@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Chunked, resumable flight upload against the local API (KAN-30). Protocol: every chunk is a
+// POST /api/scans/{id}/flights with the headers Upload-Id and Content-Range; the server answers
+// 202 with the stored offset and 201 with the flight after the last chunk. After an interruption
+// GET /api/scans/{id}/uploads/{upload_id} tells where to continue. The upload id lives in
+// localStorage, so choosing the same file again after a reload resumes the upload.
+
+/** 8 MiB: small enough for slow phone uplinks, large enough for few requests (4 GiB = 512). */
+export const CHUNK_BYTES = 8 * 1024 * 1024;
+/** Waits before the automatic retries after a network error; afterwards the upload pauses. */
+export const RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 5_000, 10_000, 20_000, 30_000];
+const RETRYABLE_STATUS = new Set([408, 502, 503, 504]);
+
+export const EMPTY_FILE = "Die gewählte Datei ist leer. Abhilfe: eine andere Videodatei wählen.";
+export const CONNECTION_LOST =
+  "Die Verbindung zum Server ist unterbrochen. Abhilfe: WLAN prüfen und „Fortsetzen“ tippen; " +
+  "bereits übertragene Teile bleiben erhalten.";
+
+export interface UploadFile {
+  readonly name: string;
+  readonly size: number;
+  readonly lastModified: number;
+  slice(start: number, end: number): Blob;
+}
+
+export interface KeyValueStore {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface Flight {
+  id: string;
+  source_name: string;
+  display_width: number;
+  display_height: number;
+  fps: number;
+  duration_s: number;
+  codec: string;
+}
+
+export interface UploadProgress {
+  sent: number;
+  total: number;
+}
+
+export interface UploadOptions {
+  scanId: string;
+  file: UploadFile;
+  fetch: typeof fetch;
+  store: KeyValueStore;
+  chunkBytes?: number;
+  retryDelaysMs?: readonly number[];
+  signal?: AbortSignal;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  newId?: () => string;
+  onProgress?: (progress: UploadProgress) => void;
+  /** An earlier upload of this file is continued at ``offset`` bytes. */
+  onResume?: (offset: number) => void;
+  /** Network error: retry ``attempt`` follows after ``delayMs``. */
+  onRetry?: (attempt: number, delayMs: number) => void;
+}
+
+/** Refused upload: ``code``/``hints`` from the server (null code: network or HTTP error). */
+export class UploadError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | null,
+    readonly hints: readonly string[],
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "UploadError";
+  }
+}
+
+/** The caller aborted (pause button); the upload can be resumed. */
+export class UploadPaused extends Error {
+  constructor() {
+    super("Upload pausiert.");
+    this.name = "UploadPaused";
+  }
+}
+
+export function storageKey(scanId: string, file: UploadFile): string {
+  return `dronescan.upload:${scanId}:${file.name}:${file.size}:${file.lastModified}`;
+}
+
+/** ``Content-Range`` of the bytes ``[first, end)`` of a ``total``-byte file. */
+export function contentRange(first: number, end: number, total: number): string {
+  return `bytes ${first}-${end - 1}/${total}`;
+}
+
+function defaultId(): string {
+  return crypto.randomUUID().toLowerCase();
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+  });
+}
+
+/** UploadError from an error answer ``{code, cause, hints}`` (or a generic HTTP text). */
+export async function apiError(response: Response): Promise<UploadError> {
+  const retryable = RETRYABLE_STATUS.has(response.status);
+  try {
+    const body = (await response.json()) as { code?: unknown; cause?: unknown; hints?: unknown };
+    if (typeof body.code === "string" && typeof body.cause === "string") {
+      const hints = Array.isArray(body.hints) ? body.hints.filter((h): h is string => typeof h === "string") : [];
+      return new UploadError(body.cause, body.code, hints, retryable);
+    }
+  } catch {
+    // not JSON: proxy or server down
+  }
+  return new UploadError(
+    `Der Server antwortet mit HTTP ${response.status}. Abhilfe: prüfen, ob drone-scan serve läuft, und erneut versuchen.`,
+    null,
+    [],
+    retryable,
+  );
+}
+
+/** Upload ``file`` into scan ``scanId``; resolves with the new flight. */
+export async function uploadFlight(options: UploadOptions): Promise<Flight> {
+  const { scanId, file, store, signal } = options;
+  const chunkBytes = options.chunkBytes ?? CHUNK_BYTES;
+  const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
+  const sleep = options.sleep ?? defaultSleep;
+  const http = options.fetch;
+  if (file.size === 0) throw new UploadError(EMPTY_FILE, null, [], false);
+
+  const key = storageKey(scanId, file);
+  const scanPath = `/api/scans/${encodeURIComponent(scanId)}`;
+  const stored = store.getItem(key);
+  const uploadId = stored ?? (options.newId ?? defaultId)();
+  if (!stored) store.setItem(key, uploadId);
+  const statusUrl = `${scanPath}/uploads/${encodeURIComponent(uploadId)}`;
+  const chunkUrl = `${scanPath}/flights?filename=${encodeURIComponent(file.name)}`;
+
+  /** Stored offset on the server; 0 if it does not know the upload (or cannot answer now). */
+  const serverOffset = async (): Promise<number> => {
+    try {
+      const response = await http(statusUrl, { signal: signal ?? null });
+      if (!response.ok) return 0;
+      const status = (await response.json()) as { offset: number; total: number };
+      return status.total === file.size ? status.offset : 0;
+    } catch (err) {
+      if (signal?.aborted) throw new UploadPaused();
+      void err;
+      return 0;
+    }
+  };
+
+  let offset = stored ? await serverOffset() : 0;
+  if (offset > 0) options.onResume?.(offset);
+  options.onProgress?.({ sent: offset, total: file.size });
+  let failures = 0;
+
+  for (;;) {
+    if (signal?.aborted) throw new UploadPaused();
+    const end = Math.min(offset + chunkBytes, file.size);
+    let response: Response | null = null;
+    let failure: UploadError | null = null;
+    try {
+      response = await http(chunkUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Upload-Id": uploadId,
+          "Content-Range": contentRange(offset, end, file.size),
+        },
+        body: file.slice(offset, end),
+        signal: signal ?? null,
+      });
+    } catch {
+      if (signal?.aborted) throw new UploadPaused();
+      failure = new UploadError(CONNECTION_LOST, null, [], true);
+    }
+
+    if (response?.status === 201) {
+      store.removeItem(key);
+      options.onProgress?.({ sent: file.size, total: file.size });
+      return (await response.json()) as Flight;
+    }
+    if (response?.status === 202) {
+      offset = ((await response.json()) as { offset: number }).offset;
+      failures = 0;
+      options.onProgress?.({ sent: offset, total: file.size });
+      continue;
+    }
+    if (response?.status === 409) {
+      const header = response.headers.get("Upload-Offset");
+      const error = await apiError(response);
+      if (error.code === "server.upload_offset_mismatch") {
+        offset = header !== null && /^\d+$/.test(header) ? Number(header) : await serverOffset();
+        options.onProgress?.({ sent: offset, total: file.size });
+        continue;
+      }
+      throw error;
+    }
+    if (response) failure = await apiError(response);
+    if (!failure?.retryable) throw failure ?? new UploadError(CONNECTION_LOST, null, [], true);
+    if (failures >= delays.length) throw failure;
+    const delay = delays[failures] ?? 0;
+    failures += 1;
+    options.onRetry?.(failures, delay);
+    await sleep(delay, signal);
+    if (signal?.aborted) throw new UploadPaused();
+    offset = await serverOffset(); // bytes of the failed chunk may have been stored
+    options.onProgress?.({ sent: offset, total: file.size });
+  }
+}
+
+/** Throughput over the last ``windowMs`` (one older sample anchors the window). */
+export class RateMeter {
+  private samples: [number, number][] = [];
+
+  constructor(private readonly windowMs: number) {}
+
+  add(timeMs: number, sent: number): void {
+    this.samples.push([timeMs, sent]);
+    const cutoff = timeMs - this.windowMs;
+    while (this.samples.length > 2 && (this.samples[1]?.[0] ?? timeMs) <= cutoff) this.samples.shift();
+  }
+
+  reset(): void {
+    this.samples = [];
+  }
+
+  bytesPerSecond(): number | null {
+    const first = this.samples[0];
+    const last = this.samples[this.samples.length - 1];
+    if (!first || !last || last[0] <= first[0]) return null;
+    return ((last[1] - first[1]) * 1000) / (last[0] - first[0]);
+  }
+
+  etaSeconds(remaining: number): number | null {
+    const rate = this.bytesPerSecond();
+    return rate && rate > 0 ? remaining / rate : null;
+  }
+}
+
+const MB = 1024 * 1024;
+const GB = 1024 * MB;
+
+function decimal(value: number, digits: number): string {
+  return value.toLocaleString("de-DE", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+export function formatBytes(bytes: number): string {
+  return bytes >= GB ? `${decimal(bytes / GB, 2)} GB` : `${decimal(bytes / MB, 1)} MB`;
+}
+
+export function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "–";
+  const s = Math.round(seconds);
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+  return `${Math.floor(s / 3600)} h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")} min`;
+}
+
+/** One line per flight: id, file, resolution, fps, duration, codec. */
+export function flightSummary(flight: Flight): string {
+  const minutes = Math.floor(flight.duration_s / 60);
+  const seconds = String(Math.floor(flight.duration_s % 60)).padStart(2, "0");
+  const fps = flight.fps.toLocaleString("de-DE", { maximumFractionDigits: 2 });
+  return [
+    flight.id,
+    flight.source_name,
+    `${flight.display_width} × ${flight.display_height}`,
+    `${fps} fps`,
+    `${minutes}:${seconds} min`,
+    flight.codec,
+  ].join(" · ");
+}

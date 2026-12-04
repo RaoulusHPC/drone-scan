@@ -61,6 +61,8 @@ body {
 }
 
 .button {
+  display: inline-block;
+  text-decoration: none;
   font: inherit;
   color: var(--text);
   background: var(--panel);

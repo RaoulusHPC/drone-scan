@@ -325,6 +325,11 @@ class ServerSettings(_Section):
         "them and interrupting the running job.",
     )
     max_upload_gb: float = Field(gt=0, description="Largest accepted flight video in GiB.")
+    upload_stale_h: float = Field(
+        gt=0,
+        description="Partial uploads (KAN-30) untouched for this many hours are removed at "
+        "server start.",
+    )
     oom_retry_profile: str | None = Field(
         default=None,
         pattern=r"^[a-z0-9_]+$",
