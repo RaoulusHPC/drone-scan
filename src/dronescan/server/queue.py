@@ -23,6 +23,7 @@ stored as events (`dronescan.server.store`).
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import signal
 import subprocess
@@ -31,18 +32,19 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import IO, Literal
 
 import structlog
 
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, ServerSettings, load_settings
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
+from dronescan.server.procs import process_start_ticks, stop_stage_group
 from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStatus, new_job_id
 
 JOBS_DIR = "jobs"
-StageName = Literal["ingest", "sfm", "recon"]
-PIPELINE: tuple[StageName, ...] = ("ingest", "sfm", "recon")
+StageName = Literal["ingest", "sfm", "recon", "compress"]
+PIPELINE: tuple[StageName, ...] = ("ingest", "sfm", "recon", "compress")
 """Stage commands in pipeline order (search index follows with EP-07)."""
 
 StageCommand = Callable[[str, Path, str | None, bool], list[str]]
@@ -79,23 +81,38 @@ class JobQueue:
         workspace: Path,
         settings: ServerSettings,
         command: StageCommand = stage_command,
+        stage_marker: str = "dronescan",
     ) -> None:
         self.store = store
         self.workspace = workspace
         self.settings = settings
         self.command = command
+        self.stage_marker = stage_marker  # command-line text of a verifiable stage process
         self._lock = threading.Lock()  # guards the fields below and every job state change
         self._wake = threading.Event()
         self._stopping = False
         self._cancelled: set[str] = set()
         self._running: tuple[str, subprocess.Popen[bytes]] | None = None
         self._thread: threading.Thread | None = None
+        self._lock_file: IO[bytes] | None = None
 
     # --- lifecycle ---------------------------------------------------------------------
     def start(self) -> None:
+        self._lock_workspace()
         self._interrupt_leftovers()
         self._thread = threading.Thread(target=self._loop, name="job-queue", daemon=True)
         self._thread.start()
+
+    def _lock_workspace(self) -> None:
+        """One server per workspace: a second one would stop the stages of the first."""
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        handle = (self.workspace / ".server.lock").open("ab")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            raise JobStateError("server.workspace_locked") from None
+        self._lock_file = handle  # released with the process or in stop()
 
     def stop(self) -> None:
         """Stop the worker; a running stage is interrupted and its job becomes resumable."""
@@ -107,11 +124,29 @@ class JobQueue:
             self._signal(running[1], signal.SIGINT)
         if self._thread is not None:
             self._thread.join()
+        if self._lock_file is not None:
+            self._lock_file.close()
+            self._lock_file = None
 
     def _interrupt_leftovers(self) -> None:
-        for job in self.store.jobs():
-            if job.status == "running":
-                self._interrupted(job)
+        """Jobs still ``running`` were cut off by a crash; their stage process may live on."""
+        for job in self.store.jobs(status="running"):
+            if job.stage_pgid is not None and job.stage_started is not None:
+                log.info("orphan_stage_check", job_id=job.id, grace_s=self.settings.cancel_grace_s)
+                stopped = stop_stage_group(
+                    job.stage_pgid,
+                    job.stage_started,
+                    self.stage_marker,
+                    self.settings.cancel_grace_s,
+                )
+                if stopped:
+                    log.warning("orphan_stage_stopped", job_id=job.id)
+                    job.warnings.append(
+                        f"Stufe {job.current_stage}: der Prozess lief nach einem Serverabsturz "
+                        "weiter und wurde beendet."
+                    )
+            job.stage_pgid = job.stage_started = None
+            self._interrupted(job)
 
     # --- API operations ----------------------------------------------------------------
     def active_job(self, scan_id: str) -> Job | None:
@@ -257,6 +292,8 @@ class JobQueue:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,  # own process group: SIGINT reaches the whole stage
             )
+            job.stage_pgid, job.stage_started = proc.pid, process_start_ticks(proc.pid)
+            self.store.save(job)  # after a hard kill of the server the next start finds the stage
             with self._lock:
                 self._running = (job.id, proc)
                 interrupt = self._stopping or job.id in self._cancelled
@@ -267,6 +304,7 @@ class JobQueue:
             finally:
                 with self._lock:
                     self._running = None
+                job.stage_pgid = job.stage_started = None
         manifest = load_manifest(manifest_path)
         skipped = (
             code == 0

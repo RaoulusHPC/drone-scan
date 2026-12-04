@@ -63,6 +63,7 @@ UPLOAD_DIR = ".uploads"
 VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".avi"})
 RESULT_FILES: dict[str, tuple[str, ...]] = {
     "recon": ("splat/scene.ply", "splat/metrics.json"),
+    "compress": ("scene.spz",),
 }
 """Downloadable artifacts per stage (relative to ``<scan>/<stage>/``); nothing else is served."""
 
@@ -175,11 +176,12 @@ def create_app(
     settings: Settings,
     command: StageCommand = stage_command,
     run_queue: bool = True,
+    stage_marker: str = "dronescan",
 ) -> FastAPI:
     """App for ``workspace``; ``run_queue`` False leaves jobs queued (tests of the API only)."""
     workspace.mkdir(parents=True, exist_ok=True)
     store = JobStore(workspace / DB_NAME)
-    queue = JobQueue(store, workspace, settings.server, command)
+    queue = JobQueue(store, workspace, settings.server, command, stage_marker)
     server = settings.server
 
     @asynccontextmanager
@@ -406,7 +408,8 @@ def create_app(
             or not target.is_file()
         ):
             raise ApiError(404, "server.result_not_found")
-        return FileResponse(target, filename=Path(file_path).name)
+        media_type = "application/octet-stream" if target.suffix == ".spz" else None
+        return FileResponse(target, filename=Path(file_path).name, media_type=media_type)
 
     # --- jobs --------------------------------------------------------------------------
     @app.post(f"{API_PREFIX}/jobs", status_code=201, tags=["jobs"])

@@ -446,3 +446,9 @@ codes:
       - >-
         Abhilfe: das optionale Paket installieren mit `uv sync --extra server` (bzw.
         `pip install 'drone-scan[server]'`).
+  - id: server.workspace_locked
+    exit_code: 1
+    scope: server
+    cause: Auf diesem Workspace läuft bereits ein Server (zwei Server würden sich gegenseitig die Stufenprozesse beenden).
+    hints:
+      - "Abhilfe: den anderen Server beenden oder einen anderen --workspace angeben."
