@@ -22,6 +22,17 @@ if [ -n "${SCAN:-}" ]; then
 	SCAN="$(cd "$SCAN" && pwd)"
 	export SCAN
 fi
+if [ -n "${API:-}" ]; then
+	# /api proxy to `drone-scan serve` (KAN-30): loopback only until KAN-54 (HTTPS in the LAN)
+	case "$BIND" in
+	127.* | localhost | ::1) ;;
+	*)
+		echo "API=… (Proxy zur drone-scan-API) geht nur mit BIND=127.0.0.1: die API ist bis KAN-54" \
+			"nicht für das LAN freigegeben. Abhilfe: BIND weglassen oder API weglassen." >&2
+		exit 2
+		;;
+	esac
+fi
 if command -v pnpm >/dev/null 2>&1; then
 	cd "$VIEWER"
 	export HOST="$BIND"
@@ -40,7 +51,11 @@ args=(--rm -i -u "$(id -u):$(id -g)" -e HOME=/cache -e COREPACK_HOME=/cache/core
 	-e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -e npm_config_store_dir=/cache/pnpm-store
 	-e CI="${CI:-}" -v "$CACHE:/cache" -v "$ROOT:$ROOT" -w "$VIEWER")
 [ -t 0 ] && args+=(-t)
-if [ -n "${PORT:-}" ]; then
+if [ -n "${API:-}" ]; then
+	# the API listens on the host's loopback: share the host network, Vite binds to BIND itself
+	args+=(--network host -e "API=$API" -e "HOST=$BIND")
+	[ -n "${PORT:-}" ] && args+=(-e "PORT=$PORT")
+elif [ -n "${PORT:-}" ]; then
 	args+=(-e "PORT=$PORT" -e HOST=0.0.0.0 -p "$BIND:$PORT:$PORT")
 fi
 if [ -n "${SCAN:-}" ]; then

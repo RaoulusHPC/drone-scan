@@ -100,6 +100,7 @@ server:
   cancel_grace_s: 5
   shutdown_grace_s: 1
   max_upload_gb: 1
+  upload_stale_h: 1
 """
 
 

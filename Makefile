@@ -90,7 +90,7 @@ viewer-check: ## Viewer: TypeScript check + Vitest
 	$(PNPM) exec tsc --noEmit
 	$(PNPM) exec vitest run
 
-viewer-dev: ## Vite dev server for viewer/ (SCAN=workspace/<id> serves that scan under /scan/)
+viewer-dev: ## Vite dev server for viewer/ (SCAN=workspace/<id> serves that scan under /scan/; API=http://127.0.0.1:8765 forwards /api to `drone-scan serve`, upload page: /upload.html)
 	PORT=$(VIEWER_PORT) $(PNPM) exec vite
 
 viewer-build: ## Static viewer bundle in viewer/dist/

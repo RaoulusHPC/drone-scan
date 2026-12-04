@@ -57,10 +57,21 @@ from dronescan.server.queue import (
 )
 from dronescan.server.source_notice import SourceNotice, build_notice
 from dronescan.server.store import DB_NAME, FINAL, Job, JobEvent, JobStore
+from dronescan.server.uploads import (
+    UPLOAD_DIR,
+    UPLOAD_ID,
+    ChunkError,
+    OffsetMismatch,
+    PartialUpload,
+    UploadStatus,
+    check_chunk,
+    parse_content_range,
+    purge_stale,
+    receive_chunk,
+)
 
 API_PREFIX = "/api"
 GIB = 1024**3
-UPLOAD_DIR = ".uploads"
 VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".avi"})
 RESULT_FILES: dict[str, tuple[str, ...]] = {
     "recon": ("splat/scene.ply", "splat/metrics.json"),
@@ -83,9 +94,15 @@ class ErrorResponse(BaseModel):
 class ApiError(Exception):
     """Answer with ``status_code`` and catalog ``code``; ``cause`` overrides the catalog text."""
 
-    def __init__(self, status_code: int, code: str, cause: str | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        cause: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(code)
-        self.status_code, self.code = status_code, code
+        self.status_code, self.code, self.headers = status_code, code, headers
         self.cause = cause or catalog.cause(code)
 
 
@@ -134,7 +151,7 @@ class JobCreate(BaseModel):
 
 
 _ERRORS: dict[int | str, dict[str, object]] = {
-    code: {"model": ErrorResponse} for code in (403, 404, 409, 413, 422, 500)
+    code: {"model": ErrorResponse} for code in (403, 404, 409, 413, 422, 500, 507)
 }
 
 
@@ -158,9 +175,11 @@ def _request_allowed(request: Request) -> bool:
     return is_loopback(urlsplit(origin).hostname or "")
 
 
-def _error(status_code: int, code: str, cause: str | None = None) -> JSONResponse:
+def _error(
+    status_code: int, code: str, cause: str | None = None, headers: dict[str, str] | None = None
+) -> JSONResponse:
     body = ErrorResponse(code=code, cause=cause or catalog.cause(code), hints=catalog.hints(code))
-    return JSONResponse(body.model_dump(), status_code=status_code)
+    return JSONResponse(body.model_dump(), status_code=status_code, headers=headers)
 
 
 def existing_job(request: Request, job_id: str) -> Job:
@@ -189,7 +208,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if run_queue:
-            queue.start()
+            queue.start()  # holds the workspace lock: no other server uses these uploads
+            await run_in_threadpool(purge_stale, workspace, server.upload_stale_h * 3600)
         try:
             yield
         finally:
@@ -227,7 +247,7 @@ def create_app(
 
     @app.exception_handler(ApiError)
     async def api_error(_: Request, exc: ApiError) -> JSONResponse:
-        return _error(exc.status_code, exc.code, exc.cause)
+        return _error(exc.status_code, exc.code, exc.cause, exc.headers)
 
     @app.exception_handler(Exception)
     async def unexpected(_: Request, exc: Exception) -> JSONResponse:
@@ -306,10 +326,14 @@ def create_app(
     def list_flights(scan_id: str) -> list[FlightMeta]:
         return read_scan(scan_id).flights
 
+    upload_locks: dict[str, anyio.Lock] = {}
+
     @app.post(
         f"{API_PREFIX}/scans/{{scan_id}}/flights",
         status_code=201,
         tags=["flights"],
+        response_model=FlightMeta,
+        responses={202: {"model": UploadStatus, "description": "Chunk stored, upload incomplete."}},
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -324,8 +348,22 @@ def create_app(
         camera: Annotated[
             str | None, Query(description="Name of a shipped camera profile (GET via CLI).")
         ] = None,
-    ) -> FlightMeta:
-        """Video of one battery flight as raw request body (streamed, not multipart)."""
+        upload_id: Annotated[
+            str | None,
+            Header(description="Chunked upload: client-chosen id, [a-z0-9-], 8-64 characters."),
+        ] = None,
+        content_range: Annotated[
+            str | None,
+            Header(description="Chunked upload: `bytes <first>-<last>/<total>` of this chunk."),
+        ] = None,
+    ) -> FlightMeta | JSONResponse:
+        """Video of one battery flight as raw request body (streamed, not multipart).
+
+        With ``Upload-Id`` and ``Content-Range`` the body is one chunk of the video (resumable,
+        KAN-30): 202 with the stored offset until the last chunk, then 201 with the flight.
+        A chunk must start at the stored offset (else 409 with header ``Upload-Offset``); after
+        an interruption GET /api/scans/{scan_id}/uploads/{upload_id} tells where to continue.
+        """
         target_dir = scan_dir(scan_id)
         if queue.active_job(scan_id) is not None:  # ingest must not see a changing flight list
             raise ApiError(409, "server.job_conflict")
@@ -352,6 +390,10 @@ def create_app(
                 raise ApiError(422, "capture.camera_profile_invalid", str(exc)) from exc
         limit = int(server.max_upload_gb * GIB)
         uploads = target_dir / UPLOAD_DIR
+        if upload_id is not None or content_range is not None:
+            return await upload_chunk(
+                request, target_dir, name, camera, profile, limit, upload_id, content_range
+            )
         uploads.mkdir(exist_ok=True)
         tmp = Path(tempfile.mkdtemp(dir=uploads))
         try:
@@ -368,12 +410,101 @@ def create_app(
                 raise ApiError(500, "server.upload_failed") from exc
             if size == 0:
                 raise ApiError(422, "server.invalid_request", "Der Upload enthält keine Daten.")
-            try:
-                return await run_in_threadpool(add_flight, target_dir, video, profile, True)
-            except ScanError as exc:
-                raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+            return await import_flight(target_dir, video, profile)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    async def import_flight(
+        target_dir: Path, video: Path, profile: CameraProfile | None
+    ) -> FlightMeta:
+        try:
+            return await run_in_threadpool(add_flight, target_dir, video, profile, True)
+        except ScanError as exc:
+            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+
+    @asynccontextmanager
+    async def upload_lock(key: str) -> AsyncIterator[None]:
+        """One request per upload at a time; the entry goes once nobody holds or awaits it."""
+        lock = upload_locks.setdefault(key, anyio.Lock())
+        try:
+            async with lock:
+                yield
+        finally:
+            if not lock.locked() and lock.statistics().tasks_waiting == 0:
+                upload_locks.pop(key, None)
+
+    async def upload_chunk(
+        request: Request,
+        target_dir: Path,
+        name: str,
+        camera: str | None,
+        profile: CameraProfile | None,
+        limit: int,
+        upload_id: str | None,
+        content_range: str | None,
+    ) -> FlightMeta | JSONResponse:
+        chunk = parse_content_range(content_range or "")
+        if upload_id is None or not UPLOAD_ID.fullmatch(upload_id) or chunk is None:
+            raise ApiError(
+                422,
+                "server.invalid_request",
+                "Teil-Uploads brauchen die Header Upload-Id ([a-z0-9-], 8–64 Zeichen) und "
+                "Content-Range: bytes <erstes>-<letztes>/<gesamt>.",
+            )
+        part = PartialUpload(target_dir / UPLOAD_DIR, upload_id)
+        async with upload_lock(f"{target_dir.name}/{upload_id}"):
+            done = await run_in_threadpool(part.finished)
+            if done is not None and (done.total, done.flight.source_name) == (chunk.total, name):
+                return done.flight  # repeated last chunk: the first answer got lost
+            try:
+                await run_in_threadpool(check_chunk, part, chunk, name, camera, limit)
+                offset = await receive_chunk(request, part, chunk)
+            except OffsetMismatch as exc:
+                raise ApiError(409, exc.code, headers={"Upload-Offset": str(exc.offset)}) from exc
+            except ChunkError as exc:
+                raise ApiError(exc.status_code, exc.code, exc.cause) from exc
+            except OSError as exc:
+                raise ApiError(500, "server.upload_failed") from exc
+            if offset < chunk.total:
+                status_ = UploadStatus(
+                    upload_id=upload_id, filename=name, offset=offset, total=chunk.total
+                )
+                return JSONResponse(status_.model_dump(mode="json"), status_code=202)
+            try:
+                video = part.dir / name
+                part.data.rename(video)
+                flight = await import_flight(target_dir, video, profile)
+            except BaseException:
+                await run_in_threadpool(part.discard)  # invalid video: resuming cannot help
+                raise
+            await run_in_threadpool(part.finish, chunk.total, flight)
+            return flight
+
+    def partial_upload(scan_id: str, upload_id: str) -> PartialUpload:
+        if not UPLOAD_ID.fullmatch(upload_id):
+            raise ApiError(404, "server.upload_not_found")
+        return PartialUpload(scan_dir(scan_id) / UPLOAD_DIR, upload_id)
+
+    @app.get(f"{API_PREFIX}/scans/{{scan_id}}/uploads/{{upload_id}}", tags=["flights"])
+    def upload_status(scan_id: str, upload_id: str) -> UploadStatus:
+        """Stored offset of a chunked upload: the next chunk starts there. A completed upload
+        reports offset == total and its flight (until it is purged as stale)."""
+        status_ = partial_upload(scan_id, upload_id).status()
+        if status_ is None:
+            raise ApiError(404, "server.upload_not_found")
+        return status_
+
+    @app.delete(
+        f"{API_PREFIX}/scans/{{scan_id}}/uploads/{{upload_id}}", status_code=204, tags=["flights"]
+    )
+    async def discard_upload(scan_id: str, upload_id: str) -> Response:
+        """Discard a partial upload (stale ones are also removed at server start)."""
+        part = partial_upload(scan_id, upload_id)
+        async with upload_lock(f"{scan_id}/{upload_id}"):
+            if part.status() is None:
+                raise ApiError(404, "server.upload_not_found")
+            await run_in_threadpool(part.forget)
+        return Response(status_code=204)
 
     # --- results -----------------------------------------------------------------------
     @app.get(f"{API_PREFIX}/scans/{{scan_id}}/results", tags=["results"])

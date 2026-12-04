@@ -80,3 +80,4 @@ server: # `drone-scan serve` (KAN-52): REST API + job queue, local only
   cancel_grace_s: 30 # after SIGINT the stage writes its manifest, then SIGKILL
   shutdown_grace_s: 5 # Ctrl+C: open SSE streams are closed after this
   max_upload_gb: 8
+  upload_stale_h: 72 # interrupted phone uploads can be resumed this long, then they are removed

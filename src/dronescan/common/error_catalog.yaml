@@ -410,6 +410,24 @@ codes:
     cause: Das Video konnte nicht gespeichert werden (Verbindung abgebrochen oder Speicher voll).
     hints:
       - "Abhilfe: freien Speicherplatz prüfen und den Upload wiederholen."
+  - id: server.upload_not_found
+    exit_code: 1
+    scope: server
+    cause: Zu dieser Upload-Id gibt es keinen angefangenen Upload (abgeschlossen, verworfen oder veraltet).
+    hints:
+      - "Abhilfe: den Upload von vorn beginnen; die App macht das automatisch."
+  - id: server.upload_offset_mismatch
+    exit_code: 1
+    scope: server
+    cause: Der Teil passt nicht an die bisher empfangenen Daten (anderer Startpunkt als Upload-Offset).
+    hints:
+      - "Abhilfe: ab dem Byte im Header Upload-Offset weitersenden; die App macht das automatisch."
+  - id: server.upload_disk_full
+    exit_code: 1
+    scope: server
+    cause: Auf dem Server ist nicht genug Speicherplatz für das ganze Video frei.
+    hints:
+      - "Abhilfe: alte Scans oder Dateien im Workspace löschen und den Upload fortsetzen."
   - id: server.job_interrupted
     exit_code: 1
     scope: server

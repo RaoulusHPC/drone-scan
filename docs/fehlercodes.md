@@ -58,7 +58,10 @@ Quelle ist `src/dronescan/common/error_catalog.yaml`; die Tabelle wird daraus er
 | `server.job_not_cancellable` | 1 | Der Job ist bereits beendet und kann nicht mehr abgebrochen werden. | Abhilfe: nichts zu tun; zum Fortsetzen POST /api/jobs/{id}/resume verwenden. |
 | `server.job_not_resumable` | 1 | Nur fehlgeschlagene, abgebrochene oder unterbrochene Jobs lassen sich fortsetzen. | Abhilfe: den Job abwarten bzw. für einen erfolgreichen Scan einen neuen Job starten. |
 | `server.stage_crashed` | 1 | Der Prozess einer Stufe endete, ohne ein Manifest zu schreiben (z. B. vom System beendet). | Abhilfe: Job fortsetzen (POST /api/jobs/{id}/resume); tritt es wieder auf, das Job-Log `<scan>/jobs/<job-id>.log` an das Entwicklungsteam geben. |
+| `server.upload_disk_full` | 1 | Auf dem Server ist nicht genug Speicherplatz für das ganze Video frei. | Abhilfe: alte Scans oder Dateien im Workspace löschen und den Upload fortsetzen. |
 | `server.upload_failed` | 1 | Das Video konnte nicht gespeichert werden (Verbindung abgebrochen oder Speicher voll). | Abhilfe: freien Speicherplatz prüfen und den Upload wiederholen. |
+| `server.upload_not_found` | 1 | Zu dieser Upload-Id gibt es keinen angefangenen Upload (abgeschlossen, verworfen oder veraltet). | Abhilfe: den Upload von vorn beginnen; die App macht das automatisch. |
+| `server.upload_offset_mismatch` | 1 | Der Teil passt nicht an die bisher empfangenen Daten (anderer Startpunkt als Upload-Offset). | Abhilfe: ab dem Byte im Header Upload-Offset weitersenden; die App macht das automatisch. |
 | `server.upload_too_large` | 1 | Das hochgeladene Video ist größer als server.max_upload_gb (Profil). | Abhilfe: das Video kürzen bzw. in mehrere Flüge teilen oder DRONESCAN_SERVER__MAX_UPLOAD_GB erhöhen. |
 | `server.workspace_locked` | 1 | Auf diesem Workspace läuft bereits ein Server (zwei Server würden sich gegenseitig die Stufenprozesse beenden). | Abhilfe: den anderen Server beenden oder einen anderen --workspace angeben. |
 | `sfm.colmap_failed` | 1 | COLMAP ist fehlgeschlagen oder antwortet nicht. | Abhilfe: Logdateien in sfm/colmap/logs/ prüfen und mit --force erneut ausführen. |
