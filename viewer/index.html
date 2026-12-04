@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="theme-color" content="#101418" />
+    <meta name="description" content="Virtuelle Begehung eines gescannten Innenraums" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <title>drone-scan Begehung</title>
+  </head>
+  <body data-state="loading">
+    <div id="app"></div>
+
+    <div id="loading" class="overlay" role="status" aria-live="polite">
+      <p id="loading-text">Szene wird geladen …</p>
+      <progress id="loading-progress" max="1"></progress>
+    </div>
+
+    <div id="message" class="overlay" role="alert" hidden>
+      <p id="message-text"></p>
+      <label id="file-picker" class="button" hidden>
+        Datei wählen …
+        <input id="file-input" type="file" accept=".spz,.ply,.json" multiple hidden />
+      </label>
+    </div>
+
+    <div id="toolbar" hidden>
+      <button id="mode-button" type="button" class="button">Begehung</button>
+      <p id="help"></p>
+    </div>
+
+    <details id="quality" hidden></details>
+    <pre id="stats" hidden></pre>
+
+    <noscript>Für die Begehung wird JavaScript benötigt. Abhilfe: JavaScript im Browser aktivieren.</noscript>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
