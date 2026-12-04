@@ -171,3 +171,30 @@ body {
   border-radius: 0.5rem;
   font: 0.8rem ui-monospace, monospace;
 }
+
+#about {
+  position: fixed;
+  top: max(0.75rem, env(safe-area-inset-top));
+  right: max(0.75rem, env(safe-area-inset-right));
+  max-width: min(22rem, calc(100vw - 1.5rem));
+  background: var(--panel);
+  border-radius: 0.75rem;
+  padding: 0.5rem 0.9rem;
+  font-size: 0.85rem;
+  z-index: 5;
+}
+
+#about summary {
+  cursor: pointer;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+}
+
+#about p {
+  margin: 0.4rem 0;
+}
+
+#about a {
+  color: inherit;
+}

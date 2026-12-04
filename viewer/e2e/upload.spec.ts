@@ -110,6 +110,8 @@ test("explains an unreachable server in German with a remedy", async ({ page }) 
   await page.route("**/api/**", (route) => route.abort("connectionrefused"));
   await page.goto("./upload.html");
   await expect(page.locator("#upload-error-text")).toContainText("nicht erreichbar. Abhilfe:");
+  await expect(page.locator("#about-license")).toContainText("AGPL-3.0-or-later"); // KAN-74
+  await expect(page.locator("#source-link")).toHaveAttribute("href", /^https?:\/\//);
 });
 
 test("shows cause and hints of a refused upload", async ({ page }) => {

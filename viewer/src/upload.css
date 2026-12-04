@@ -112,3 +112,21 @@ body.upload-page {
 .upload-page .back a {
   color: var(--accent);
 }
+
+.upload-page #about {
+  position: static; /* the viewer's notice floats over the scene; here it ends the page */
+  max-width: none;
+  background: none;
+  padding: 0;
+  margin-top: 2rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.upload-page #about p {
+  margin: 0.2rem 0;
+}
+
+.upload-page #about a {
+  color: var(--accent);
+}

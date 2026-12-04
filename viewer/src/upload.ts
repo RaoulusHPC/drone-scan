@@ -5,6 +5,7 @@
 
 import "./style.css";
 import "./upload.css";
+import { aboutView } from "./about";
 import {
   type Flight,
   RateMeter,
@@ -56,6 +57,12 @@ const ui = {
   flightList: el<HTMLUListElement>("flight-list"),
   flightsEmpty: el<HTMLParagraphElement>("flights-empty"),
 };
+
+// source code notice (KAN-74, AGPL-3.0 section 13), as on the viewer page
+const about = aboutView(__BUILD_INFO__);
+el<HTMLParagraphElement>("about-license").textContent = about.licenseText;
+el<HTMLParagraphElement>("about-version").textContent = about.versionText;
+Object.assign(el<HTMLAnchorElement>("source-link"), { textContent: about.linkText, href: about.href });
 
 let controller: AbortController | null = null;
 let wakeLock: WakeLockSentinel | null = null;
