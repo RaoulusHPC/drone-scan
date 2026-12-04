@@ -32,6 +32,11 @@ licenses:
 # calibrate`; not part of the Docker images. Re-check before adding OpenCV to an image or a
 # release bundle. Not visible to the gate, which reads only the package metadata.
 
+# Spark (@sparkjsdev/spark 2.4.0, MIT, viewer/) inlines a Rust/WASM module (spark-rs/spark-lib, MIT)
+# and fflate (MIT) in dist/spark.module.js. Crates per upstream rust/Cargo.lock v2.4.0: MIT,
+# Apache-2.0, Zlib, 0BSD/BSD/CC0/BSL-1.0 options only (license-auditor KAN-43, 2026-11-26). Not
+# visible to the gate, which reads only package metadata. Re-check on every Spark upgrade.
+
 # Additionally allowed for model weights and data in models.lock (ADR-0007: CC-BY-4.0 for data).
 data_licenses:
   - CC-BY-4.0
