@@ -35,13 +35,18 @@ from starlette.concurrency import run_in_threadpool
 from dronescan import __version__
 from dronescan.capture.camera import CameraError, CameraProfile, available_cameras, load_camera
 from dronescan.capture.scan import (
+    NAME_MAX,
+    NOTES_MAX,
     SCAN_FILE,
     FlightMeta,
     ScanError,
     ScanMeta,
     add_flight,
     create_scan,
+    display_name,
+    load_info,
     load_scan,
+    update_info,
 )
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import Settings, available_profiles
@@ -55,6 +60,7 @@ from dronescan.server.queue import (
     StageName,
     stage_command,
 )
+from dronescan.server.scans import ScanStatus, disk_usage, purge_trash, scan_status
 from dronescan.server.source_notice import SourceNotice, build_notice
 from dronescan.server.store import DB_NAME, FINAL, Job, JobEvent, JobStore
 from dronescan.server.uploads import (
@@ -120,6 +126,16 @@ class ScanSummary(BaseModel):
     name: str
     created: datetime
     flights: int
+    notes: str
+    status: ScanStatus = Field(
+        description="From the newest job and the compress result; ready: the walkthrough opens."
+    )
+    size_bytes: int = Field(description="Disk usage of the scan directory.")
+
+
+class ScanUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=NAME_MAX)
+    notes: str | None = Field(default=None, max_length=NOTES_MAX)
 
 
 class StageResult(BaseModel):
@@ -209,6 +225,7 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if run_queue:
             queue.start()  # holds the workspace lock: no other server uses these uploads
+            await run_in_threadpool(purge_trash, workspace)
             await run_in_threadpool(purge_stale, workspace, server.upload_stale_h * 3600)
         try:
             yield
@@ -295,21 +312,39 @@ def create_app(
         return Health(version=__version__)
 
     # --- scans and flights -------------------------------------------------------------
+    def summary(path: Path, meta: ScanMeta, latest_job: Job | None) -> ScanSummary:
+        try:
+            info = load_info(path)
+        except ScanError as exc:
+            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+        return ScanSummary(
+            id=meta.id,
+            name=display_name(meta, info),
+            created=meta.created,
+            flights=len(meta.flights),
+            notes=info.notes,
+            status=scan_status(path, meta.flights, latest_job),
+            size_bytes=disk_usage(path),
+        )
+
+    def latest_job(scan_id: str) -> Job | None:
+        return next(iter(store.jobs(scan_id)), None)
+
     @app.get(f"{API_PREFIX}/scans", tags=["scans"])
     def list_scans() -> list[ScanSummary]:
+        """All scans, newest first, with status and disk usage."""
+        latest: dict[str, Job] = {}
+        for job in store.jobs():  # newest first: the first job per scan wins
+            latest.setdefault(job.scan_id, job)
         scans: list[ScanSummary] = []
-        for path in sorted(p for p in workspace.iterdir() if (p / SCAN_FILE).is_file()):
+        for path in workspace.iterdir():
+            if not _SCAN_ID.fullmatch(path.name) or not (path / SCAN_FILE).is_file():
+                continue  # also skips scans being deleted (.deleted-*)
             try:
-                meta = load_scan(path)
-            except ScanError:
+                scans.append(summary(path, load_scan(path), latest.get(path.name)))
+            except (ScanError, ApiError):
                 log.warning("scan_unreadable")
-                continue
-            scans.append(
-                ScanSummary(
-                    id=meta.id, name=meta.name, created=meta.created, flights=len(meta.flights)
-                )
-            )
-        return scans
+        return sorted(scans, key=lambda scan: (scan.created, scan.id), reverse=True)
 
     @app.post(f"{API_PREFIX}/scans", status_code=201, tags=["scans"])
     def new_scan(body: ScanCreate) -> ScanMeta:
@@ -320,7 +355,38 @@ def create_app(
 
     @app.get(f"{API_PREFIX}/scans/{{scan_id}}", tags=["scans"])
     def get_scan(scan_id: str) -> ScanMeta:
-        return read_scan(scan_id)
+        meta = read_scan(scan_id)
+        try:
+            return meta.model_copy(
+                update={"name": display_name(meta, load_info(scan_dir(scan_id)))}
+            )
+        except ScanError as exc:
+            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+
+    @app.patch(f"{API_PREFIX}/scans/{{scan_id}}", tags=["scans"])
+    def edit_scan(scan_id: str, body: ScanUpdate) -> ScanSummary:
+        """Rename the scan and/or replace its notes. The id stays; no cached result is lost."""
+        path = scan_dir(scan_id)
+        meta = read_scan(scan_id)
+        try:
+            update_info(path, body.name, body.notes)
+        except ScanError as exc:
+            raise ApiError(422, "server.invalid_request", str(exc)) from exc
+        return summary(path, meta, latest_job(scan_id))
+
+    @app.delete(f"{API_PREFIX}/scans/{{scan_id}}", status_code=204, tags=["scans"])
+    def delete_scan(scan_id: str) -> Response:
+        """Delete the scan with all videos, results and its job history.
+
+        Refused (409) while a job of the scan waits or runs. The UI asks for confirmation.
+        """
+        scan_dir(scan_id)
+        try:
+            trash = queue.delete_scan(scan_id)
+        except JobStateError as exc:
+            raise ApiError(409, exc.code) from exc
+        shutil.rmtree(trash, ignore_errors=True)  # leftovers: purge_trash at the next start
+        return Response(status_code=204)
 
     @app.get(f"{API_PREFIX}/scans/{{scan_id}}/flights", tags=["flights"])
     def list_flights(scan_id: str) -> list[FlightMeta]:
@@ -561,7 +627,7 @@ def create_app(
             profile = body.profile or settings.profile
             return queue.submit(body.scan_id, list(body.stages), profile, body.force)
         except JobStateError as exc:
-            raise ApiError(409, exc.code) from exc
+            raise ApiError(404 if exc.code == "server.scan_not_found" else 409, exc.code) from exc
 
     @app.get(f"{API_PREFIX}/jobs", tags=["jobs"])
     def list_jobs(scan_id: str | None = None) -> list[Job]:

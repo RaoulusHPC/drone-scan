@@ -36,10 +36,12 @@ from typing import IO, Literal
 
 import structlog
 
+from dronescan.capture.scan import SCAN_FILE
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, ServerSettings, load_settings
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
 from dronescan.server.procs import process_start_ticks, stop_stage_group
+from dronescan.server.scans import move_to_trash
 from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStatus, new_job_id
 
 JOBS_DIR = "jobs"
@@ -157,6 +159,8 @@ class JobQueue:
 
     def submit(self, scan_id: str, stages: list[str], profile: str | None, force: bool) -> Job:
         with self._lock:
+            if not (self.workspace / scan_id / SCAN_FILE).is_file():  # deleted meanwhile
+                raise JobStateError("server.scan_not_found")
             if any(j.status in ("queued", "running") for j in self.store.jobs(scan_id)):
                 raise JobStateError("server.job_conflict")
             job = Job(id=new_job_id(), scan_id=scan_id, stages=stages, profile=profile, force=force)
@@ -164,6 +168,20 @@ class JobQueue:
         self._wake.set()
         log.info("job_queued", job_id=job.id, stages=stages)
         return job
+
+    def delete_scan(self, scan_id: str) -> Path:
+        """Take ``scan_id`` out of the workspace and drop its job history (KAN-55).
+
+        The directory is renamed under the lock (no job can be submitted for it afterwards) and
+        returned; the caller removes it. Refused while a job of the scan waits or runs.
+        """
+        with self._lock:
+            if self.active_job(scan_id) is not None:
+                raise JobStateError("server.job_conflict")
+            trash = move_to_trash(self.workspace, scan_id)
+            self.store.delete_jobs(scan_id)
+        log.info("scan_deleted")  # no id: ids are slugs of names
+        return trash
 
     def cancel(self, job_id: str) -> Job:
         """Cancel ``job_id``; a running job is returned still running and ends asynchronously

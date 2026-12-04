@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Scan overview helpers (KAN-55, US-040 AC 1): status texts, date, size, links.
+import { describe, expect, it } from "vitest";
+import { parseParams } from "../src/params";
+import {
+  type ScanStatus,
+  type ScanSummary,
+  flightsText,
+  formatDate,
+  formatSize,
+  statusText,
+  statusTone,
+  totalText,
+  uploadHref,
+  walkthroughHref,
+} from "../src/scans-view";
+
+const ALL: ScanStatus[] = ["empty", "uploaded", "queued", "running", "failed", "cancelled", "interrupted", "ready"];
+
+describe("status", () => {
+  it("has a German text for every status of the API", () => {
+    const texts = ALL.map(statusText);
+    expect(new Set(texts).size).toBe(ALL.length);
+    for (const text of texts) expect(text).toMatch(/^[A-ZÄÖÜ]/);
+    expect(statusText("ready")).toBe("Begehung bereit");
+  });
+
+  it("groups the status into tones", () => {
+    expect(ALL.map(statusTone)).toEqual(["idle", "idle", "busy", "busy", "error", "error", "error", "ok"]);
+  });
+});
+
+describe("formatting", () => {
+  it("shows the creation date in German local time", () => {
+    expect(formatDate("2026-12-04T20:40:00Z", "Europe/Berlin")).toBe("04.12.2026, 21:40");
+    expect(formatDate("kein Datum")).toBe("–");
+  });
+
+  it("shows small scans in kB and large ones in MB/GB", () => {
+    expect(formatSize(0)).toBe("1 kB");
+    expect(formatSize(5_300)).toBe("6 kB");
+    expect(formatSize(250_000_000)).toMatch(/MB$/);
+    expect(formatSize(4_500_000_000)).toMatch(/GB$/);
+  });
+
+  it("counts flights and sums the disk usage", () => {
+    expect([flightsText(0), flightsText(1), flightsText(3)]).toEqual(["0 Flüge", "1 Flug", "3 Flüge"]);
+    const scan = (size_bytes: number): ScanSummary => ({
+      id: "a",
+      name: "A",
+      created: "2026-12-04T20:40:00Z",
+      flights: 1,
+      notes: "",
+      status: "ready",
+      size_bytes,
+    });
+    expect(totalText([scan(2_000), scan(3_000)])).toBe("2 Scans · 5 kB belegt");
+  });
+});
+
+describe("links", () => {
+  it("opens the walkthrough with the scene and quality report of the API (same origin)", () => {
+    const href = walkthroughHref("haus-eg");
+    const page = new URL(href, "http://127.0.0.1:5173/scans.html");
+    const params = parseParams(page.search, page.href);
+    expect(params.scene).toBe("/api/scans/haus-eg/results/compress/files/scene.spz");
+    expect(params.quality).toBe("/api/scans/haus-eg/results/ingest");
+    expect(params.sceneGiven).toBe(true);
+    expect(params.foreignUrl).toBe(false);
+  });
+
+  it("preselects the scan on the upload page", () => {
+    expect(uploadHref("haus-eg")).toBe("./upload.html?scan=haus-eg");
+  });
+});

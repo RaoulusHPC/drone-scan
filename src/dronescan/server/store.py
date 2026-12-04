@@ -169,6 +169,15 @@ class JobStore:
             ).fetchall()
         return [Job.model_validate_json(row[0]) for row in rows]
 
+    def delete_jobs(self, scan_id: str) -> int:
+        """Remove all jobs of ``scan_id`` and their events (scan deleted); returns the count."""
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM job_events WHERE job_id IN (SELECT id FROM jobs WHERE scan_id = ?)",
+                (scan_id,),
+            )
+            return conn.execute("DELETE FROM jobs WHERE scan_id = ?", (scan_id,)).rowcount
+
     def save(self, job: Job, event: JobEvent | None = None) -> Job:
         """Store the new state of ``job`` (and its event) atomically."""
         with self._connect() as conn:

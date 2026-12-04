@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Scan overview of the PWA (KAN-55, US-040): all scans with status, date, disk usage and notes;
+// rename, edit notes and delete (after a confirmation dialog). Talks to GET/PATCH/DELETE
+// /api/scans; the pure helpers are in src/scans-view.ts.
+
+import "./style.css";
+import "./upload.css";
+import "./scans.css";
+import { aboutView } from "./about";
+import {
+  NAME_MAX,
+  NOTES_MAX,
+  type ScanSummary,
+  flightsText,
+  formatDate,
+  formatSize,
+  statusText,
+  statusTone,
+  totalText,
+  uploadHref,
+  walkthroughHref,
+} from "./scans-view";
+import { UploadError, apiError } from "./upload-client";
+
+const SERVER_UNREACHABLE =
+  "Der drone-scan-Server ist nicht erreichbar. Abhilfe: auf dem Laptop `drone-scan serve` starten " +
+  "und die Seite neu laden.";
+
+function el<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`#${id} missing in scans.html`);
+  return node as T;
+}
+
+const ui = {
+  list: el<HTMLUListElement>("scan-list"),
+  loading: el<HTMLParagraphElement>("scans-loading"),
+  empty: el<HTMLParagraphElement>("scans-empty"),
+  total: el<HTMLParagraphElement>("scans-total"),
+  error: el<HTMLDivElement>("scans-error"),
+  errorText: el<HTMLParagraphElement>("scans-error-text"),
+  errorHints: el<HTMLUListElement>("scans-error-hints"),
+  dialog: el<HTMLDialogElement>("delete-dialog"),
+  dialogText: el<HTMLParagraphElement>("delete-text"),
+};
+
+// source code notice (KAN-74, AGPL-3.0 section 13), as on the other pages
+const about = aboutView(__BUILD_INFO__);
+el<HTMLParagraphElement>("about-license").textContent = about.licenseText;
+el<HTMLParagraphElement>("about-version").textContent = about.versionText;
+Object.assign(el<HTMLAnchorElement>("source-link"), { textContent: about.linkText, href: about.href });
+
+let scans: ScanSummary[] = [];
+
+function showError(err: unknown): void {
+  const known = err instanceof UploadError;
+  ui.errorText.textContent = known ? err.message : SERVER_UNREACHABLE;
+  ui.errorHints.replaceChildren(
+    ...(known ? err.hints : []).map((hint) => Object.assign(document.createElement("li"), { textContent: hint })),
+  );
+  ui.error.hidden = false;
+}
+
+function clearError(): void {
+  ui.error.hidden = true;
+}
+
+async function request(url: string, init?: RequestInit): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch {
+    throw new UploadError(SERVER_UNREACHABLE, null, [], true);
+  }
+  if (!response.ok) throw await apiError(response);
+  return response;
+}
+
+function scanUrl(id: string): string {
+  return `/api/scans/${encodeURIComponent(id)}`;
+}
+
+function node<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props: Partial<HTMLElementTagNameMap[K]> = {},
+  ...children: (Node | string)[]
+): HTMLElementTagNameMap[K] {
+  const element = Object.assign(document.createElement(tag), props);
+  element.append(...children);
+  return element;
+}
+
+function card(scan: ScanSummary): HTMLLIElement {
+  const item = node("li", { className: "scan-card" });
+  item.dataset["scan"] = scan.id;
+
+  const badge = node("span", { className: "badge", textContent: statusText(scan.status) });
+  badge.dataset["tone"] = statusTone(scan.status);
+  badge.dataset["status"] = scan.status;
+  const meta = node("p", {
+    className: "scan-meta",
+    textContent: `Angelegt ${formatDate(scan.created)} · ${flightsText(scan.flights)} · ${formatSize(scan.size_bytes)}`,
+  });
+  const notes = node("p", { className: "notes-preview", textContent: scan.notes, hidden: !scan.notes });
+
+  const actions = node("div", { className: "actions" });
+  if (scan.status === "ready") {
+    actions.append(node("a", { className: "button primary", href: walkthroughHref(scan.id), textContent: "Begehung öffnen" }));
+  }
+  actions.append(node("a", { className: "button", href: uploadHref(scan.id), textContent: "Video hochladen" }));
+  const remove = node("button", { type: "button", className: "button danger delete-button", textContent: "Löschen" });
+  remove.addEventListener("click", () => confirmDelete(scan));
+  actions.append(remove);
+
+  item.append(node("header", {}, node("h2", { textContent: scan.name }), badge), meta, notes, actions, editor(scan));
+  return item;
+}
+
+/** Rename and notes, folded away under "Bearbeiten". */
+function editor(scan: ScanSummary): HTMLDetailsElement {
+  const nameId = `name-${scan.id}`;
+  const notesId = `notes-${scan.id}`;
+  const name = node("input", { id: nameId, className: "name-input", type: "text", value: scan.name, maxLength: NAME_MAX, required: true, autocomplete: "off" });
+  const notes = node("textarea", { id: notesId, className: "notes-input", value: scan.notes, maxLength: NOTES_MAX, placeholder: "z. B. Kunde, Termin, Besonderheiten" });
+  const save = node("button", { type: "submit", className: "button primary", textContent: "Speichern" });
+  const state = node("span", { className: "save-state", role: "status" });
+  const form = node(
+    "form",
+    {},
+    node("label", { htmlFor: nameId, textContent: "Name" }),
+    name,
+    node("label", { htmlFor: notesId, textContent: "Notizen" }),
+    notes,
+    node("div", { className: "actions" }, save, state),
+  );
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const changes: { name?: string; notes?: string } = {};
+    if (name.value.trim() !== scan.name) changes.name = name.value;
+    if (notes.value.trim() !== scan.notes) changes.notes = notes.value;
+    if (!name.value.trim()) {
+      state.textContent = "Der Name darf nicht leer sein.";
+      return;
+    }
+    if (Object.keys(changes).length === 0) {
+      state.textContent = "Keine Änderungen.";
+      return;
+    }
+    save.disabled = true;
+    state.textContent = "Wird gespeichert …";
+    void saveScan(scan.id, changes)
+      .then(() => clearError())
+      .catch((err: unknown) => {
+        state.textContent = "";
+        showError(err);
+      })
+      .finally(() => {
+        save.disabled = false;
+      });
+  });
+  return node("details", { className: "editor" }, node("summary", { textContent: "Umbenennen / Notizen" }), form);
+}
+
+async function saveScan(id: string, changes: { name?: string; notes?: string }): Promise<void> {
+  const response = await request(scanUrl(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changes),
+  });
+  const updated = (await response.json()) as ScanSummary;
+  scans = scans.map((scan) => (scan.id === id ? updated : scan));
+  const old = ui.list.querySelector<HTMLLIElement>(`li[data-scan="${CSS.escape(id)}"]`);
+  const fresh = card(updated);
+  const state = fresh.querySelector<HTMLElement>(".save-state");
+  if (state) state.textContent = "Gespeichert.";
+  fresh.querySelector("details")?.setAttribute("open", "");
+  old?.replaceWith(fresh);
+}
+
+function confirmDelete(scan: ScanSummary): void {
+  ui.dialogText.textContent = `„${scan.name}“ (${flightsText(scan.flights)}, ${formatSize(scan.size_bytes)}) wird gelöscht.`;
+  ui.dialog.returnValue = "";
+  ui.dialog.onclose = () => {
+    if (ui.dialog.returnValue === "delete") void deleteScan(scan.id);
+  };
+  ui.dialog.showModal();
+}
+
+async function deleteScan(id: string): Promise<void> {
+  clearError();
+  try {
+    await request(scanUrl(id), { method: "DELETE" });
+    scans = scans.filter((scan) => scan.id !== id);
+    render();
+  } catch (err) {
+    showError(err);
+  }
+}
+
+function render(): void {
+  ui.list.replaceChildren(...scans.map(card));
+  ui.empty.hidden = scans.length > 0;
+  ui.total.textContent = scans.length > 0 ? totalText(scans) : "";
+}
+
+async function load(): Promise<void> {
+  try {
+    scans = (await (await request("/api/scans")).json()) as ScanSummary[];
+    render();
+    document.body.dataset["state"] = "ready";
+  } catch (err) {
+    showError(err);
+    document.body.dataset["state"] = "error";
+  } finally {
+    ui.loading.hidden = true;
+  }
+}
+
+void load();

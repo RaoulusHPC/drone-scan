@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Scan overview (KAN-55, US-040) against an in-memory fake of GET/PATCH/DELETE /api/scans.
+// Synthetic data only (CLAUDE.md rule 3); the real server is covered by tests/test_server_scans.py.
+import { type Page, expect, test } from "@playwright/test";
+import type { ScanSummary } from "../src/scans-view";
+
+function fixtures(): ScanSummary[] {
+  return [
+    { id: "buero-og", name: "Büro OG", created: "2026-12-04T09:15:00Z", flights: 2, notes: "", status: "ready", size_bytes: 2_400_000_000 },
+    { id: "wohnung-eg", name: "Wohnung EG", created: "2026-12-01T16:00:00Z", flights: 0, notes: "Schlüssel beim Hausmeister", status: "empty", size_bytes: 4_000 },
+  ];
+}
+
+/** Serves the scans; ``busy`` ids answer DELETE with 409 like a running job. Returns the requests. */
+async function serve(page: Page, scans: ScanSummary[], busy: string[] = []): Promise<string[]> {
+  const log: string[] = [];
+  await page.route("**/api/scans**", async (route) => {
+    const request = route.request();
+    const id = decodeURIComponent(new URL(request.url()).pathname.split("/")[3] ?? "");
+    log.push(`${request.method()} ${id}`.trim());
+    const json = (status: number, body: unknown) =>
+      route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    const index = scans.findIndex((scan) => scan.id === id);
+    if (request.method() === "GET" && !id) return json(200, scans);
+    if (index < 0) return json(404, { code: "server.scan_not_found", cause: "Den angefragten Scan gibt es im Workspace nicht.", hints: [] });
+    if (request.method() === "PATCH") {
+      const changes = request.postDataJSON() as { name?: string; notes?: string };
+      const scan = scans[index] as ScanSummary;
+      scans[index] = { ...scan, name: changes.name?.trim() ?? scan.name, notes: changes.notes?.trim() ?? scan.notes };
+      return json(200, scans[index]);
+    }
+    if (request.method() === "DELETE") {
+      if (busy.includes(id)) {
+        return json(409, {
+          code: "server.job_conflict",
+          cause: "Für diesen Scan wartet oder läuft bereits ein Job.",
+          hints: ["Abhilfe: den laufenden Job abwarten oder abbrechen."],
+        });
+      }
+      scans.splice(index, 1);
+      return route.fulfill({ status: 204 });
+    }
+    return json(405, {});
+  });
+  return log;
+}
+
+test("lists the scans with name, date, status, size and notes (AC 1)", async ({ page }) => {
+  /** Given two scans, When the overview opens, Then each shows name, date, status, flights, size, notes
+   *  and only the ready one offers the walkthrough. */
+  await serve(page, fixtures());
+  await page.goto("./scans.html");
+
+  const cards = page.locator(".scan-card");
+  await expect(cards.locator("h2")).toHaveText(["Büro OG", "Wohnung EG"]);
+  const office = page.locator('li[data-scan="buero-og"]');
+  await expect(office.locator(".badge")).toHaveText("Begehung bereit");
+  await expect(office.locator(".scan-meta")).toContainText("2 Flüge");
+  await expect(office.locator(".scan-meta")).toContainText("2,24 GB");
+  await expect(office.locator(".scan-meta")).toContainText("2026");
+  await expect(office.getByRole("link", { name: "Begehung öffnen" })).toHaveAttribute("href", /scene=%2Fapi%2Fscans%2Fbuero-og%2F/);
+  const flat = page.locator('li[data-scan="wohnung-eg"]');
+  await expect(flat.locator(".badge")).toHaveText("Kein Video");
+  await expect(flat.locator(".notes-preview")).toHaveText("Schlüssel beim Hausmeister");
+  await expect(flat.getByRole("link", { name: "Begehung öffnen" })).toHaveCount(0);
+  await expect(flat.getByRole("link", { name: "Video hochladen" })).toHaveAttribute("href", "./upload.html?scan=wohnung-eg");
+  await expect(page.locator("#scans-total")).toHaveText("2 Scans · 2,24 GB belegt");
+});
+
+test("renames a scan and edits its notes (AC 1)", async ({ page }) => {
+  /** Given a scan, When name and notes are changed and saved, Then the card shows both and only PATCH was sent. */
+  const log = await serve(page, fixtures());
+  await page.goto("./scans.html");
+  const flat = page.locator('li[data-scan="wohnung-eg"]');
+
+  await flat.getByText("Umbenennen / Notizen").click();
+  await flat.getByLabel("Name").fill("Familie Muster");
+  await flat.getByLabel("Notizen").fill("Besichtigung Freitag 10 Uhr");
+  await flat.getByRole("button", { name: "Speichern" }).click();
+
+  await expect(flat.locator("h2")).toHaveText("Familie Muster");
+  await expect(flat.locator(".notes-preview")).toHaveText("Besichtigung Freitag 10 Uhr");
+  await expect(flat.locator(".save-state")).toHaveText("Gespeichert.");
+  expect(log).toEqual(["GET", "PATCH wohnung-eg"]);
+
+  await flat.getByLabel("Name").fill("  ");
+  await flat.getByRole("button", { name: "Speichern" }).click();
+  await expect(flat.locator(".save-state")).toHaveText("Der Name darf nicht leer sein.");
+  expect(log).toHaveLength(2);
+});
+
+test("deletes a scan only after the confirmation (AC 2)", async ({ page }) => {
+  /** Given two scans, When delete is cancelled in the dialog, Then nothing is sent;
+   *  When it is confirmed, Then the scan disappears from the list. */
+  const log = await serve(page, fixtures());
+  await page.goto("./scans.html");
+  const office = page.locator('li[data-scan="buero-og"]');
+
+  await office.getByRole("button", { name: "Löschen" }).click();
+  await expect(page.locator("#delete-dialog")).toBeVisible();
+  await expect(page.locator("#delete-text")).toContainText("„Büro OG“");
+  await page.getByRole("button", { name: "Abbrechen" }).click();
+  await expect(page.locator("#delete-dialog")).toBeHidden();
+  await expect(page.locator(".scan-card")).toHaveCount(2);
+  expect(log).toEqual(["GET"]);
+
+  await office.getByRole("button", { name: "Löschen" }).click();
+  await page.getByRole("button", { name: "Endgültig löschen" }).click();
+
+  await expect(page.locator(".scan-card h2")).toHaveText(["Wohnung EG"]);
+  await expect(page.locator("#scans-total")).toHaveText("1 Scan · 4 kB belegt");
+  expect(log).toEqual(["GET", "DELETE buero-og"]);
+});
+
+test("explains why a scan with a running job cannot be deleted (AC 2)", async ({ page }) => {
+  /** Given a scan whose job runs, When deletion is confirmed, Then the server's cause and remedy are shown
+   *  and the scan stays in the list. */
+  await serve(page, fixtures(), ["buero-og"]);
+  await page.goto("./scans.html");
+
+  await page.locator('li[data-scan="buero-og"]').getByRole("button", { name: "Löschen" }).click();
+  await page.getByRole("button", { name: "Endgültig löschen" }).click();
+
+  await expect(page.locator("#scans-error-text")).toHaveText("Für diesen Scan wartet oder läuft bereits ein Job.");
+  await expect(page.locator("#scans-error-hints li")).toHaveText(["Abhilfe: den laufenden Job abwarten oder abbrechen."]);
+  await expect(page.locator(".scan-card")).toHaveCount(2);
+});
+
+test("shows an empty list and an unreachable server with a remedy", async ({ page }) => {
+  /** Given no scans, Then the empty hint appears; Given no server, Then the remedy appears. */
+  await serve(page, []);
+  await page.goto("./scans.html");
+  await expect(page.locator("#scans-empty")).toBeVisible();
+
+  await page.unroute("**/api/scans**");
+  await page.route("**/api/scans**", (route) => route.abort("connectionrefused"));
+  await page.reload();
+  await expect(page.locator("#scans-error-text")).toContainText("drone-scan serve");
+});
