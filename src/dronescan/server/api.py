@@ -55,6 +55,7 @@ from dronescan.server.queue import (
     StageName,
     stage_command,
 )
+from dronescan.server.source_notice import SourceNotice, build_notice
 from dronescan.server.store import DB_NAME, FINAL, Job, JobEvent, JobStore
 
 API_PREFIX = "/api"
@@ -181,6 +182,7 @@ def create_app(
     store = JobStore(workspace / DB_NAME)
     queue = JobQueue(store, workspace, settings.server, command)
     server = settings.server
+    notice = build_notice(server)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -195,7 +197,9 @@ def create_app(
     app = FastAPI(
         title="drone-scan",
         version=__version__,
-        description="Lokale API: Scans, Flüge, Pipeline-Jobs, Ergebnisse, Fortschritt (SSE).",
+        description="Lokale API: Scans, Flüge, Pipeline-Jobs, Ergebnisse, Fortschritt (SSE).\n\n"
+        + notice.text,
+        license_info={"name": notice.license, "identifier": notice.license},
         openapi_url=f"{API_PREFIX}/openapi.json",
         docs_url=None,
         redoc_url=None,
@@ -257,6 +261,11 @@ def create_app(
         if manifest is None:
             raise ApiError(404, "server.result_not_found")
         return manifest
+
+    # --- source notice (KAN-74) ---
+    @app.get(f"{API_PREFIX}/about", tags=["system"])
+    def about() -> SourceNotice:
+        return notice
 
     # --- health ------------------------------------------------------------------------
     @app.get(f"{API_PREFIX}/health", tags=["system"])

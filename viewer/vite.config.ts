@@ -4,7 +4,8 @@
 // two files the viewer needs under /scan/ (`make viewer-serve` is reachable in the LAN: frames and
 // other images of the flat must never be served).
 
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Connect, Plugin } from "vite";
 import { defineConfig } from "vite";
@@ -37,12 +38,30 @@ function scanFiles(root: string | undefined): Plugin {
   };
 }
 
+const COMMIT = /^[0-9a-f]{7,40}$/;
+
+/** Source code notice (KAN-74, AGPL-3.0 section 13); SOURCE_URL and SOURCE_COMMIT override the defaults. */
+function buildInfo(): { sourceUrl: string; version: string; commit: string | null } {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8")) as { version: string };
+  let commit = COMMIT.test(process.env["SOURCE_COMMIT"] ?? "") ? (process.env["SOURCE_COMMIT"] ?? null) : null;
+  if (!commit) {
+    const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf-8" });
+    if (head.status === 0 && COMMIT.test(head.stdout.trim())) commit = head.stdout.trim();
+  }
+  return {
+    sourceUrl: process.env["SOURCE_URL"] ?? "https://github.com/RaoulusHPC/drone-scan",
+    version: pkg.version,
+    commit,
+  };
+}
+
 export default defineConfig({
   base: "./",
+  define: { __BUILD_INFO__: JSON.stringify(buildInfo()) },
   plugins: [scanFiles(process.env["SCAN"])],
   // THIRD-PARTY-LICENSES.md: licence texts of all bundled npm packages (MIT/Apache notices). Spark's
   // inlined WASM crates are permissive too (license-auditor KAN-43) but not listed by Vite.
-  build: { target: "es2022", chunkSizeWarningLimit: 4096, license: { fileName: "THIRD-PARTY-LICENSES.md" } },
+  build: { target: "es2022", sourcemap: true, chunkSizeWarningLimit: 4096, license: { fileName: "THIRD-PARTY-LICENSES.md" } },
   server: { host: process.env["HOST"] ?? "127.0.0.1", port: Number(process.env["PORT"] ?? 5173), strictPort: true },
   preview: { host: process.env["HOST"] ?? "127.0.0.1", port: Number(process.env["PORT"] ?? 4173), strictPort: true },
 });
