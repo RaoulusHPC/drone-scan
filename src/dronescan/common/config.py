@@ -331,6 +331,18 @@ class ServerSettings(_Section):
         description="Smaller profile the queue retries a stage with once after exit 30 "
         "(None: no retry).",
     )
+    source_url: str = Field(
+        default="https://github.com/RaoulusHPC/drone-scan",
+        pattern=r"^https?://\S+$",
+        description="Public source code of this server (AGPL-3.0 section 13), shown in the API "
+        "and the viewer. Only a link, never fetched. Env: DRONESCAN_SERVER__SOURCE_URL.",
+    )
+    source_commit: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{7,40}$",
+        description="Commit this build comes from (None: read from the checkout, if any). "
+        "Env: DRONESCAN_SERVER__SOURCE_COMMIT.",
+    )
 
 
 class _EnvWithoutProfile(EnvSettingsSource):

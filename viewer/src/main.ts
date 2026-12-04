@@ -5,6 +5,7 @@
 import "./style.css";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 import * as THREE from "three";
+import { aboutView } from "./about";
 import { type SceneFrame, ViewerControls } from "./controls";
 import { FloorMap } from "./floor";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
@@ -43,7 +44,19 @@ const ui = {
   help: el<HTMLParagraphElement>("help"),
   quality: el<HTMLDetailsElement>("quality"),
   stats: el<HTMLPreElement>("stats"),
+  aboutLicense: el<HTMLParagraphElement>("about-license"),
+  aboutVersion: el<HTMLParagraphElement>("about-version"),
+  sourceLink: el<HTMLAnchorElement>("source-link"),
 };
+
+function renderAbout(): void {
+  const view = aboutView(__BUILD_INFO__);
+  ui.aboutLicense.textContent = view.licenseText;
+  ui.aboutVersion.textContent = view.versionText;
+  ui.sourceLink.textContent = view.linkText;
+  ui.sourceLink.href = view.href;
+}
+renderAbout();
 
 function showMessage(text: string, offerFile: boolean): void {
   ui.loading.hidden = true;
