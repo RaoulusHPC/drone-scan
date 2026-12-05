@@ -1023,6 +1023,49 @@ def test_events_report_stage_percent_warnings_and_hints(
     assert ids == sorted(ids)
 
 
+def test_stage_start_events_carry_a_falling_remaining_time(
+    client: TestClient, workspace: Path
+) -> None:
+    """Given a job over the whole pipeline (KAN-53)
+    When its event stream is read
+    Then every stage start event carries a time stamp and the estimated remaining seconds,
+    which fall from stage to stage and equal the profile's start values without history.
+    """
+    job_id = submit(client, new_scan(client, workspace))["id"]
+
+    data = [e["data"] for e in sse(client, job_id)]
+
+    starts = [d for d in data if d["type"] == "stage" and d["stage_status"] == "running"]
+    assert [d["stage"] for d in starts] == ["ingest", "sfm", "recon", "compress"]
+    remaining = [d["remaining_s"] for d in starts]
+    assert remaining == sorted(remaining, reverse=True) and remaining[-1] > 0
+    eta = load_settings().server.eta  # no flights: only the fixed parts count
+    assert remaining[0] == pytest.approx(sum(eta[s].fixed_s for s in eta))
+    assert all("at" in d for d in data)
+
+
+def test_quality_failure_keeps_exit_code_and_catalog_hints(
+    client: TestClient, workspace: Path
+) -> None:
+    """Given an ingest that ends with exit 20 and a catalog code (KAN-53: the page shows the
+    message and the next step)
+    When the job ends
+    Then it is failed with exit code 20, the error code and the hints of the manifest.
+    """
+    hints = catalog.hints("ingest.quality_red")
+    fake = {"ingest": {"exit": 20, "error_code": "ingest.quality_red", "hints": hints}}
+    job_id = submit(client, new_scan(client, workspace, fake))["id"]
+
+    job = wait_for(client, job_id)
+
+    assert (job["status"], job["exit_code"], job["error_code"]) == (
+        "failed",
+        20,
+        "ingest.quality_red",
+    )
+    assert job["hints"] == hints and job["current_stage"] == "ingest"
+
+
 def test_events_resume_after_last_event_id(client: TestClient, workspace: Path) -> None:
     """Given a finished job and the id of an event already seen
     When the stream is opened again with Last-Event-ID

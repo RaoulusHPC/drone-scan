@@ -6,6 +6,7 @@
 import "./style.css";
 import "./upload.css";
 import { aboutView } from "./about";
+import { processHref } from "./process-view";
 import { registerServiceWorker } from "./pwa";
 import {
   type Flight,
@@ -59,6 +60,8 @@ const ui = {
   flightsPanel: el<HTMLElement>("flights-panel"),
   flightList: el<HTMLUListElement>("flight-list"),
   flightsEmpty: el<HTMLParagraphElement>("flights-empty"),
+  processActions: el<HTMLParagraphElement>("process-actions"),
+  processLink: el<HTMLAnchorElement>("process-link"),
 };
 
 // source code notice (KAN-74, AGPL-3.0 section 13), as on the viewer page
@@ -156,6 +159,9 @@ async function showFlights(scanId: string): Promise<void> {
     }),
   );
   ui.flightsEmpty.hidden = flights.length > 0;
+  // one tap from the upload to the 3D model (KAN-53)
+  ui.processActions.hidden = flights.length === 0;
+  ui.processLink.href = processHref(scanId);
   ui.flightsPanel.hidden = false;
 }
 

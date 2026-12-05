@@ -87,3 +87,11 @@ server: # `drone-scan serve` (KAN-52): REST API + job queue; LAN only with --lan
   lan_pair_ttl_min: 10 # one-time pairing token (QR code)
   lan_session_days: 30 # a paired phone stays paired this long
   lan_pair_failures_per_min: 5 # then /pair answers 429
+  # Remaining-time start estimate per stage (KAN-53): fixed_s + per_video_s * video seconds.
+  # Spike 01 on the GTX 1060, 86 s clip: ingest 45 s, sfm 762 s, recon 2975 s (15 000 it.).
+  # Rough values; earlier runs with this profile correct them (median ratio).
+  eta:
+    ingest: { fixed_s: 5, per_video_s: 0.5 }
+    sfm: { fixed_s: 30, per_video_s: 8.5 }
+    recon: { fixed_s: 2950, per_video_s: 0.4 }
+    compress: { fixed_s: 30, per_video_s: 0 }

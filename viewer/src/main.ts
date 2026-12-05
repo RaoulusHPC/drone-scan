@@ -11,7 +11,7 @@ import { type SceneFrame, ViewerControls } from "./controls";
 import { FloorMap } from "./floor";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
 import { type Mode, parseParams } from "./params";
-import { parseQuality, qualityView } from "./quality";
+import { renderQuality } from "./quality-panel";
 import { FpsMeter } from "./stats";
 import { hasWebGL2 } from "./webgl";
 
@@ -93,56 +93,10 @@ function updateModeUi(mode: Mode): void {
   document.body.dataset["mode"] = mode;
 }
 
-function renderQuality(manifest: unknown): void {
-  const q = parseQuality(manifest);
-  if (!q) {
-    ui.quality.hidden = true;
-    return;
-  }
-  const view = qualityView(q);
-  const summary = document.createElement("summary");
-  const lamp = document.createElement("span");
-  lamp.className = `lamp ${view.cssClass}`;
-  lamp.setAttribute("aria-hidden", "true");
-  summary.append(lamp, view.title);
-  const body = document.createElement("div");
-  if (view.flights.length > 0) {
-    const flights = document.createElement("ul");
-    flights.className = "flights";
-    for (const f of view.flights) {
-      const li = document.createElement("li");
-      const fl = document.createElement("span");
-      fl.className = `lamp ${f.cssClass}`;
-      fl.setAttribute("aria-hidden", "true");
-      li.append(fl, f.label);
-      flights.append(li);
-    }
-    body.append(flights);
-  }
-  if (view.hints.length > 0) {
-    const hints = document.createElement("ul");
-    hints.className = "hints";
-    for (const h of view.hints) {
-      const li = document.createElement("li");
-      li.textContent = h;
-      hints.append(li);
-    }
-    body.append(hints);
-  } else {
-    const ok = document.createElement("p");
-    ok.textContent = "Keine Hinweise zur Aufnahme.";
-    body.append(ok);
-  }
-  ui.quality.replaceChildren(summary, body);
-  ui.quality.dataset["light"] = view.cssClass;
-  ui.quality.open = view.light !== "grün";
-  ui.quality.hidden = false;
-}
-
 async function fetchQuality(url: string): Promise<void> {
   try {
     const response = await fetch(url);
-    if (response.ok) renderQuality(await response.json());
+    if (response.ok) renderQuality(ui.quality, await response.json());
   } catch {
     // no quality report next to the scene: no ampel (not an error)
   }
@@ -288,7 +242,7 @@ function start(): void {
     const manifestFile = list.find((f) => f.name.endsWith(".json"));
     if (manifestFile) {
       try {
-        renderQuality(JSON.parse(await manifestFile.text()));
+        renderQuality(ui.quality, JSON.parse(await manifestFile.text()));
       } catch {
         ui.quality.hidden = true;
       }

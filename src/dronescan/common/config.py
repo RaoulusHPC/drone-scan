@@ -304,6 +304,13 @@ class SearchSettings(_Section):
     detector_batch_size: PositiveInt
 
 
+class StageEta(_Section):
+    """Start estimate of one stage's runtime (KAN-53): ``fixed_s + per_video_s * video seconds``."""
+
+    fixed_s: float = Field(ge=0, description="Seconds independent of the video length.")
+    per_video_s: float = Field(ge=0, description="Seconds per second of flight video.")
+
+
 class ServerSettings(_Section):
     """`drone-scan serve` (KAN-52): REST API and job queue; LAN only with `--lan` (KAN-54)."""
 
@@ -353,6 +360,11 @@ class ServerSettings(_Section):
         default=None,
         description="Built PWA served under / (None: viewer/dist of this checkout; missing: "
         "API only). Env: DRONESCAN_SERVER__VIEWER_DIR.",
+    )
+    eta: dict[str, StageEta] = Field(
+        default_factory=dict,
+        description="Remaining-time estimate per stage (KAN-53). Corrected by the median ratio "
+        "of measured to estimated runtime of earlier runs with the same profile.",
     )
     source_url: str = Field(
         default="https://github.com/RaoulusHPC/drone-scan",

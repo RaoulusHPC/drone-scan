@@ -97,6 +97,13 @@ class JobEvent(BaseModel):
     hints: list[str] = []
     error: str | None = None
     error_code: str | None = None
+    at: datetime = Field(default_factory=_now, description="When the event was written (UTC).")
+    remaining_s: float | None = Field(
+        default=None,
+        ge=0,
+        description="Estimated seconds until the job ends, as of ``at`` (stage start events; "
+        "KAN-53). None: no estimate.",
+    )
 
 
 def new_job_id() -> str:
