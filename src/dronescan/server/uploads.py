@@ -171,7 +171,7 @@ class PartialUpload:
         meta = self.meta()
         failed = _Failed(
             filename=meta.filename if meta else "",
-            total=meta.total if meta else 1,
+            total=meta.total if meta else 1,  # meta lost: any valid size, the error matters
             error=UploadFailure(code=code, cause=cause, hints=catalog.hints(code)),
         )
         self._failed.write_text(failed.model_dump_json(), encoding="utf-8")
@@ -239,7 +239,8 @@ class PartialUpload:
             raise ScanError("Der Upload ist unvollständig. Abhilfe: den Upload fortsetzen.")
         profile = load_camera(meta.camera) if meta.camera is not None else None
         video = self.dir / meta.filename
-        self.data.rename(video)
+        if self.data.exists() or not video.is_file():  # else: a crash came after the rename
+            self.data.rename(video)
         try:
             flight = add_flight(scan_dir, video, profile, True)
         except BaseException:
@@ -251,7 +252,7 @@ class PartialUpload:
 
 def pending_uploads(workspace: Path) -> list[tuple[Path, PartialUpload]]:
     """Complete uploads waiting for their scan's job to end, as (scan directory, upload)."""
-    found = []
+    found: list[tuple[Path, PartialUpload]] = []
     for marker in sorted(workspace.glob(f"*/{UPLOAD_DIR}/{PART_PREFIX}*/pending")):
         part_dir = marker.parent
         upload_id = part_dir.name.removeprefix(PART_PREFIX)
@@ -377,6 +378,8 @@ def purge_stale(workspace: Path, max_age_s: float) -> int:
     cutoff = time.time() - max_age_s
     removed = 0
     for entry in workspace.glob(f"*/{UPLOAD_DIR}/*"):
+        if (entry / "pending").is_file():
+            continue  # complete, waits for a job of its scan: added later, never stale
         try:
             paths = [entry, *entry.iterdir()] if entry.is_dir() else [entry]
             newest = max(path.stat().st_mtime for path in paths)

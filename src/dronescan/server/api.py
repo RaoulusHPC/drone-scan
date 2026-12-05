@@ -697,7 +697,9 @@ def create_app(
             await run_in_threadpool(part.discard)
             raise
         finally:
-            queue.end_import(target_dir.name)  # short lock; must also run when cancelled
+            # synchronous on purpose: it must also run when the request is cancelled; the queue
+            # lock is only held briefly (job state changes, renames of scans and flights)
+            queue.end_import(target_dir.name)
 
     def pending_answer(part: PartialUpload) -> JSONResponse:
         status_ = part.status()
@@ -713,15 +715,8 @@ def create_app(
         if done is not None and (done.total, done.flight.source_name) == (chunk.total, name):
             return done.flight  # the first answer got lost
         meta = part.meta()
-        if (
-            part.pending()
-            and meta is not None
-            and (meta.total, meta.filename)
-            == (
-                chunk.total,
-                name,
-            )
-        ):
+        same_file = meta is not None and (meta.total, meta.filename) == (chunk.total, name)
+        if part.pending() and same_file:
             return pending_answer(part)
         return None
 
@@ -846,9 +841,9 @@ def create_app(
         """Discard a partial upload (stale ones are also removed at server start)."""
         part = partial_upload(scan_id, upload_id)
         async with upload_lock(f"{scan_id}/{upload_id}"):
-            if part.status() is None:
+            # through the queue: waits while a pending upload of the scan is being added
+            if not await run_in_threadpool(queue.discard_upload, scan_id, part):
                 raise ApiError(404, "server.upload_not_found")
-            await run_in_threadpool(part.forget)
         return Response(status_code=204)
 
     # --- results -----------------------------------------------------------------------

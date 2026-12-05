@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from dronescan.server.queue import JobQueue
 from dronescan.server.store import JobStore
-from dronescan.server.uploads import PartialUpload
+from dronescan.server.uploads import PartialUpload, purge_stale
 from tests import test_ingest, test_server
 from tests.test_ingest import needs_ffmpeg, panning, write_video
 from tests.test_server import TIMEOUT_S, calls, server_settings, submit, wait_for
@@ -298,3 +298,97 @@ def test_job_submit_waits_for_a_running_flight_import(tmp_path: Path) -> None:
 
     assert submitted.is_set()
     assert queue.import_or_defer("s", lambda: None) is False  # the job is queued now
+
+
+@needs_ffmpeg
+def test_pending_upload_is_added_when_the_running_job_is_cancelled(
+    client: TestClient, workspace: Path, video: bytes
+) -> None:
+    """Given a pending upload into a scan whose job runs
+    When the running job is cancelled
+    Then the flight is added right after the job has ended (PM addition 1)."""
+    scan_id = scan(client, workspace, "Wohnung EG", HELD)
+    job_id = running_job(client, workspace, scan_id)
+    assert upload_in_two_chunks(client, scan_id, video).json()["pending"] is True
+
+    client.post(f"/api/jobs/{job_id}/cancel")
+
+    assert wait_for(client, job_id)["status"] == "cancelled"
+    wait_until(lambda: flights(client, scan_id) == ["f01"], "the flight after the cancel")
+
+
+@needs_ffmpeg
+def test_deleted_pending_upload_is_not_added_after_the_job(
+    client: TestClient, workspace: Path, video: bytes
+) -> None:
+    """Given a pending upload into a scan whose job runs
+    When the client discards it (DELETE) and the job ends
+    Then the answer is 204, the status 404, and no flight is added."""
+    scan_id = scan(client, workspace, "Wohnung EG", HELD)
+    job_id = running_job(client, workspace, scan_id)
+    assert upload_in_two_chunks(client, scan_id, video).json()["pending"] is True
+
+    url = f"/api/scans/{scan_id}/uploads/{UPLOAD_ID}"
+    assert client.delete(url).status_code == 204
+
+    release(workspace, scan_id)
+    wait_for(client, job_id)
+    time.sleep(0.3)  # several worker passes
+    assert client.get(url).status_code == 404
+    assert flights(client, scan_id) == []
+
+
+def test_delete_of_an_upload_waits_for_its_running_import(tmp_path: Path) -> None:
+    """Given a flight import into the scan that has begun
+    When the upload is discarded meanwhile
+    Then the discard waits until the import has ended (never both flight and 204 mid-way)."""
+    workspace = tmp_path / "ws"
+    part = PartialUpload(workspace / "s" / ".uploads", UPLOAD_ID)
+    part.begin("flug1.mp4", 10, None)
+    queue = JobQueue(JobStore(tmp_path / "jobs.db"), workspace, server_settings().server)
+    assert queue.import_or_defer("s", lambda: None) is True
+    discarded = threading.Event()
+
+    def discard() -> None:
+        queue.discard_upload("s", part)
+        discarded.set()
+
+    thread = threading.Thread(target=discard)
+    thread.start()
+    time.sleep(0.2)
+    assert not discarded.is_set()
+    queue.end_import("s")
+    thread.join(timeout=5)
+    assert discarded.is_set() and part.status() is None
+
+
+@needs_ffmpeg
+def test_pending_upload_cut_off_after_its_rename_is_still_added(
+    make_client: Callable[..., TestClient], workspace: Path, video: bytes
+) -> None:
+    """Given a pending upload whose data was already renamed to the video name when the server
+    died (crash during the takeover)
+    When the server starts again
+    Then the video is still added as a flight instead of being lost."""
+    first = make_client(server_settings(), run_queue=False)
+    scan_id = scan(first, workspace, "Wohnung EG", {})
+    part = pending_on_disk(workspace, scan_id, video)
+    part.data.rename(part.dir / "flug1.mp4")
+
+    restarted = make_client()
+
+    assert flights(restarted, scan_id) == ["f01"]
+
+
+def test_stale_cleanup_keeps_pending_uploads(tmp_path: Path) -> None:
+    """Given a pending upload (waiting for a queued job) and an unfinished one, both old
+    When stale uploads are purged
+    Then only the unfinished one is removed: the pending one becomes a flight later."""
+    workspace = tmp_path / "ws"
+    pending = pending_on_disk(workspace, "s", b"x" * 10)
+    other = PartialUpload(workspace / "s" / ".uploads", "1a2b3c4d-old")
+    other.begin("flug2.mp4", 10, None)
+
+    assert purge_stale(workspace, max_age_s=-1) == 1
+
+    assert pending.pending() and other.meta() is None

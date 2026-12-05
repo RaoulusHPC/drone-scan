@@ -49,7 +49,7 @@ from dronescan.server.eta import estimate_stages, remaining_s
 from dronescan.server.procs import process_start_ticks, stop_stage_group
 from dronescan.server.scans import move_to_trash, remove_flight
 from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStatus, new_job_id
-from dronescan.server.uploads import add_pending, pending_uploads
+from dronescan.server.uploads import PartialUpload, add_pending, pending_uploads
 
 JOBS_DIR = "jobs"
 StageName = Literal["ingest", "sfm", "recon", "compress"]
@@ -101,6 +101,7 @@ class JobQueue:
         self._imports_done = threading.Condition(self._lock)
         self._importing: Counter[str] = Counter()  # running flight imports per scan
         self._sweep = threading.Lock()  # one pass over pending uploads at a time
+        self._import_threads: list[threading.Thread] = []  # started on cancel; joined by stop
         self._wake = threading.Event()
         self._stopping = False
         self._cancelled: set[str] = set()
@@ -136,6 +137,8 @@ class JobQueue:
             self._signal(running[1], signal.SIGINT)
         if self._thread is not None:
             self._thread.join()
+        for thread in self._import_threads:  # a half-added flight must not outlive the lock
+            thread.join()
         if self._lock_file is not None:
             self._lock_file.close()
             self._lock_file = None
@@ -221,9 +224,12 @@ class JobQueue:
                 cause = catalog.cause("common.interrupted")
                 cancelled = self._finish(job, "cancelled", error=cause)
                 # uploads that waited for this job: the worker may be busy with another scan
-                threading.Thread(
+                thread = threading.Thread(
                     target=self._import_pending_safely, name="pending-imports", daemon=True
-                ).start()
+                )
+                self._import_threads = [t for t in self._import_threads if t.is_alive()]
+                self._import_threads.append(thread)
+                thread.start()
                 return cancelled
             if job.status != "running":
                 raise JobStateError("server.job_not_cancellable")
@@ -280,6 +286,16 @@ class JobQueue:
                 del self._importing[scan_id]
             self._imports_done.notify_all()
 
+    def discard_upload(self, scan_id: str, part: PartialUpload) -> bool:
+        """DELETE of an upload: waits while a flight is being added to the scan, so a pending
+        upload is either discarded or already a flight, never both. False: unknown upload."""
+        with self._lock:
+            self._wait_for_imports(scan_id)
+            if part.status() is None:
+                return False
+            part.forget()
+        return True
+
     def _wait_for_imports(self, scan_id: str) -> None:
         """Caller holds ``self._lock``: a job must not start while a flight is being added."""
         while self._importing[scan_id] > 0:
@@ -292,7 +308,11 @@ class JobQueue:
             log.error("pending_import_crashed", error_type=type(exc).__name__)
 
     def import_pending(self) -> int:
-        """Add pending uploads of scans without a waiting or running job; returns the count."""
+        """Add pending uploads of scans without a waiting or running job; returns the count.
+
+        A job submitted in the moment between the end of the previous job and this pass runs
+        without the upload (it still sees a stable flight list); the upload follows after it.
+        """
         added = 0
         with self._sweep:
             for scan_dir, part in pending_uploads(self.workspace):
