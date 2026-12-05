@@ -32,7 +32,9 @@ class FakeJobs {
   scan: ScanSummary = { ...SCAN };
   /** Jobs of the scan before the page opens (newest first). */
   history: Job[] = [];
-  flights: { id: string; added: string }[] = [{ id: "f01", added: "2026-12-04T09:20:00Z" }];
+  flights: { id: string; added: string; source_name: string; duration_s: number }[] = [
+    { id: "f01", added: "2026-12-04T09:20:00Z", source_name: "flug1.mp4", duration_s: 90 },
+  ];
   /** Answer of GET …/events; 200 serves the events, anything else refuses the stream. */
   eventsStatus = 200;
   ingestDone = false;
@@ -328,13 +330,50 @@ test("exit 20 stays visible until a new video is uploaded (AC 2)", async ({ page
   await expect(page.locator("#result-panel")).toContainText("Die Aufnahme reicht für ein 3D-Modell nicht aus.");
   await expect(page.locator("#quality summary")).toHaveText("Aufnahmequalität unzureichend");
 
-  fake.flights = [...fake.flights, { id: "f02", added: "2026-12-04T11:00:00Z" }];
+  fake.flights = [...fake.flights, { id: "f02", added: "2026-12-04T11:00:00Z", source_name: "flug2.mp4", duration_s: 60 }];
   fake.scan = { ...fake.scan, flights: 2 };
   await page.reload();
 
   await expect(page.getByRole("button", { name: "Verarbeiten" })).toBeVisible();
   await expect(page.locator("#result-panel")).toBeHidden();
   await expect(page.locator("#quality")).toBeHidden();
+});
+
+test("after exit 20 'Video ersetzen' removes the flight and leads to the upload page (KAN-83)", async ({ page }) => {
+  /** Given the last job failed with exit 20, When "Video ersetzen" is confirmed, Then DELETE is sent for the
+   *  chosen flight and the page goes to the upload page of the scan; cancelling sends nothing. */
+  const fake = new FakeJobs();
+  fake.light = "rot";
+  fake.ingestDone = true;
+  fake.scan = { ...SCAN, status: "failed", flights: 2 };
+  fake.history = [failedQualityJob(fake)];
+  fake.flights = [
+    { id: "f01", added: "2026-12-04T09:20:00Z", source_name: "alt.mp4", duration_s: 90 },
+    { id: "f02", added: "2026-12-04T09:40:00Z", source_name: "dunkel.mp4", duration_s: 65 },
+  ];
+  await serve(page, fake, () => {});
+  const removed: string[] = [];
+  await page.route(`**/api/scans/${SCAN.id}/flights/*`, (route) => {
+    removed.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`);
+    return route.fulfill({ status: 204 });
+  });
+  await page.route("**/upload.html**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>upload</title>" }));
+  await page.goto(`./process.html?scan=${SCAN.id}`);
+
+  await page.getByRole("button", { name: "Video ersetzen" }).click();
+  await expect(page.locator("#replace-select")).toHaveValue("f02"); // the newest is preselected
+  await expect(page.locator("#replace-text")).toContainText("dunkel.mp4 · 1:05 min");
+  await page.locator("#replace-select").selectOption("f01");
+  await expect(page.locator("#replace-text")).toContainText("alt.mp4 · 1:30 min");
+  await page.locator("#replace-cancel").click();
+  expect(removed).toEqual([]);
+
+  await page.getByRole("button", { name: "Video ersetzen" }).click();
+  await page.locator("#replace-select").selectOption("f01");
+  await page.locator("#replace-confirm").click();
+
+  await expect(page).toHaveURL(new RegExp(`/upload\\.html\\?scan=${SCAN.id}$`));
+  expect(removed).toEqual([`DELETE /api/scans/${SCAN.id}/flights/f01`]);
 });
 
 test("a refused event stream ends the waiting with a clear message", async ({ page }) => {

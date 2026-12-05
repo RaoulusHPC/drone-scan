@@ -70,8 +70,11 @@ from dronescan.server.queue import (
     stage_command,
 )
 from dronescan.server.scans import (
+    FLIGHT_ID,
+    FlightNotFoundError,
     ScanStatus,
     disk_usage,
+    purge_orphan_flights,
     purge_trash,
     remove_trash,
     scan_status,
@@ -293,6 +296,7 @@ def create_app(
         if run_queue:
             queue.start()  # holds the workspace lock: no other server uses these uploads
             await run_in_threadpool(purge_trash, workspace)
+            await run_in_threadpool(purge_orphan_flights, workspace)
             await run_in_threadpool(purge_stale, workspace, server.upload_stale_h * 3600)
         try:
             yield
@@ -530,6 +534,34 @@ def create_app(
     @app.get(f"{API_PREFIX}/scans/{{scan_id}}/flights", tags=["flights"])
     def list_flights(scan_id: str) -> list[FlightMeta]:
         return read_scan(scan_id).flights
+
+    @app.delete(
+        f"{API_PREFIX}/scans/{{scan_id}}/flights/{{flight_id}}", status_code=204, tags=["flights"]
+    )
+    def remove_flight(scan_id: str, flight_id: str) -> Response:
+        """Remove one flight: its video, its entry in the scan and its derived results (KAN-83).
+
+        The results of the following stages are invalidated, the next job recomputes them.
+        Refused (409) while a job of the scan waits or runs. The UI asks for confirmation.
+        """
+        path = scan_dir(scan_id)
+        if not FLIGHT_ID.fullmatch(flight_id):
+            raise ApiError(404, "server.flight_not_found")
+        try:
+            trash = queue.remove_flight(scan_id, flight_id)
+        except JobStateError as exc:
+            raise ApiError(409, exc.code) from exc
+        except FlightNotFoundError as exc:
+            raise ApiError(404, "server.flight_not_found") from exc
+        except ScanError as exc:  # the scan was deleted meanwhile (or is unreadable)
+            if not (path / SCAN_FILE).is_file():
+                raise ApiError(404, "server.scan_not_found") from exc
+            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+        except OSError as exc:
+            raise ApiError(500, "server.flight_remove_failed") from exc
+        for entry in trash:
+            remove_trash(entry)  # leftovers: purge_orphan_flights at the next start
+        return Response(status_code=204)
 
     upload_locks: dict[str, anyio.Lock] = {}
 

@@ -137,3 +137,74 @@ test("shows an empty list and an unreachable server with a remedy", async ({ pag
   await page.reload();
   await expect(page.locator("#scans-error-text")).toContainText("drone-scan serve");
 });
+
+/** Flights of ``buero-og`` (KAN-83): GET lists them, DELETE removes one like the server does
+ *  (the scan then has fewer flights and is no longer ready). ``busy`` answers 409. */
+async function serveFlights(page: Page, scans: ScanSummary[], log: string[], busy = false): Promise<void> {
+  const flights = [
+    { id: "f01", source_name: "flug1.mp4", duration_s: 65, added: "2026-12-04T09:00:00Z" },
+    { id: "f02", source_name: "flug2.mp4", duration_s: 120, added: "2026-12-04T09:30:00Z" },
+  ];
+  await page.route("**/api/scans/buero-og/flights**", (route) => {
+    const request = route.request();
+    const flight = new URL(request.url()).pathname.split("/")[5] ?? "";
+    log.push(`${request.method()} flights ${flight}`.trim());
+    const json = (status: number, body: unknown) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (request.method() === "GET") return json(200, flights);
+    if (busy) {
+      return json(409, { code: "server.job_conflict", cause: "Für diesen Scan wartet oder läuft bereits ein Job.", hints: ["Abhilfe: den laufenden Job abwarten oder abbrechen."] });
+    }
+    const index = flights.findIndex((f) => f.id === flight);
+    if (index < 0) return json(404, { code: "server.flight_not_found", cause: "Den angefragten Flug gibt es nicht.", hints: [] });
+    flights.splice(index, 1);
+    const scan = scans.find((s) => s.id === "buero-og") as ScanSummary;
+    Object.assign(scan, { flights: flights.length, status: flights.length ? "uploaded" : "empty", size_bytes: 1_000_000_000 });
+    return route.fulfill({ status: 204 });
+  });
+}
+
+test("removes one flight after the confirmation and shows the changed scan (KAN-83)", async ({ page }) => {
+  /** Given a scan with two flights, When "Flug entfernen" is cancelled, Then nothing is sent;
+   *  When it is confirmed, Then DELETE is sent for that flight only and the card shows 1 flight,
+   *  status "Noch nicht verarbeitet" and the other flight. */
+  const scans = fixtures();
+  const log = await serve(page, scans);
+  await serveFlights(page, scans, log);
+  await page.goto("./scans.html");
+  const office = page.locator('li[data-scan="buero-og"]');
+
+  await office.getByText("Videos verwalten").click();
+  await expect(office.locator(".flight-list li")).toHaveText([/flug1\.mp4 · 1:05 min/, /flug2\.mp4 · 2:00 min/]);
+  await office.locator('li[data-flight="f01"]').getByRole("button", { name: "Flug entfernen" }).click();
+  await expect(page.locator("#flight-text")).toContainText("flug1.mp4 · 1:05 min");
+  await expect(page.locator("#flight-text")).toContainText("Danach bleibt 1 Flug im Scan.");
+  await page.locator("#flight-cancel").click();
+  expect(log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
+
+  await office.locator('li[data-flight="f01"]').getByRole("button", { name: "Flug entfernen" }).click();
+  await page.locator("#flight-confirm").click();
+
+  await expect(office.locator(".badge")).toHaveText("Noch nicht verarbeitet");
+  await expect(office.locator(".scan-meta")).toContainText("1 Flug");
+  await expect(office.locator(".flight-list li")).toHaveText([/flug2\.mp4/]);
+  expect(log.filter((l) => l.startsWith("DELETE"))).toEqual(["DELETE flights f01"]);
+  await expect(page.locator("footer #source-link")).toBeVisible(); // source notice (KAN-74) stays
+});
+
+test("explains why a flight cannot be removed while a job runs (KAN-83)", async ({ page }) => {
+  /** Given a scan with a running job (server answers 409), When the removal is confirmed, Then cause and
+   *  remedy are shown and both flights stay listed. */
+  const scans = fixtures();
+  const log = await serve(page, scans);
+  await serveFlights(page, scans, log, true);
+  await page.goto("./scans.html");
+  const office = page.locator('li[data-scan="buero-og"]');
+
+  await office.getByText("Videos verwalten").click();
+  await office.locator('li[data-flight="f02"]').getByRole("button", { name: "Flug entfernen" }).click();
+  await page.locator("#flight-confirm").click();
+
+  await expect(page.locator("#scans-error-text")).toHaveText("Für diesen Scan wartet oder läuft bereits ein Job.");
+  await expect(page.locator("#scans-error-hints li")).toHaveText(["Abhilfe: den laufenden Job abwarten oder abbrechen."]);
+  await expect(office.locator(".flight-list li")).toHaveCount(2);
+});

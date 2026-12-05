@@ -3,10 +3,17 @@
 import { describe, expect, it } from "vitest";
 import { parseParams } from "../src/params";
 import {
+  type FlightSummary,
   type ScanStatus,
   type ScanSummary,
+  canRemoveFlight,
+  flightLabel,
+  flightUrl,
   flightsText,
   formatDate,
+  formatDuration,
+  newestFlight,
+  removeFlightText,
   formatSize,
   statusText,
   statusTone,
@@ -71,5 +78,37 @@ describe("links", () => {
 
   it("preselects the scan on the upload page", () => {
     expect(uploadHref("haus-eg")).toBe("./upload.html?scan=haus-eg");
+  });
+});
+
+describe("removing a flight (KAN-83)", () => {
+  const flight = (id: string, added: string, name = `${id}.mp4`, duration = 65): FlightSummary => ({ id, source_name: name, duration_s: duration, added });
+
+  it("labels a flight with file name and duration", () => {
+    expect(flightLabel(flight("f01", "2026-12-04T09:00:00Z", "flug1.mp4", 65))).toBe("flug1.mp4 · 1:05 min");
+    expect(formatDuration(0)).toBe("0:00 min");
+    expect(formatDuration(599.6)).toBe("10:00 min");
+  });
+
+  it("encodes the ids of the DELETE target", () => {
+    expect(flightUrl("haus-1", "f02")).toBe("/api/scans/haus-1/flights/f02");
+    expect(flightUrl("a/b", "f01/../x")).toBe("/api/scans/a%2Fb/flights/f01%2F..%2Fx");
+  });
+
+  it("allows removal only while no job waits or runs", () => {
+    expect(ALL.filter(canRemoveFlight)).toEqual(["empty", "uploaded", "failed", "cancelled", "interrupted", "ready"]);
+  });
+
+  it("names what goes and what stays in the confirmation", () => {
+    const f = flight("f01", "2026-12-04T09:00:00Z", "flug1.mp4");
+    expect(removeFlightText(f, 0)).toBe("„flug1.mp4 · 1:05 min“ wird entfernt. Danach hat der Scan kein Video mehr.");
+    expect(removeFlightText(f, 1)).toContain("Danach bleibt 1 Flug im Scan.");
+    expect(removeFlightText(f, 3)).toContain("Danach bleiben 3 Flüge im Scan.");
+  });
+
+  it("picks the newest flight", () => {
+    expect(newestFlight([])).toBeUndefined();
+    const list = [flight("f01", "2026-12-04T09:00:00Z"), flight("f02", "2026-12-04T10:00:00Z"), flight("f03", "2026-12-04T09:30:00Z")];
+    expect(newestFlight(list)?.id).toBe("f02");
   });
 });

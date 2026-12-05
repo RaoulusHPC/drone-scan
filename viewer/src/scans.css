@@ -133,7 +133,9 @@
   font-size: 0.9rem;
 }
 
-#delete-dialog {
+#delete-dialog,
+#flight-dialog,
+#replace-dialog {
   max-width: min(28rem, calc(100vw - 2rem));
   color: var(--text);
   background: var(--panel);
@@ -141,13 +143,37 @@
   border-radius: 0.75rem;
 }
 
-#delete-dialog::backdrop {
+#delete-dialog::backdrop,
+#flight-dialog::backdrop,
+#replace-dialog::backdrop {
   background: rgb(0 0 0 / 60%);
 }
 
-#delete-dialog h2 {
+#delete-dialog h2,
+#flight-dialog h2,
+#replace-dialog h2 {
   margin-top: 0;
   font-size: 1.2rem;
+}
+
+/* flights of a scan (KAN-83) */
+.flight-list {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+}
+
+.flight-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+  padding: 0.35rem 0;
+}
+
+.flight-name {
+  overflow-wrap: anywhere;
 }
 
 /* pairing a phone (KAN-54) */
