@@ -40,13 +40,15 @@ test("manifest and service worker make the app installable; nothing private is c
 
   await page.reload(); // now controlled by the worker
   await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
+  await page.goto("./upload.html?scan=familie-mueller"); // query must not reach the cache
   const cached = await page.evaluate(async () => {
     const urls: string[] = [];
     for (const key of await caches.keys()) for (const r of await (await caches.open(key)).keys()) urls.push(r.url);
     return urls;
   });
   expect(cached.some((u) => u.endsWith("/scans.html"))).toBe(true);
-  expect(cached.filter((u) => /\/api\/|\/pair|\.spz$/.test(u))).toEqual([]);
+  expect(cached.filter((u) => /\/api\/|\/pair|\.spz$|\?/.test(u))).toEqual([]);
+  expect(cached.some((u) => u.endsWith("/upload.html"))).toBe(true);
 });
 
 test("the laptop shows a pairing QR code while the server runs with --lan (AC 2)", async ({ page }) => {

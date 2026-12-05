@@ -2,7 +2,7 @@
 // Installable PWA (KAN-54, US-039): service worker registration and cache policy, pairing UI.
 import { describe, expect, it, vi } from "vitest";
 import { expiryText, pairingAvailable, registerServiceWorker, svgImageSource } from "../src/pwa";
-import { SHELL, cacheName, cacheable } from "../src/sw-policy";
+import { SHELL, cacheKey, cacheName, cacheable } from "../src/sw-policy";
 
 const ORIGIN = "https://192.168.50.7:8765";
 
@@ -50,6 +50,12 @@ describe("cacheable", () => {
     for (const path of never) expect(cacheable("GET", new URL(path, ORIGIN), ORIGIN), path).toBe(false);
     expect(cacheable("GET", new URL("https://cdn.example/x.js"), ORIGIN)).toBe(false);
     expect(cacheable("POST", new URL("/scans.html", ORIGIN), ORIGIN)).toBe(false);
+  });
+
+  it("stores pages without their query (scan ids may be names)", () => {
+    /** Given ?scan=<id> or ?scene=..., When the page is cached, Then the key holds origin and path only. */
+    expect(cacheKey(new URL("/upload.html?scan=familie-mueller", ORIGIN))).toBe(`${ORIGIN}/upload.html`);
+    expect(cacheKey(new URL("/?scene=/api/scans/x/results/compress/files/scene.spz", ORIGIN))).toBe(`${ORIGIN}/`);
   });
 
   it("names the cache per build and precaches only shell pages", () => {

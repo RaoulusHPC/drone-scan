@@ -148,7 +148,11 @@ def test_cert_creates_name_constrained_ca_and_server_cert(lan_dir: Path) -> None
         "127.0.0.1/32",
         "::1/128",
         "localhost",
+        ".invalid",  # mail addresses and URIs: never matches
     }
+    assert ca.extensions.get_extension_for_class(
+        x509.ExtendedKeyUsage
+    ).value == x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH])
     assert ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
     assert set(info.hosts) == {LAN_IP, "localhost", "127.0.0.1", "::1"}
     assert leaf.not_valid_after_utc - leaf.not_valid_before_utc <= dt.timedelta(days=398)
@@ -423,17 +427,98 @@ def test_failed_pairing_attempts_are_rate_limited(
     assert blocked.json()["code"] == "server.pairing_rate_limited"
 
 
+def test_rate_limit_is_per_device(tmp_path: Path, viewer_dir: Path, lan_app: LanAccess) -> None:
+    """Given one device that used up its failed attempts,
+    When another device pairs with a valid token,
+    Then it succeeds (one device cannot block pairing for all)."""
+    token, _ = LanState(lan_app.directory).issue_pairing_token(600)
+    noisy = client_for(tmp_path, viewer_dir, lan_app)
+    for _ in range(6):
+        noisy.get("/pair?t=wrong")
+    other = client_for(tmp_path, viewer_dir, lan_app, client=("192.168.50.21", 50000))
+    other.base_url = httpx.URL(LAN_URL)
+    assert other.get(f"/pair?t={token}").status_code == 303
+
+
+@pytest.mark.parametrize("content", ["[]", '{"sessions": [1]}', '{"pairing": {"x": "y"}}', "{"])
+def test_damaged_state_counts_as_empty_and_is_repaired(lan_dir: Path, content: str) -> None:
+    """Given a damaged state.json,
+    When sessions are checked, a token is issued and unpair runs,
+    Then nothing crashes, no session is valid, and the file is rewritten."""
+    state = LanState(lan_dir)
+    lan_dir.mkdir(parents=True)
+    (lan_dir / STATE_FILE).write_text(content)
+    assert not state.session_valid("x")
+    assert state.revoke_all() == 0
+    token, _ = state.issue_pairing_token(60)
+    assert state.redeem(token, 60) is not None
+    assert json.loads((lan_dir / STATE_FILE).read_text()).keys() == {"pairing", "sessions"}
+
+
+def test_ca_key_that_does_not_match_its_certificate_is_refused(lan_dir: Path) -> None:
+    """Given ca.key of another CA (e.g. an interrupted write),
+    When the certificates are ensured,
+    Then nothing is signed with it (server.lan_cert_mismatch) until --force."""
+    certs_for(lan_dir, LAN_IP)
+    other = ec.generate_private_key(ec.SECP256R1())
+    (lan_dir / CA_KEY).write_bytes(
+        other.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    with pytest.raises(LanError) as exc:
+        certs_for(lan_dir, LAN_IP)
+    assert exc.value.code == "server.lan_cert_mismatch"
+    assert certs_for(lan_dir, LAN_IP, force=True).created_ca
+
+
+def test_unpair_ends_open_event_streams(
+    tmp_path: Path, viewer_dir: Path, lan_app: LanAccess
+) -> None:
+    """Given a paired phone that follows a waiting job via SSE,
+    When all devices are unpaired,
+    Then the open stream ends (revocation is not only for new requests)."""
+    token, _ = LanState(lan_app.directory).issue_pairing_token(600)
+    phone = client_for(tmp_path, viewer_dir, lan_app)
+    phone.get(f"/pair?t={token}")
+    headers = {"origin": LAN_URL}
+    assert phone.post("/api/scans", json={"name": "Flur"}, headers=headers).status_code == 201
+    scan_id = phone.get("/api/scans").json()[0]["id"]
+    job = phone.post("/api/jobs", json={"scan_id": scan_id, "stages": ["ingest"]}, headers=headers)
+    assert job.status_code == 201, job.text
+
+    revoker = threading.Timer(0.5, LanState(lan_app.directory).revoke_all)
+    revoker.start()
+    started = time.monotonic()
+    with phone.stream("GET", f"/api/jobs/{job.json()['id']}/events") as stream:
+        for _ in stream.iter_lines():
+            pass
+    revoker.join()
+    assert time.monotonic() - started < 10
+
+
+def test_ipv6_lan_address_is_canonicalised(lan_dir: Path) -> None:
+    """Given an IPv6 ULA written in a long form,
+    When `lan cert` runs,
+    Then the certificate holds the canonical form the browser sends as Host."""
+    result = runner.invoke(cli_app, ["lan", "cert", "--host", "FD00:0::7"])
+    assert result.exit_code == 0, result.output
+    assert "fd00::7" in result.output
+
+
 def test_failure_limiter_window() -> None:
     """Given the limiter with 2 failures per 60 s,
     When the window passes,
     Then requests are allowed again."""
     now = [0.0]
     limiter = FailureLimiter(2, 60, clock=lambda: now[0])
-    limiter.failed()
-    limiter.failed()
-    assert limiter.blocked()
+    limiter.failed("a")
+    limiter.failed("a")
+    assert limiter.blocked("a") and not limiter.blocked("b")
     now[0] = 61
-    assert not limiter.blocked()
+    assert not limiter.blocked("a")
 
 
 def test_host_and_origin_checks_extend_to_the_lan_address_only(

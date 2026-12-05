@@ -3,7 +3,7 @@
 // installed app opens even while the laptop is off. No CDN, no background sync, nothing private
 // in the cache (src/sw-policy.ts). Built to dist/sw.js (vite.config.ts).
 
-import { CACHE_PREFIX, SHELL, cacheName, cacheable } from "./sw-policy";
+import { CACHE_PREFIX, SHELL, cacheKey, cacheName, cacheable } from "./sw-policy";
 
 // Minimal service worker typings (the DOM lib of tsconfig has no WebWorker scope).
 interface ExtendableEvent extends Event {
@@ -48,11 +48,12 @@ async function networkFirst(request: Request): Promise<Response> {
     const response = await fetch(request);
     if (response.ok && response.type === "basic") {
       const copy = response.clone();
-      void caches.open(CACHE).then((cache) => cache.put(request, copy));
+      // stored without the query: ?scan=<id> / ?scene=... may contain names (privacy)
+      void caches.open(CACHE).then((cache) => cache.put(cacheKey(new URL(request.url)), copy));
     }
     return response;
   } catch (err) {
-    const cached = await caches.match(request, { ignoreSearch: request.mode === "navigate" });
+    const cached = await caches.match(cacheKey(new URL(request.url)), { ignoreSearch: true });
     if (cached) return cached;
     throw err;
   }

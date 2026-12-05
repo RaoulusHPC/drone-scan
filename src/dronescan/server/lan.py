@@ -153,6 +153,18 @@ def _write_private(path: Path, data: bytes) -> None:
         raise
 
 
+@contextmanager
+def _dir_lock(directory: Path) -> Iterator[None]:
+    """``flock`` on ``lan.lock``: server and CLI share certificates and state."""
+    _prepare_dir(directory)
+    fd = os.open(directory / LOCK_FILE, os.O_RDWR | os.O_CREAT, _FILE_MODE)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 # --- certificates -------------------------------------------------------------------------
 def _now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
@@ -244,12 +256,20 @@ def _create_ca(
         )
         # Every name type a TLS client checks has a permitted subtree, so the CA cannot sign
         # any other DNS name or IP address (RFC 5280 4.2.1.10).
+        # Mail addresses and URIs get a subtree that never matches (.invalid, RFC 2606), and
+        # the CA is limited to TLS servers: a leaked key signs no S/MIME or client certificate.
         .add_extension(
             x509.NameConstraints(
-                permitted_subtrees=[_subtree(h) for h in hosts], excluded_subtrees=None
+                permitted_subtrees=[
+                    *(_subtree(h) for h in hosts),
+                    x509.RFC822Name(".invalid"),
+                    x509.UniformResourceIdentifier(".invalid"),
+                ],
+                excluded_subtrees=None,
             ),
             critical=True,
         )
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(ski, critical=False)
         .sign(key, hashes.SHA256())
     )
@@ -316,7 +336,7 @@ def permitted_hosts(ca_cert: x509.Certificate) -> tuple[str, ...]:
         value = tree.value
         if isinstance(value, ipaddress.IPv4Network | ipaddress.IPv6Network):
             result.append(str(value.network_address))
-        else:
+        elif isinstance(tree, x509.DNSName):
             result.append(str(value))
     return tuple(result)
 
@@ -351,9 +371,26 @@ def ensure_certs(
     new CA): a CA whose constraints do not cover ``hosts`` raises ``server.lan_cert_mismatch``.
     """
     wanted = normalize_hosts(hosts)
-    _prepare_dir(directory)
+    with _dir_lock(directory):
+        return _ensure_certs(directory, wanted, ca_days, cert_days, renew_days, force)
+
+
+def _ensure_certs(
+    directory: Path,
+    wanted: tuple[str, ...],
+    ca_days: int,
+    cert_days: int,
+    renew_days: int,
+    force: bool,
+) -> CertInfo:
     ca_key, ca_cert = _load_key(directory / CA_KEY), _load_cert(directory / CA_CERT)
     created_ca = False
+    # e.g. interrupted between the two writes: never sign with a key the CA does not contain
+    key_mismatch = (
+        ca_key is not None and ca_cert is not None and ca_key.public_key() != ca_cert.public_key()
+    )
+    if key_mismatch and not force:
+        raise LanError("server.lan_cert_mismatch", CA_KEY)
     if force or ca_key is None or ca_cert is None or ca_cert.not_valid_after_utc <= _now():
         ca_key, ca_cert = _create_ca(wanted, ca_days)
         _write_private(directory / CA_KEY, _pem_key(ca_key))
@@ -408,29 +445,26 @@ class LanState:
 
     @contextmanager
     def _locked(self) -> Iterator[dict[str, dict[str, float]]]:
-        _prepare_dir(self.directory)
-        fd = os.open(self.directory / LOCK_FILE, os.O_RDWR | os.O_CREAT, _FILE_MODE)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with _dir_lock(self.directory):
             path = self.directory / STATE_FILE
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw: object = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 raw = {}
+            # A damaged file counts as empty (no sessions), so `lan unpair` can always repair it.
             now = self._clock()
-            state = {
-                kind: {
-                    k: float(v)
-                    for k, v in dict(raw.get(kind, {})).items()
-                    if isinstance(v, int | float) and v > now
+            entries = raw if isinstance(raw, dict) else {}
+            state: dict[str, dict[str, float]] = {}
+            for kind in ("pairing", "sessions"):
+                table = entries.get(kind)
+                state[kind] = {
+                    str(k): float(v)
+                    for k, v in (table.items() if isinstance(table, dict) else ())
+                    if isinstance(v, int | float) and not isinstance(v, bool) and v > now
                 }
-                for kind in ("pairing", "sessions")
-            }
             yield state
-            if state != raw:  # changed, pruned or not yet written
+            if state != raw:  # changed, pruned, repaired or not yet written
                 _write_private(path, json.dumps(state, sort_keys=True).encode())
-        finally:
-            os.close(fd)
 
     def issue_pairing_token(self, ttl_s: float) -> tuple[str, float]:
         """New one-time token (256 bit) and its expiry (epoch seconds)."""
@@ -468,21 +502,29 @@ class LanState:
 
 
 class FailureLimiter:
-    """At most ``limit`` failed attempts per ``window_s`` (in memory, per server process)."""
+    """At most ``limit`` failed attempts per client and ``window_s`` (in memory).
+
+    Per client, so one device in the WLAN cannot block pairing for all others.
+    """
 
     def __init__(
         self, limit: int, window_s: float = 60.0, clock: Callable[[], float] = time.monotonic
     ) -> None:
         self.limit, self.window_s, self._clock = limit, window_s, clock
-        self._failures: list[float] = []
+        self._failures: dict[str, list[float]] = {}
 
-    def blocked(self) -> bool:
+    def blocked(self, client: str) -> bool:
         now = self._clock()
-        self._failures = [t for t in self._failures if now - t < self.window_s]
-        return len(self._failures) >= self.limit
+        for key in list(self._failures):  # forget idle clients (bounded memory)
+            recent = [t for t in self._failures[key] if now - t < self.window_s]
+            if recent:
+                self._failures[key] = recent
+            else:
+                del self._failures[key]
+        return len(self._failures.get(client, ())) >= self.limit
 
-    def failed(self) -> None:
-        self._failures.append(self._clock())
+    def failed(self, client: str) -> None:
+        self._failures.setdefault(client, []).append(self._clock())
 
 
 # --- QR code ------------------------------------------------------------------------------

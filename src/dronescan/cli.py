@@ -8,6 +8,7 @@ User-facing texts are German, code and identifiers English (CLAUDE.md).
 
 from __future__ import annotations
 
+import ipaddress
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -405,7 +406,7 @@ def _lan_host(host: str | None) -> str:
     address = address.strip("[]").lower()
     if not is_lan_ip(address):
         raise _lan_failure("server.lan_address_invalid", address)
-    return address
+    return str(ipaddress.ip_address(address))  # canonical, as in the certificate and Host
 
 
 def _echo_pairing(url: str, ttl_min: float) -> None:

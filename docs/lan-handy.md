@@ -50,6 +50,8 @@ drone-scan serve --lan --host 192.168.178.20
 
 Das Terminal zeigt den CA-Fingerabdruck, die Adressen und einen **QR-Code**. Scanne ihn mit der Kamera des Handys und öffne den Link in Vanadium. Der Code gilt nur einmal und 10 Minuten (Profil `server.lan_pair_ttl_min`). Danach leitet die Seite auf die App ohne Code in der Adresse weiter, und das Handy bleibt 30 Tage gekoppelt (`server.lan_session_days`).
 
+Der Code wird beim ersten Aufruf verbraucht. Hat eine Link-Vorschau (z. B. in einem Messenger) ihn vorher geöffnet, erzeuge einen neuen. Teile den Link deshalb nicht über Messenger, sondern scanne ihn direkt.
+
 Weitere Geräte oder ein abgelaufener Code: Führe am Laptop `drone-scan lan pair` aus. Alternativ öffnest du auf dem Laptop `https://127.0.0.1:8765/scans.html` und wählst „QR-Code zum Koppeln anzeigen“. Neue Codes gibt es nie aus dem WLAN, nur am Laptop selbst.
 
 ## 5. App installieren
@@ -58,7 +60,7 @@ In Vanadium: **Menü (⋮) → „App installieren“** bzw. **„Zum Startbilds
 
 ## 6. Entkoppeln und aufräumen
 
-- Alle Geräte entkoppeln (auch offene QR-Codes werden ungültig):
+- Alle Geräte entkoppeln (auch offene QR-Codes werden ungültig, laufende Fortschrittsanzeigen enden):
 
   ```bash
   drone-scan lan unpair

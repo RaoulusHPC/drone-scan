@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Registers the service worker (KAN-54). Browsers allow it only in a secure context: HTTPS from
-// `drone-scan serve --lan` or localhost. Over plain HTTP in the LAN nothing is registered.
+// `drone-scan serve --lan`, or localhost on the server machine itself (browsers treat loopback as
+// secure). Over plain HTTP in the LAN nothing is registered.
 
 export interface ServiceWorkerHost {
   readonly isSecureContext: boolean;

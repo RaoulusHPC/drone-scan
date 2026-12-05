@@ -19,3 +19,8 @@ export function cacheable(method: string, url: URL, origin: string): boolean {
 export function cacheName(version: string, commit: string | null): string {
   return `${CACHE_PREFIX}${version}-${commit ?? "dev"}`;
 }
+
+/** Cache key of a URL: origin and path only, never the query (scan ids may be names). */
+export function cacheKey(url: URL): string {
+  return `${url.origin}${url.pathname}`;
+}

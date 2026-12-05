@@ -278,6 +278,14 @@ def create_app(
     server = settings.server
     notice = build_notice(server)
     lan_state = LanState(lan.directory) if lan is not None else None
+
+    async def session_ok(request: Request) -> bool:
+        """Loopback, no LAN mode, or a valid paired session (checked again in SSE streams)."""
+        if lan_state is None or _client_is_local(request):
+            return True
+        cookie = request.cookies.get(SESSION_COOKIE)
+        return await run_in_threadpool(lan_state.session_valid, cookie)
+
     pair_failures = FailureLimiter(server.lan_pair_failures_per_min)
 
     @asynccontextmanager
@@ -313,20 +321,14 @@ def create_app(
     )
     app.state.queue, app.state.store = queue, store
 
+    # HTTP only: a future websocket route needs its own Host/Origin and session check.
     @app.middleware("http")
     async def access_guard(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         if not _request_allowed(request, lan):
             response: Response = _error(403, "server.host_not_allowed")
-        elif (
-            lan_state is not None
-            and not _client_is_local(request)
-            and _needs_session(request.url.path)
-            and not await run_in_threadpool(
-                lan_state.session_valid, request.cookies.get(SESSION_COOKIE)
-            )
-        ):
+        elif _needs_session(request.url.path) and not await session_ok(request):
             response = _error(401, "server.not_paired")
         else:
             response = await call_next(request)
@@ -405,14 +407,15 @@ def create_app(
         )
 
     @app.get("/pair", include_in_schema=False)
-    async def pair(t: str = "") -> Response:
+    async def pair(request: Request, t: str = "") -> Response:
         """Exchange a one-time token for the session cookie, then 303 to a URL without it."""
         _, state = lan_mode()
-        if pair_failures.blocked():
+        client = request.client.host if request.client else ""
+        if pair_failures.blocked(client):
             raise ApiError(429, "server.pairing_rate_limited")
         session = await run_in_threadpool(state.redeem, t, server.lan_session_days * 86400)
         if session is None:
-            pair_failures.failed()
+            pair_failures.failed(client)
             log.info("pairing_failed")  # never the token (ADR-0013, condition 1)
             raise ApiError(403, "server.pairing_invalid", headers={"Cache-Control": "no-store"})
         secret, _expires = session
@@ -799,16 +802,19 @@ def create_app(
         responses={200: {"model": JobEvent, "description": "text/event-stream of JobEvent"}},
     )
     async def job_events(
+        request: Request,
         job: Annotated[Job, Depends(existing_job)],
         last_event_id: Annotated[int | None, Header(ge=0)] = None,
     ) -> AsyncIterator[ServerSentEvent]:
         """Progress as Server-Sent Events (event = job|stage, id for Last-Event-ID).
 
-        Ends after the event of the final job status.
+        Ends after the event of the final job status, or when the device was unpaired.
         """
         job_id = job.id
         seq = last_event_id or 0
         while True:
+            if not await session_ok(request):  # `lan unpair` also ends open streams
+                return
             # Status before events: status and final event are written in one transaction.
             current = await run_in_threadpool(store.get, job_id)
             events = await run_in_threadpool(store.events_after, job_id, seq)
