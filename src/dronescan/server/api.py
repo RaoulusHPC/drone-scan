@@ -22,6 +22,7 @@ import mimetypes
 import re
 import shutil
 import tempfile
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -40,7 +41,8 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from dronescan import __version__
-from dronescan.capture.camera import CameraError, CameraProfile, available_cameras, load_camera
+from dronescan.capture.camera import CameraError, available_cameras, load_camera
+from dronescan.capture.probe import ProbeError, probe_video
 from dronescan.capture.scan import (
     NAME_MAX,
     NOTES_MAX,
@@ -49,7 +51,6 @@ from dronescan.capture.scan import (
     ScanError,
     ScanInfo,
     ScanMeta,
-    add_flight,
     create_scan,
     display_name,
     load_info,
@@ -301,6 +302,8 @@ def create_app(
             queue.start()  # holds the workspace lock: no other server uses these uploads
             await run_in_threadpool(purge_trash, workspace)
             await run_in_threadpool(purge_orphan_flights, workspace)
+            # uploads that waited for a job when the server stopped (KAN-90)
+            await run_in_threadpool(queue.import_pending)
             await run_in_threadpool(purge_stale, workspace, server.upload_stale_h * 3600)
         try:
             yield
@@ -604,10 +607,11 @@ def create_app(
         KAN-30): 202 with the stored offset until the last chunk, then 201 with the flight.
         A chunk must start at the stored offset (else 409 with header ``Upload-Offset``); after
         an interruption GET /api/scans/{scan_id}/uploads/{upload_id} tells where to continue.
+        While a job of the scan waits or runs, the complete video is answered with 202 and
+        ``pending: true`` (also without chunks, with a server-chosen upload id): the flight is
+        added after the job and then reported by the upload status (KAN-90).
         """
         target_dir = scan_dir(scan_id)
-        if queue.active_job(scan_id) is not None:  # ingest must not see a changing flight list
-            raise ApiError(409, "server.job_conflict")
         name = Path(filename).name
         if not _FILENAME.fullmatch(name) or Path(name).suffix.lower() not in VIDEO_SUFFIXES:
             raise ApiError(
@@ -615,7 +619,6 @@ def create_app(
                 "server.invalid_request",
                 f"Ungültiger Dateiname. Erlaubt: {', '.join(sorted(VIDEO_SUFFIXES))}.",
             )
-        profile: CameraProfile | None = None
         if camera is not None:
             # Names only: a path would let any caller make the server read files on disk.
             if camera not in available_cameras():
@@ -626,14 +629,14 @@ def create_app(
                     f"Unbekanntes Kameraprofil. Bekannt: {known}.",
                 )
             try:
-                profile = load_camera(camera)
+                load_camera(camera)  # checked before any data; the import loads it by name
             except CameraError as exc:
                 raise ApiError(422, "capture.camera_profile_invalid", str(exc)) from exc
         limit = int(server.max_upload_gb * GIB)
         uploads = target_dir / UPLOAD_DIR
         if upload_id is not None or content_range is not None:
             return await upload_chunk(
-                request, target_dir, name, camera, profile, limit, upload_id, content_range
+                request, target_dir, name, camera, limit, upload_id, content_range
             )
         uploads.mkdir(exist_ok=True)
         tmp = Path(tempfile.mkdtemp(dir=uploads))
@@ -654,17 +657,68 @@ def create_app(
                 raise ApiError(500, "server.upload_failed")
             if size == 0:
                 raise ApiError(422, "server.invalid_request", "Der Upload enthält keine Daten.")
-            return await import_flight(target_dir, video, profile)
+            # a server-side upload id: during a job the client polls it (KAN-90)
+            part = PartialUpload(uploads, str(uuid.uuid4()))
+            await run_in_threadpool(part.begin, name, size, camera)
+            video.replace(part.data)
+            result = await complete_upload(target_dir, part)
+            if isinstance(result, FlightMeta):
+                await run_in_threadpool(part.forget)  # nobody knows this id: no marker needed
+            return result
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    async def import_flight(
-        target_dir: Path, video: Path, profile: CameraProfile | None
-    ) -> FlightMeta:
+    async def complete_upload(target_dir: Path, part: PartialUpload) -> FlightMeta | JSONResponse:
+        """All bytes are stored: add the flight now, or after the scan's job (KAN-90).
+
+        The video is checked first, so an invalid one is refused at once and not only after
+        the job. While a job of the scan waits or runs it keeps a stable flight list: the
+        upload is marked pending (202) and the job queue adds it once the job has ended.
+        """
         try:
-            return await run_in_threadpool(add_flight, target_dir, video, profile, True)
-        except ScanError as exc:
+            await run_in_threadpool(probe_video, part.data)
+        except ProbeError as exc:
+            await run_in_threadpool(part.discard)  # invalid video: resuming cannot help
             raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+        if not await run_in_threadpool(queue.import_or_defer, target_dir.name, part.mark_pending):
+            log.info("upload_pending")
+            return pending_answer(part)
+        try:
+            return await run_in_threadpool(part.add_to_scan, target_dir)
+        except FileNotFoundError as exc:  # scan deleted during the upload
+            raise ApiError(404, "server.scan_not_found") from exc
+        except ScanError as exc:
+            await run_in_threadpool(part.discard)
+            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+        except CameraError as exc:
+            await run_in_threadpool(part.discard)
+            raise ApiError(422, "capture.camera_profile_invalid", str(exc)) from exc
+        except BaseException:
+            await run_in_threadpool(part.discard)
+            raise
+        finally:
+            # synchronous on purpose: it must also run when the request is cancelled; the queue
+            # lock is only held briefly (job state changes, renames of scans and flights)
+            queue.end_import(target_dir.name)
+
+    def pending_answer(part: PartialUpload) -> JSONResponse:
+        status_ = part.status()
+        if status_ is None:  # added meanwhile and its marker already purged: unlikely
+            raise ApiError(404, "server.upload_not_found")
+        return JSONResponse(status_.model_dump(mode="json"), status_code=202)
+
+    def known_result(
+        part: PartialUpload, chunk: ChunkRange, name: str
+    ) -> FlightMeta | JSONResponse | None:
+        """Answer for a repeated last chunk: the flight, or 202 while it waits for a job."""
+        done = part.finished()
+        if done is not None and (done.total, done.flight.source_name) == (chunk.total, name):
+            return done.flight  # the first answer got lost
+        meta = part.meta()
+        same_file = meta is not None and (meta.total, meta.filename) == (chunk.total, name)
+        if part.pending() and same_file:
+            return pending_answer(part)
+        return None
 
     @asynccontextmanager
     async def upload_lock(key: str) -> AsyncIterator[None]:
@@ -682,7 +736,6 @@ def create_app(
         target_dir: Path,
         name: str,
         camera: str | None,
-        profile: CameraProfile | None,
         limit: int,
         upload_id: str | None,
         content_range: str | None,
@@ -698,9 +751,9 @@ def create_app(
         part = PartialUpload(target_dir / UPLOAD_DIR, upload_id)
         key = f"{target_dir.name}/{upload_id}"
         async with upload_lock(key):
-            done = await run_in_threadpool(part.finished)
-            if done is not None and (done.total, done.flight.source_name) == (chunk.total, name):
-                return done.flight  # repeated last chunk: the first answer got lost
+            known = await run_in_threadpool(known_result, part, chunk, name)
+            if known is not None:
+                return known
             try:
                 await run_in_threadpool(check_chunk, part, chunk, name, camera, limit)
             except OffsetMismatch as exc:
@@ -730,9 +783,7 @@ def create_app(
                     "Abhilfe: Upload fortsetzen.",
                 )
             async with upload_lock(key):
-                return await store_chunk(
-                    part, chunk, staged, received, end, target_dir, name, profile
-                )
+                return await store_chunk(part, chunk, staged, received, end, target_dir, name)
         finally:
             staged.unlink(missing_ok=True)
 
@@ -744,12 +795,11 @@ def create_app(
         end: BodyEnd,
         target_dir: Path,
         name: str,
-        profile: CameraProfile | None,
     ) -> FlightMeta | JSONResponse:
-        """Append a received chunk (upload lock held); import the video after the last one."""
-        done = await run_in_threadpool(part.finished)
-        if done is not None and (done.total, done.flight.source_name) == (chunk.total, name):
-            return done.flight  # another request for the same last chunk completed the upload
+        """Append a received chunk (upload lock held); add the video after the last one."""
+        known = await run_in_threadpool(known_result, part, chunk, name)
+        if known is not None:
+            return known  # another request for the same last chunk completed the upload
         try:
             offset = await run_in_threadpool(commit_chunk, part, chunk, staged, received)
         except OffsetMismatch as exc:
@@ -768,18 +818,7 @@ def create_app(
                 upload_id=part.upload_id, filename=name, offset=offset, total=chunk.total
             )
             return JSONResponse(status_.model_dump(mode="json"), status_code=202)
-        try:
-            video = part.dir / name
-            try:
-                part.data.rename(video)
-            except FileNotFoundError as exc:  # scan deleted during the upload
-                raise ApiError(404, "server.scan_not_found") from exc
-            flight = await import_flight(target_dir, video, profile)
-        except BaseException:
-            await run_in_threadpool(part.discard)  # invalid video: resuming cannot help
-            raise
-        await run_in_threadpool(part.finish, chunk.total, flight)
-        return flight
+        return await complete_upload(target_dir, part)
 
     def partial_upload(scan_id: str, upload_id: str) -> PartialUpload:
         if not UPLOAD_ID.fullmatch(upload_id):
@@ -802,9 +841,9 @@ def create_app(
         """Discard a partial upload (stale ones are also removed at server start)."""
         part = partial_upload(scan_id, upload_id)
         async with upload_lock(f"{scan_id}/{upload_id}"):
-            if part.status() is None:
+            # through the queue: waits while a pending upload of the scan is being added
+            if not await run_in_threadpool(queue.discard_upload, scan_id, part):
                 raise ApiError(404, "server.upload_not_found")
-            await run_in_threadpool(part.forget)
         return Response(status_code=204)
 
     # --- results -----------------------------------------------------------------------

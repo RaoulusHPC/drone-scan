@@ -10,6 +10,10 @@ correct prefix of the chunk. Each request reads its body without a lock into a s
 appends it under the lock afterwards, so a hanging connection never blocks a retry (KAN-85).
 A completed upload leaves ``done-<upload_id>.json`` with the flight, so a client whose final
 answer was lost learns the result instead of uploading the video a second time.
+
+While a job of the scan waits or runs, a complete upload is not imported (the job reads the
+flight list): it is marked ``pending`` and the job queue imports it once the job has ended
+(KAN-90). An import that fails then leaves ``failed-<upload_id>.json`` with the error.
 """
 
 from __future__ import annotations
@@ -28,7 +32,9 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
 
-from dronescan.capture.scan import FlightMeta
+from dronescan.capture.camera import CameraError, load_camera
+from dronescan.capture.scan import FlightMeta, ScanError, add_flight
+from dronescan.common import error_catalog as catalog
 
 UPLOAD_DIR = ".uploads"
 PART_PREFIX = "part-"
@@ -38,6 +44,14 @@ UPLOAD_ID = re.compile(r"^[a-z0-9][a-z0-9-]{7,63}$")
 _CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 
 log = structlog.get_logger(__name__)
+
+
+class UploadFailure(BaseModel):
+    """Error of a pending upload that could not be added (code from the error catalog)."""
+
+    code: str
+    cause: str
+    hints: list[str]
 
 
 class UploadStatus(BaseModel):
@@ -50,6 +64,20 @@ class UploadStatus(BaseModel):
     flight: FlightMeta | None = Field(
         default=None, description="Set once the upload is complete (offset == total)."
     )
+    pending: bool = Field(
+        default=False,
+        description="All bytes are stored; the flight is added once the running job of the "
+        "scan has ended (KAN-90).",
+    )
+    error: UploadFailure | None = Field(
+        default=None, description="Set when adding the pending upload as a flight failed."
+    )
+
+
+class _Failed(BaseModel):
+    filename: str
+    total: int
+    error: UploadFailure
 
 
 class _Done(BaseModel):
@@ -105,6 +133,8 @@ class PartialUpload:
         self.data = self.dir / "data"
         self._meta = self.dir / "upload.json"
         self._done = uploads_dir / f"done-{upload_id}.json"
+        self._failed = uploads_dir / f"failed-{upload_id}.json"
+        self._pending = self.dir / "pending"
 
     def meta(self) -> _PartMeta | None:
         try:
@@ -129,7 +159,40 @@ class PartialUpload:
         self._done.write_text(_Done(total=total, flight=flight).model_dump_json(), "utf-8")
         self.discard()
 
+    def pending(self) -> bool:
+        return self._pending.is_file()
+
+    def mark_pending(self) -> None:
+        """All bytes are stored; the job queue adds the flight after the running job."""
+        self._pending.touch()
+
+    def fail(self, code: str, cause: str) -> None:
+        """Remember why the pending upload could not be added and remove its data."""
+        meta = self.meta()
+        failed = _Failed(
+            filename=meta.filename if meta else "",
+            total=meta.total if meta else 1,  # meta lost: any valid size, the error matters
+            error=UploadFailure(code=code, cause=cause, hints=catalog.hints(code)),
+        )
+        self._failed.write_text(failed.model_dump_json(), encoding="utf-8")
+        self.discard()
+
+    def failed(self) -> _Failed | None:
+        try:
+            return _Failed.model_validate_json(self._failed.read_text(encoding="utf-8"))
+        except (OSError, ValidationError):
+            return None
+
     def status(self) -> UploadStatus | None:
+        failed = self.failed()
+        if failed is not None:
+            return UploadStatus(
+                upload_id=self.upload_id,
+                filename=failed.filename,
+                offset=failed.total,
+                total=failed.total,
+                error=failed.error,
+            )
         done = self.finished()
         if done is not None:
             return UploadStatus(
@@ -143,7 +206,11 @@ class PartialUpload:
         if meta is None:
             return None
         return UploadStatus(
-            upload_id=self.upload_id, filename=meta.filename, offset=self.offset(), total=meta.total
+            upload_id=self.upload_id,
+            filename=meta.filename,
+            offset=self.offset(),
+            total=meta.total,
+            pending=self.pending(),
         )
 
     def begin(self, filename: str, total: int, camera: str | None) -> None:
@@ -156,9 +223,62 @@ class PartialUpload:
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def forget(self) -> None:
-        """Remove partial data and the result marker (DELETE)."""
+        """Remove partial data and the result markers (DELETE)."""
         self.discard()
         self._done.unlink(missing_ok=True)
+        self._failed.unlink(missing_ok=True)
+
+    def add_to_scan(self, scan_dir: Path) -> FlightMeta:
+        """Add the complete upload as a flight of ``scan_dir`` and remember the result.
+
+        ``ScanError``/``CameraError`` (invalid video, unknown camera profile) leave the data in
+        place; the caller decides whether resuming can help.
+        """
+        meta = self.meta()
+        if meta is None:
+            raise ScanError("Der Upload ist unvollständig. Abhilfe: den Upload fortsetzen.")
+        profile = load_camera(meta.camera) if meta.camera is not None else None
+        video = self.dir / meta.filename
+        if self.data.exists() or not video.is_file():  # else: a crash came after the rename
+            self.data.rename(video)
+        try:
+            flight = add_flight(scan_dir, video, profile, True)
+        except BaseException:
+            video.rename(self.data)
+            raise
+        self.finish(meta.total, flight)
+        return flight
+
+
+def pending_uploads(workspace: Path) -> list[tuple[Path, PartialUpload]]:
+    """Complete uploads waiting for their scan's job to end, as (scan directory, upload)."""
+    found: list[tuple[Path, PartialUpload]] = []
+    for marker in sorted(workspace.glob(f"*/{UPLOAD_DIR}/{PART_PREFIX}*/pending")):
+        part_dir = marker.parent
+        upload_id = part_dir.name.removeprefix(PART_PREFIX)
+        found.append((part_dir.parent.parent, PartialUpload(part_dir.parent, upload_id)))
+    return found
+
+
+def add_pending(scan_dir: Path, part: PartialUpload) -> FlightMeta | None:
+    """Add a pending upload after the job; a failure is stored for the client's status query."""
+    try:
+        flight = part.add_to_scan(scan_dir)
+    except ScanError as exc:
+        part.fail("capture.scan_invalid", str(exc))
+        log.warning("pending_upload_failed", error_code="capture.scan_invalid")
+        return None
+    except CameraError as exc:
+        part.fail("capture.camera_profile_invalid", str(exc))
+        log.warning("pending_upload_failed", error_code="capture.camera_profile_invalid")
+        return None
+    except OSError:
+        code = "server.upload_failed"
+        part.fail(code, catalog.cause(code))
+        log.warning("pending_upload_failed", error_code=code)
+        return None
+    log.info("pending_upload_added", flight=flight.id)
+    return flight
 
 
 def check_chunk(
@@ -258,6 +378,8 @@ def purge_stale(workspace: Path, max_age_s: float) -> int:
     cutoff = time.time() - max_age_s
     removed = 0
     for entry in workspace.glob(f"*/{UPLOAD_DIR}/*"):
+        if (entry / "pending").is_file():
+            continue  # complete, waits for a job of its scan: added later, never stale
         try:
             paths = [entry, *entry.iterdir()] if entry.is_dir() else [entry]
             newest = max(path.stat().st_mtime for path in paths)

@@ -18,7 +18,10 @@ import {
   flightSummary,
   formatBytes,
   formatDuration,
+  isPending,
+  storageKey,
   uploadFlight,
+  waitForFlight,
   xhrSender,
 } from "./upload-client";
 
@@ -36,6 +39,9 @@ const PREPARING_STALLED =
   `Der Server antwortet seit ${STALL_MS / 1000} s nicht. Die Seite versucht es weiter. Abhilfe: WLAN ` +
   "prüfen; hilft das nicht, „Pausieren“ und dann „Fortsetzen“ tippen. Bereits übertragene Teile " +
   "bleiben erhalten.";
+const PENDING =
+  "Upload fertig. Gerade läuft eine Verarbeitung dieses Scans: Das Video wird nach der laufenden " +
+  "Verarbeitung übernommen. Die Seite kann offen bleiben oder geschlossen werden.";
 const NAME_MISSING = "Bitte einen Namen für den neuen Scan eingeben. Abhilfe: z. B. „Wohnung EG“.";
 
 interface ScanSummary {
@@ -200,6 +206,8 @@ async function keepScreenOn(on: boolean): Promise<void> {
 async function upload(): Promise<void> {
   const file = ui.videoInput.files?.[0];
   if (!file) return;
+  following?.abort(); // a new upload replaces the display of a pending one
+  ui.processLink.textContent = "Verarbeiten";
   clearError();
   setState("uploading");
   ui.progressPanel.hidden = false;
@@ -239,9 +247,14 @@ async function upload(): Promise<void> {
         if (sent > 0 || rate !== null) ui.status.textContent = parts.join(" · ");
       },
     });
-    ui.status.textContent = `Fertig: Flug ${flight.id} (${flight.source_name}) ist im Scan.`;
     ui.videoInput.value = "";
     setState("done");
+    if (isPending(flight)) {
+      ui.status.textContent = PENDING;
+      void followPending(scanId, flight.uploadId, storageKey(scanId, file));
+      return;
+    }
+    ui.status.textContent = `Fertig: Flug ${flight.id} (${flight.source_name}) ist im Scan.`;
     await loadScans(scanId);
   } catch (err) {
     if (err instanceof UploadPaused) {
@@ -259,6 +272,33 @@ async function upload(): Promise<void> {
     clearTimeout(preparing);
     controller = null;
     await keepScreenOn(false);
+  }
+}
+
+/** Follow a pending upload (KAN-90) until its flight is in the scan, then offer reprocessing. */
+let following: AbortController | null = null;
+
+async function followPending(scanId: string, uploadId: string, key: string): Promise<void> {
+  following?.abort();
+  const watch = (following = new AbortController());
+  try {
+    const flight = await waitForFlight({ scanId, uploadId, fetch: (input, init) => fetch(input, init), signal: watch.signal });
+    store.removeItem(key);
+    if (watch.signal.aborted) return;
+    ui.status.textContent =
+      `Flug ${flight.id} (${flight.source_name}) ist jetzt im Scan. ` +
+      "Damit er ins 3D-Modell eingeht, den Scan erneut verarbeiten.";
+    await loadScans(scanId);
+    ui.processLink.textContent = "Erneut verarbeiten";
+  } catch (err) {
+    if (err instanceof UploadPaused || watch.signal.aborted) return;
+    if (err instanceof UploadError) {
+      store.removeItem(key);
+      showError(err.message, err.hints);
+    } else showError(err instanceof Error ? err.message : String(err));
+    setState("error");
+  } finally {
+    if (following === watch) following = null;
   }
 }
 

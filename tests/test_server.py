@@ -290,24 +290,6 @@ def test_flight_upload_accepts_only_shipped_camera_names(
     assert not (workspace / scan_id / "flights").exists()
 
 
-def test_flight_upload_during_a_job_is_a_conflict(client: TestClient, workspace: Path) -> None:
-    """Given a scan with a running job
-    When a flight is uploaded
-    Then the answer is 409 server.job_conflict (ingest must not see a changing flight list).
-    """
-    scan_id = new_scan(client, workspace, {"ingest": {"sleep": 60}})
-    job_id = submit(client, scan_id)["id"]
-
-    response = client.post(
-        f"/api/scans/{scan_id}/flights", params={"filename": "a.mp4"}, content=b"x"
-    )
-
-    assert response.status_code == 409
-    assert response.json()["code"] == "server.job_conflict"
-    client.post(f"/api/jobs/{job_id}/cancel")
-    wait_for(client, job_id)
-
-
 def test_results_list_manifests_and_serve_only_listed_files(
     client: TestClient, workspace: Path
 ) -> None:

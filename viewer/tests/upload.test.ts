@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import {
   CONNECTION_STALLED,
   type ChunkSender,
+  type Flight,
+  type PendingUpload,
   type KeyValueStore,
   type UploadFile,
   RateMeter,
@@ -14,8 +16,10 @@ import {
   formatBytes,
   fetchSender,
   formatDuration,
+  isPending,
   storageKey,
   uploadFlight,
+  waitForFlight,
 } from "../src/upload-client";
 import { FakeUploadServer } from "./upload-server";
 
@@ -51,6 +55,11 @@ function fetchFor(server: FakeUploadServer): typeof fetch {
 
 const noSleep = async (): Promise<void> => undefined;
 
+function asFlight(result: Flight | PendingUpload): Flight {
+  if ("pending" in result) throw new Error("upload is pending, expected a flight");
+  return result;
+}
+
 describe("chunked upload (AC 1)", () => {
   it("sends the file in chunks with Content-Range and reports progress", async () => {
     /** Given a 25-byte file and 10-byte chunks, When it is uploaded,
@@ -70,8 +79,8 @@ describe("chunked upload (AC 1)", () => {
 
     expect(server.chunkLog).toEqual(["0-9/25", "10-19/25", "20-24/25"]);
     expect(progress).toEqual([0, 10, 20, 25]);
-    expect(flight.id).toBe("f01");
-    expect(flight.source_name).toBe("flug1.mp4");
+    expect(asFlight(flight).id).toBe("f01");
+    expect(asFlight(flight).source_name).toBe("flug1.mp4");
   });
 
   it("retries a dropped chunk and continues from the offset the server reports", async () => {
@@ -151,7 +160,7 @@ describe("chunked upload (AC 1)", () => {
 
     expect(resumed).toEqual([10]);
     expect(server.chunkLog).toEqual(["10-19/25", "20-24/25"]);
-    expect(flight.id).toBe("f01");
+    expect(asFlight(flight).id).toBe("f01");
     expect(store.items.size).toBe(0);
   });
 
@@ -174,7 +183,7 @@ describe("chunked upload (AC 1)", () => {
     const store = new MemoryStore();
     const file = video(25);
     store.setItem(storageKey("wohnung-eg", file), "abcdef12-known");
-    server.parts.set("abcdef12-known", { filename: "flug1.mp4", total: 25, size: 10 });
+    server.parts.set("abcdef12-known", { scanId: "wohnung-eg", filename: "flug1.mp4", total: 25, size: 10 });
     let statusCalls = 0;
     const base = fetchFor(server);
     const fetchWithoutStatus: typeof fetch = (input, init) => {
@@ -231,7 +240,7 @@ describe("chunked upload (AC 1)", () => {
       sleep: noSleep,
     });
 
-    expect(flight.id).toBe("f01");
+    expect(asFlight(flight).id).toBe("f01");
     expect(server.flights).toHaveLength(1);
     expect(server.chunkLog).toEqual(["0-9/15", "10-14/15"]);
     expect(store.items.size).toBe(0);
@@ -354,7 +363,7 @@ describe("hanging connections (KAN-85)", () => {
     expect(reasons).toEqual([CONNECTION_STALLED]);
     expect(stalledFlags).toEqual([true]);
     expect(server.chunkLog).toEqual(["0-9/25", "10-19/25", "20-24/25"]);
-    expect(flight.id).toBe("f01");
+    expect(asFlight(flight).id).toBe("f01");
   });
 
   it("does not wait forever for the offset query of a resumed upload (AC 3)", async () => {
@@ -375,7 +384,7 @@ describe("hanging connections (KAN-85)", () => {
 
     const flight = await uploadFlight({ scanId: "wohnung-eg", file, fetch: hangingStatus, store, chunkBytes: 10, stallMs: 30 });
 
-    expect(flight.id).toBe("f01");
+    expect(asFlight(flight).id).toBe("f01");
   });
 
   it("does not abort while the server processes a completely sent chunk", async () => {
@@ -401,6 +410,100 @@ describe("hanging connections (KAN-85)", () => {
     });
 
     expect(retries).toEqual([]);
+  });
+});
+
+describe("upload during a running job (KAN-90)", () => {
+  it("resolves pending while the scan's job runs and keeps the upload id (AC 2)", async () => {
+    /** Given a scan with a running job, When a file is uploaded into it,
+     *  Then all chunks are stored, the result is pending and the id stays for the follow-up. */
+    const server = new FakeUploadServer();
+    server.busyScans.add("wohnung-eg");
+    const store = new MemoryStore();
+    const file = video(25);
+    const progress: number[] = [];
+
+    const result = await uploadFlight({
+      scanId: "wohnung-eg",
+      file,
+      fetch: fetchFor(server),
+      store,
+      chunkBytes: 10,
+      onProgress: (p) => progress.push(p.sent),
+    });
+
+    expect(isPending(result)).toBe(true);
+    expect(progress.at(-1)).toBe(25);
+    expect(server.flights).toEqual([]);
+    expect(store.getItem(storageKey("wohnung-eg", file))).toBe((result as PendingUpload).uploadId);
+  });
+
+  it("follows a pending upload until the flight is added after the job (AC 2)", async () => {
+    /** Given a pending upload, When the job ends during the status polling,
+     *  Then waitForFlight resolves with the new flight. */
+    const server = new FakeUploadServer();
+    server.busyScans.add("wohnung-eg");
+    const http = fetchFor(server);
+    const result = await uploadFlight({ scanId: "wohnung-eg", file: video(25), fetch: http, store: new MemoryStore() });
+    let polls = 0;
+
+    const flight = await waitForFlight({
+      scanId: "wohnung-eg",
+      uploadId: (result as PendingUpload).uploadId,
+      fetch: http,
+      sleep: async () => {
+        polls += 1;
+        if (polls === 2) server.finishJob("wohnung-eg");
+      },
+    });
+
+    expect(polls).toBe(2);
+    expect(flight.id).toBe("f01");
+  });
+
+  it("recognises a pending upload when the same file is chosen again (AC 2)", async () => {
+    /** Given a pending upload whose id is stored (page reloaded), When the file is uploaded again,
+     *  Then no chunk is sent and the result is pending at once. */
+    const server = new FakeUploadServer();
+    server.busyScans.add("wohnung-eg");
+    const store = new MemoryStore();
+    const file = video(25);
+    await uploadFlight({ scanId: "wohnung-eg", file, fetch: fetchFor(server), store });
+    server.chunkLog.length = 0;
+
+    const again = await uploadFlight({ scanId: "wohnung-eg", file, fetch: fetchFor(server), store });
+
+    expect(isPending(again)).toBe(true);
+    expect(server.chunkLog).toEqual([]);
+  });
+
+  it("reports a failed import of a pending upload with cause and hints (AC 4)", async () => {
+    const failed: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          upload_id: "u",
+          filename: "flug1.mp4",
+          offset: 25,
+          total: 25,
+          pending: false,
+          flight: null,
+          error: { code: "capture.scan_invalid", cause: "Kein Video.", hints: ["Abhilfe: anderes Video."] },
+        }),
+        { status: 200 },
+      );
+
+    const run = waitForFlight({ scanId: "s", uploadId: "u", fetch: failed, sleep: noSleep });
+
+    await expect(run).rejects.toMatchObject({ code: "capture.scan_invalid", hints: ["Abhilfe: anderes Video."] });
+  });
+
+  it("uploads into another scan normally while one scan is busy (AC 1)", async () => {
+    const server = new FakeUploadServer();
+    server.busyScans.add("wohnung-eg");
+
+    const result = await uploadFlight({ scanId: "haus-og", file: video(25), fetch: fetchFor(server), store: new MemoryStore() });
+
+    expect(asFlight(result).id).toBe("f01");
   });
 });
 
