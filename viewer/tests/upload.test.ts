@@ -285,6 +285,34 @@ function hangingSender(server: FakeUploadServer, hangs: number, loaded = 3): Chu
 }
 
 describe("hanging connections (KAN-85)", () => {
+  it("keeps a slow fetch chunk without progress events alive", async () => {
+    /** Given the default fetch sender (no progress within a chunk), a stall limit of 20 ms and
+     *  a chunk that takes 60 ms to send, When the upload runs, Then it is not aborted. */
+    const server = new FakeUploadServer();
+    const http = fetchFor(server);
+    const slow: typeof fetch = async (input, init) => {
+      if (init?.method === "POST") await new Promise((resolve) => setTimeout(resolve, 60));
+      return http(input, init);
+    };
+    const retries: number[] = [];
+
+    await uploadFlight({
+      scanId: "wohnung-eg",
+      file: video(10),
+      fetch: slow,
+      store: new MemoryStore(),
+      stallMs: 20,
+      onRetry: (attempt) => retries.push(attempt),
+    });
+
+    expect(retries).toEqual([]);
+  });
+
+  it("marks a server 408 server.upload_stalled as stalled", () => {
+    expect(new UploadError("x", "server.upload_stalled", [], true).stalled).toBe(true);
+    expect(new UploadError("x", null, [], true).stalled).toBe(false);
+  });
+
   it("reports progress within a chunk, not only after it (AC 3)", async () => {
     /** Given one 20-byte chunk sent with progress events at 5, 10 and 15 bytes,
      *  When it is uploaded, Then onProgress sees the bytes within the chunk. */
@@ -309,6 +337,7 @@ describe("hanging connections (KAN-85)", () => {
      *  and the upload completes. */
     const server = new FakeUploadServer();
     const reasons: string[] = [];
+    const stalledFlags: boolean[] = [];
 
     const flight = await uploadFlight({
       scanId: "wohnung-eg",
@@ -319,10 +348,11 @@ describe("hanging connections (KAN-85)", () => {
       chunkBytes: 10,
       stallMs: 30,
       sleep: noSleep,
-      onRetry: (_, __, failure) => reasons.push(failure.message),
+      onRetry: (_, __, failure) => (reasons.push(failure.message), stalledFlags.push(failure.stalled)),
     });
 
     expect(reasons).toEqual([CONNECTION_STALLED]);
+    expect(stalledFlags).toEqual([true]);
     expect(server.chunkLog).toEqual(["0-9/25", "10-19/25", "20-24/25"]);
     expect(flight.id).toBe("f01");
   });

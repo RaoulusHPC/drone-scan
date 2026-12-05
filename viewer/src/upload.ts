@@ -9,7 +9,6 @@ import { aboutView } from "./about";
 import { processHref } from "./process-view";
 import { registerServiceWorker } from "./pwa";
 import {
-  CONNECTION_STALLED,
   type Flight,
   RateMeter,
   STALL_MS,
@@ -34,8 +33,9 @@ const SERVER_UNREACHABLE =
   "und die Seite neu laden.";
 const PREPARING = "Upload wird vorbereitet …";
 const PREPARING_STALLED =
-  "Der Server antwortet seit 15 s nicht. Abhilfe: WLAN prüfen; „Pausieren“ und dann „Fortsetzen“ " +
-  "startet den Upload neu, bereits übertragene Teile bleiben erhalten.";
+  `Der Server antwortet seit ${STALL_MS / 1000} s nicht. Die Seite versucht es weiter. Abhilfe: WLAN ` +
+  "prüfen; hilft das nicht, „Pausieren“ und dann „Fortsetzen“ tippen. Bereits übertragene Teile " +
+  "bleiben erhalten.";
 const NAME_MISSING = "Bitte einen Namen für den neuen Scan eingeben. Abhilfe: z. B. „Wohnung EG“.";
 
 interface ScanSummary {
@@ -225,8 +225,7 @@ async function upload(): Promise<void> {
       },
       onRetry: (attempt, delayMs, failure) => {
         meter.reset();
-        const stalled = failure.message === CONNECTION_STALLED || failure.code === "server.upload_stalled";
-        const reason = stalled ? "Keine Übertragung seit 15 s" : "Verbindung unterbrochen";
+        const reason = failure.stalled ? `Keine Übertragung seit ${STALL_MS / 1000} s` : "Verbindung unterbrochen";
         ui.status.textContent = `${reason}. Neuer Versuch ${attempt} in ${formatDuration(delayMs / 1000)} …`;
       },
       onProgress: ({ sent, total }) => {

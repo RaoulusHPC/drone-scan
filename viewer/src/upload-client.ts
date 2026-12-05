@@ -21,7 +21,7 @@ export const CONNECTION_LOST =
   "bereits übertragene Teile bleiben erhalten.";
 
 export const CONNECTION_STALLED =
-  "Seit 15 s kommen keine Daten beim Server an. Abhilfe: WLAN prüfen; der Upload wird " +
+  `Seit ${STALL_MS / 1000} s kommen keine Daten beim Server an. Abhilfe: WLAN prüfen; der Upload wird ` +
   "automatisch neu versucht, bereits übertragene Teile bleiben erhalten.";
 
 export interface UploadFile {
@@ -67,7 +67,8 @@ export interface UploadOptions {
   scanId: string;
   file: UploadFile;
   fetch: typeof fetch;
-  /** Sends the chunks; default: ``fetch`` (no progress within a chunk), the page uses XHR. */
+  /** Sends the chunks; default: ``fetch``. It reports no progress within a chunk, so the stall
+   *  watch then only covers the status query (a slow uplink must not abort every chunk). */
   sendChunk?: ChunkSender;
   store: KeyValueStore;
   chunkBytes?: number;
@@ -91,6 +92,8 @@ export class UploadError extends Error {
     readonly code: string | null,
     readonly hints: readonly string[],
     readonly retryable: boolean,
+    /** No progress for STALL_MS (client) or 408 server.upload_stalled: a hanging connection. */
+    readonly stalled = code === "server.upload_stalled",
   ) {
     super(message);
     this.name = "UploadError";
@@ -157,11 +160,13 @@ export function xhrSender(): ChunkSender {
 class Watchdog {
   private readonly controller = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private stopped = false;
   private readonly follow = (): void => this.controller.abort();
   stalled = false;
 
+  /** ``ms`` null: no time limit, only ``outer`` aborts. */
   constructor(
-    private readonly ms: number,
+    private readonly ms: number | null,
     private readonly outer?: AbortSignal,
   ) {
     if (outer?.aborted) this.controller.abort();
@@ -175,6 +180,7 @@ class Watchdog {
 
   kick(): void {
     clearTimeout(this.timer);
+    if (this.ms === null || this.stopped) return;
     this.timer = setTimeout(() => {
       this.stalled = true;
       this.controller.abort();
@@ -183,6 +189,7 @@ class Watchdog {
 
   /** The request needs no watch any more (body sent: the server may take long to answer). */
   stop(): void {
+    this.stopped = true;
     clearTimeout(this.timer);
     this.outer?.removeEventListener("abort", this.follow);
   }
@@ -275,7 +282,7 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
     let response: Response | null = null;
     let failure: UploadError | null = null;
     const body = file.slice(offset, end);
-    const watchdog = new Watchdog(stallMs, signal);
+    const watchdog = new Watchdog(options.sendChunk ? stallMs : null, signal);
     const start = offset;
     try {
       response = await send({
@@ -295,7 +302,9 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
       });
     } catch {
       if (signal?.aborted) throw new UploadPaused();
-      failure = new UploadError(watchdog.stalled ? CONNECTION_STALLED : CONNECTION_LOST, null, [], true);
+      failure = watchdog.stalled
+        ? new UploadError(CONNECTION_STALLED, null, [], true, true)
+        : new UploadError(CONNECTION_LOST, null, [], true);
     } finally {
       watchdog.stop();
     }

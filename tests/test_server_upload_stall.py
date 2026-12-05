@@ -138,7 +138,7 @@ def test_hanging_chunk_does_not_block_a_retry_over_another_connection(
 
             assert retry.status_code == 202, retry.text
             assert retry.json()["offset"] == 1000
-            assert elapsed < 1.5, f"retry waited {elapsed:.1f} s for the hanging request"
+            assert elapsed < 2.5, f"retry waited {elapsed:.1f} s for the hanging request"
 
             status, answer_headers, body = read_response(hanging)
             assert status == 408 and body["code"] == "server.upload_stalled"

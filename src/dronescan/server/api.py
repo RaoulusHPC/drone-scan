@@ -718,6 +718,8 @@ def create_app(
                     received, end = await read_body(
                         request, handle, chunk.length, server.upload_idle_timeout_s
                     )
+            except FileNotFoundError as exc:  # discarded (DELETE) or completed meanwhile
+                raise ApiError(404, "server.upload_not_found") from exc
             except OSError as exc:
                 raise ApiError(500, "server.upload_failed") from exc
             if end is BodyEnd.TOO_LONG:
