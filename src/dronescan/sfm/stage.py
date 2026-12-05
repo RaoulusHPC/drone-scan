@@ -49,6 +49,7 @@ from dronescan.sfm.colmap import (
     COLMAP_IMAGE,
     Colmap,
     ColmapError,
+    ColmapGpuUnavailableError,
     ColmapOutOfMemoryError,
     ColmapTimeoutError,
     ColmapUnavailableError,
@@ -68,6 +69,7 @@ _VOCAB_TREE = "vocab_tree.bin"
 _NO_MODEL = "failed to create any sparse model"
 
 UNAVAILABLE_HINTS = catalog.hints("sfm.image_unavailable")
+GPU_UNAVAILABLE_HINTS = catalog.hints("common.gpu_unavailable")
 COLMAP_HINT = catalog.hint("sfm.colmap_failed")
 QUALITY_HINTS = catalog.hints("sfm.no_model")
 LOOP_WARNING = (
@@ -207,6 +209,10 @@ class SfmStage(Stage):
         )
         try:
             _Reconstruction(ctx, colmap, work, images, groups).run()
+        except ColmapGpuUnavailableError as exc:
+            raise StageError(
+                str(exc), GPU_UNAVAILABLE_HINTS, code="common.gpu_unavailable"
+            ) from exc
         except ColmapUnavailableError as exc:
             raise StageError(str(exc), UNAVAILABLE_HINTS, code="sfm.image_unavailable") from exc
         except ColmapOutOfMemoryError as exc:

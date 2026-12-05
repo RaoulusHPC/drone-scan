@@ -54,6 +54,7 @@ from dronescan.recon.worker import (
     WORKER_IMAGE,
     Worker,
     WorkerError,
+    WorkerGpuUnavailableError,
     WorkerUnavailableError,
     docker_image_id,
 )
@@ -61,6 +62,7 @@ from dronescan.sfm.colmap import (
     COLMAP_IMAGE,
     Colmap,
     ColmapError,
+    ColmapGpuUnavailableError,
     ColmapUnavailableError,
     Mount,
 )
@@ -77,6 +79,7 @@ _TRAIN_MODULE = "dronescan.recon.train"
 _MIN_IMAGES = 2  # one for training, one held out
 
 UNAVAILABLE_HINTS = catalog.hints("recon.image_unavailable")
+GPU_UNAVAILABLE_HINTS = catalog.hints("common.gpu_unavailable")
 LOG_HINT = catalog.hint("recon.prepare_failed")
 TIMEOUT_HINT = catalog.hint("recon.train_timeout")
 FEW_IMAGES_HINTS = catalog.hints("recon.few_images")
@@ -195,6 +198,10 @@ class ReconStage(Stage):
                     "max_image_size": cfg.max_image_edge_px,
                 },
             )
+        except ColmapGpuUnavailableError as exc:
+            raise StageError(
+                str(exc), GPU_UNAVAILABLE_HINTS, code="common.gpu_unavailable"
+            ) from exc
         except ColmapUnavailableError as exc:
             raise StageError(str(exc), UNAVAILABLE_HINTS, code="recon.image_unavailable") from exc
         except ColmapError as exc:
@@ -253,6 +260,10 @@ class ReconStage(Stage):
             )
             ctx.metrics["oom_retry"] = True
             return self._attempt(ctx, worker, work, retry, 2).checked()
+        except WorkerGpuUnavailableError as exc:
+            raise StageError(
+                str(exc), GPU_UNAVAILABLE_HINTS, code="common.gpu_unavailable"
+            ) from exc
         except WorkerUnavailableError as exc:
             raise StageError(str(exc), UNAVAILABLE_HINTS, code="recon.image_unavailable") from exc
         except WorkerError as exc:
