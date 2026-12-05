@@ -33,6 +33,23 @@ _GPU_OOM = re.compile(
     r"not enough gpu memory|out[ _]of[ _]memory|cudaErrorMemoryAllocation", re.IGNORECASE
 )
 _HOST_OOM = "std::bad_alloc"
+# `docker run` output if the NVIDIA runtime cannot hand the GPU to the container, e.g. after a
+# driver update without a reboot. The image exists in that case.
+_GPU_RUNTIME_FAILURE = re.compile(
+    r"failed to initialize NVML|driver/library version mismatch|could not select device driver"
+    r"|failed to create the automatic CDI modifier|nvidia-container-cli",
+    re.IGNORECASE,
+)
+GPU_RUNTIME_MESSAGE = (
+    "Die GPU ist im Container nicht erreichbar (NVIDIA-Treiber oder Container-Runtime)."
+)
+
+
+def is_gpu_runtime_failure(output: str) -> bool:
+    """True if the output of a failed `docker run` points to the GPU runtime, not the image."""
+    return _GPU_RUNTIME_FAILURE.search(output) is not None
+
+
 # Runs in the container: stdin is a pipe from the runner. If the runner dies for any reason
 # (even SIGKILL), the pipe closes and COLMAP is killed. Otherwise it would keep the GPU busy
 # after the kernel has released the runner's GPU lock (KAN-80).
@@ -53,6 +70,10 @@ class ColmapError(Exception):
 
 class ColmapUnavailableError(ColmapError):
     """Docker or the COLMAP image is missing, or the container could not be started."""
+
+
+class ColmapGpuUnavailableError(ColmapUnavailableError):
+    """The container runtime cannot provide the GPU (driver mismatch, missing runtime/CDI)."""
 
 
 class ColmapTimeoutError(ColmapError):
@@ -241,6 +262,8 @@ class Colmap:
         if returncode == 0:
             return
         log.error("colmap_failed", command=command, returncode=returncode)
+        if returncode == _DOCKER_FAILED and is_gpu_runtime_failure(output):
+            raise ColmapGpuUnavailableError(GPU_RUNTIME_MESSAGE, output)
         if returncode == _DOCKER_FAILED:
             raise ColmapUnavailableError(
                 "Der COLMAP-Container konnte nicht gestartet werden.", output

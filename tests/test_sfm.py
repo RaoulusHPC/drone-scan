@@ -642,6 +642,7 @@ def test_missing_image_exits_1_with_build_command(scan: Path, docker: FakeDocker
     result = sfm(scan)
 
     assert result.exit_code is ExitCode.ERROR
+    assert result.manifest.error_code == "sfm.image_unavailable"
     assert any("docker compose build colmap" in hint for hint in result.manifest.hints)
     assert docker.calls() == []
 
@@ -670,6 +671,51 @@ def test_container_start_failure_exits_1(scan: Path, docker: FakeDocker) -> None
 
     assert result.exit_code is ExitCode.ERROR
     assert any("make docker-check" in hint for hint in result.manifest.hints)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "docker: Error response from daemon: failed to create task for container: OCI runtime "
+        "create failed: nvidia-container-cli: initialization error: nvml error: "
+        "driver/library version mismatch: unknown",
+        'docker: Error response from daemon: could not select device driver "" with '
+        "capabilities: [[gpu]].",
+        "docker: Error response from daemon: failed to create the automatic CDI modifier: "
+        "failed to initialize NVML: Driver/library version mismatch",
+    ],
+)
+def test_gpu_runtime_failure_is_reported_as_gpu_unavailable(
+    scan: Path, docker: FakeDocker, stderr: str
+) -> None:
+    """Given `docker run` fails in the GPU runtime (exit 125, e.g. NVML mismatch after a driver
+    update) although the image exists,
+    When the stage runs,
+    Then it reports common.gpu_unavailable with the driver hint, not a missing image.
+    """
+    docker.fail("feature_extractor", stderr, code=125)
+
+    result = sfm(scan)
+
+    assert result.exit_code is ExitCode.ERROR
+    assert result.manifest.error_code == "common.gpu_unavailable"
+    assert "fehlt" not in (result.manifest.error or "")
+    assert any("nvidia-smi" in hint for hint in result.manifest.hints)
+    assert any("neu starten" in hint for hint in result.manifest.hints)
+
+
+def test_container_failure_with_unrelated_output_stays_image_unavailable(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given `docker run` fails (exit 125) with an output that is not about the GPU,
+    When the stage runs,
+    Then the old code sfm.image_unavailable is kept.
+    """
+    docker.fail("feature_extractor", "docker: Error response from daemon: no space", code=125)
+
+    result = sfm(scan)
+
+    assert result.manifest.error_code == "sfm.image_unavailable"
 
 
 def test_colmap_failure_exits_1_without_stale_result(scan: Path, docker: FakeDocker) -> None:

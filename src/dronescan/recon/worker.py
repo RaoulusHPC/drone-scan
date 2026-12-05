@@ -23,7 +23,12 @@ from typing import Self
 
 import structlog
 
-from dronescan.sfm.colmap import WATCHDOG, Mount
+from dronescan.sfm.colmap import (
+    GPU_RUNTIME_MESSAGE,
+    WATCHDOG,
+    Mount,
+    is_gpu_runtime_failure,
+)
 
 WORKER_IMAGE = "drone-scan/worker:0.1.0"  # same tag as in compose.yaml (checked by a test)
 _SAMPLE_INTERVAL_S = 0.5
@@ -40,6 +45,10 @@ class WorkerError(Exception):
 
 class WorkerUnavailableError(WorkerError):
     """Docker or the worker image is missing, or the container could not be started."""
+
+
+class WorkerGpuUnavailableError(WorkerUnavailableError):
+    """The container runtime cannot provide the GPU (driver mismatch, missing runtime/CDI)."""
 
 
 class WorkerTimeoutError(WorkerError):
@@ -178,6 +187,9 @@ class Worker:
         seconds = round(time.monotonic() - started, 1)
         log.info("worker_finished", module=module, returncode=proc.returncode, seconds=seconds)
         if proc.returncode == DOCKER_FAILED:
+            text = log_file.read_text(encoding="utf-8", errors="replace")
+            if is_gpu_runtime_failure(text):
+                raise WorkerGpuUnavailableError(GPU_RUNTIME_MESSAGE)
             raise WorkerUnavailableError("Der Worker-Container konnte nicht gestartet werden.")
         if proc.returncode == KILLED:
             raise MemoryError(f"worker ({module})")

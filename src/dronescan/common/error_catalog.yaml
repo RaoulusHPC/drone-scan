@@ -77,10 +77,15 @@ codes:
   - id: common.gpu_unavailable
     exit_code: 1
     scope: common
-    cause: Kein nutzbares PyTorch/CUDA (fehlende GPU-Abhängigkeiten, Treiber oder GPU).
+    cause: >-
+      Kein nutzbares PyTorch/CUDA oder die GPU ist im Container nicht erreichbar (fehlende
+      GPU-Abhängigkeiten, Treiber, Container-Runtime oder GPU).
     hints:
       - "Abhilfe: NVIDIA-Treiber prüfen (`nvidia-smi`); die Meldung nennt die konkrete Abhilfe."
-    exceptions: [GpuUnavailableError]
+      - >-
+        Nach einem Treiber-Update den Rechner neu starten (typisch: „Driver/library version
+        mismatch“); danach GPU im Container prüfen mit `make docker-check`.
+    exceptions: [GpuUnavailableError, ColmapGpuUnavailableError, WorkerGpuUnavailableError]
   - id: common.gpu_lock_unusable
     exit_code: 1
     scope: common
@@ -140,7 +145,7 @@ codes:
   - id: sfm.image_unavailable
     exit_code: 1
     scope: sfm
-    cause: Docker oder das COLMAP-Image fehlt, oder die GPU ist im Container nicht erreichbar.
+    cause: Docker oder das COLMAP-Image fehlt oder Docker ist nicht erreichbar.
     hints:
       - "Abhilfe: Docker starten und das Image bauen mit `docker compose build colmap`."
       - >-
@@ -175,7 +180,7 @@ codes:
   - id: recon.image_unavailable
     exit_code: 1
     scope: recon
-    cause: Docker oder das Worker- bzw. COLMAP-Image fehlt, oder die GPU ist im Container nicht erreichbar.
+    cause: Docker oder das Worker- bzw. COLMAP-Image fehlt oder Docker ist nicht erreichbar.
     hints:
       - "Abhilfe: Docker starten und die Images bauen mit `docker compose build worker colmap`."
       - >-

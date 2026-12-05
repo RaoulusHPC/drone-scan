@@ -169,6 +169,9 @@ with (state / "jobs.jsonl").open("a") as handle:
     handle.write(json.dumps({{"job": job, "raws": raws}}) + "\\n")
 if result is None:
     sys.exit(code)
+if "stderr" in result:  # `docker run` itself failed with this message
+    print(result["stderr"], file=sys.stderr)
+    sys.exit(code)
 if "hang_s" in result:
     time.sleep(result.pop("hang_s"))
 out = host(options["--out"])
@@ -476,6 +479,66 @@ def test_container_that_cannot_start_is_reported(scan: Path, docker: FakeDocker)
     assert result.exit_code is ExitCode.ERROR
     assert "Worker-Container" in (result.manifest.error or "")
     assert any("make docker-check" in hint for hint in result.manifest.hints)
+
+
+GPU_RUNTIME_ERRORS = [
+    "docker: Error response from daemon: failed to create task for container: OCI runtime "
+    "create failed: nvidia-container-cli: initialization error: nvml error: "
+    "driver/library version mismatch: unknown",
+    'docker: Error response from daemon: could not select device driver "" with '
+    "capabilities: [[gpu]].",
+    "docker: Error response from daemon: failed to create the automatic CDI modifier: "
+    "failed to initialize NVML: Driver/library version mismatch",
+]
+
+
+@pytest.mark.parametrize("stderr", GPU_RUNTIME_ERRORS)
+def test_gpu_runtime_failure_is_reported_as_gpu_unavailable(
+    scan: Path, docker: FakeDocker, stderr: str
+) -> None:
+    """Given `docker run` fails in the GPU runtime (exit 125, e.g. NVML mismatch after a driver
+    update) although the images exist,
+    When the stage runs,
+    Then it reports common.gpu_unavailable with the driver hint, not a missing image.
+    """
+    docker.trainer((125, {"stderr": stderr}))
+
+    result = recon(scan)
+
+    assert result.exit_code is ExitCode.ERROR
+    assert result.manifest.error_code == "common.gpu_unavailable"
+    assert "fehlt" not in (result.manifest.error or "")
+    assert any("nvidia-smi" in hint for hint in result.manifest.hints)
+    assert any("neu starten" in hint for hint in result.manifest.hints)
+
+
+def test_container_failure_with_unrelated_output_stays_image_unavailable(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given `docker run` fails (exit 125) with an output that is not about the GPU,
+    When the stage runs,
+    Then the old code recon.image_unavailable is kept.
+    """
+    docker.trainer((125, {"stderr": "docker: Error response from daemon: no space left"}))
+
+    result = recon(scan)
+
+    assert result.manifest.error_code == "recon.image_unavailable"
+
+
+def test_missing_worker_image_is_reported_as_image_unavailable(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given a machine without the worker image,
+    When the stage runs,
+    Then it reports recon.image_unavailable, not a GPU problem.
+    """
+    docker.missing(WORKER_IMAGE)
+
+    result = recon(scan)
+
+    assert result.manifest.error_code == "recon.image_unavailable"
+    assert "fehlt" in (result.manifest.error or "")
 
 
 def test_hanging_trainer_is_stopped_after_the_timeout(scan: Path, docker: FakeDocker) -> None:
