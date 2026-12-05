@@ -6,12 +6,16 @@
 // localStorage, so choosing the same file again after a reload resumes the upload.
 // Chunks go out over XMLHttpRequest (progress within a chunk); a request without progress for
 // STALL_MS is aborted and retried, so a hanging connection never blocks the upload (KAN-85).
+// While a job of the scan runs, the server keeps a complete upload pending and adds the flight
+// after the job (KAN-90): uploadFlight then resolves with a PendingUpload, waitForFlight follows it.
 
 /** 8 MiB: small enough for slow phone uplinks, large enough for few requests (4 GiB = 512). */
 export const CHUNK_BYTES = 8 * 1024 * 1024;
 /** Waits before the automatic retries after a network error; afterwards the upload pauses. */
 export const RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 5_000, 10_000, 20_000, 30_000];
 const RETRYABLE_STATUS = new Set([408, 502, 503, 504]);
+/** Interval of the status query while a pending upload waits for the running job. */
+export const PENDING_POLL_MS = 5_000;
 /** No upload progress (or no answer to the status query) for this long: the request hangs. */
 export const STALL_MS = 15_000;
 
@@ -45,6 +49,24 @@ export interface Flight {
   fps: number;
   duration_s: number;
   codec: string;
+}
+
+/** All bytes are on the server; the flight is added after the scan's running job (KAN-90). */
+export interface PendingUpload {
+  pending: true;
+  uploadId: string;
+}
+
+export function isPending(result: Flight | PendingUpload): result is PendingUpload {
+  return "pending" in result && result.pending;
+}
+
+interface StatusAnswer {
+  offset: number;
+  total: number;
+  flight?: Flight | null;
+  pending?: boolean;
+  error?: { code: string; cause: string; hints: string[] } | null;
 }
 
 export interface UploadProgress {
@@ -226,8 +248,9 @@ export async function apiError(response: Response): Promise<UploadError> {
   );
 }
 
-/** Upload ``file`` into scan ``scanId``; resolves with the new flight. */
-export async function uploadFlight(options: UploadOptions): Promise<Flight> {
+/** Upload ``file`` into scan ``scanId``; resolves with the new flight, or with a PendingUpload
+ *  while a job of the scan runs (the upload id stays stored until waitForFlight sees the flight). */
+export async function uploadFlight(options: UploadOptions): Promise<Flight | PendingUpload> {
   const { scanId, file, store, signal } = options;
   const chunkBytes = options.chunkBytes ?? CHUNK_BYTES;
   const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
@@ -247,15 +270,21 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
 
   /** The flight once the upload is complete (its final answer may have been lost). */
   let finished: Flight | null = null;
+  /** All bytes stored, the flight follows after the scan's running job (KAN-90). */
+  let pending = false;
+  /** Adding the pending upload failed on the server. */
+  let failed: UploadError | null = null;
   /** Stored offset on the server; 0 if it does not know the upload (or cannot answer now). */
   const serverOffset = async (): Promise<number> => {
     const watchdog = new Watchdog(stallMs, signal); // a hanging answer must not block (KAN-85)
     try {
       const response = await http(statusUrl, { signal: watchdog.signal });
       if (!response.ok) return 0;
-      const status = (await response.json()) as { offset: number; total: number; flight?: Flight | null };
+      const status = (await response.json()) as StatusAnswer;
       if (status.total !== file.size) return 0;
       finished = status.flight ?? null;
+      pending = status.pending ?? false;
+      if (status.error) failed = new UploadError(status.error.cause, status.error.code, status.error.hints, false);
       return status.offset;
     } catch {
       if (signal?.aborted) throw new UploadPaused();
@@ -269,15 +298,40 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
     options.onProgress?.({ sent: file.size, total: file.size });
     return flight;
   };
+  /** The upload's outcome if the last status query knew it already. */
+  const known = (): Flight | PendingUpload | null => {
+    if (failed) {
+      store.removeItem(key); // a new attempt must start from scratch
+      throw failed;
+    }
+    if (finished) return done(finished);
+    if (pending) {
+      options.onProgress?.({ sent: file.size, total: file.size });
+      return { pending: true, uploadId };
+    }
+    return null;
+  };
 
   let offset = stored ? await serverOffset() : 0;
-  if (finished) return done(finished);
+  const before = known();
+  if (before) return before;
   if (offset > 0) options.onResume?.(offset);
   options.onProgress?.({ sent: offset, total: file.size });
   let failures = 0;
 
   for (;;) {
     if (signal?.aborted) throw new UploadPaused();
+    if (offset >= file.size) {
+      // all bytes are stored, but the server has not answered with the outcome yet (its
+      // import still runs, or the answer was lost): ask again after a pause
+      if (failures >= delays.length) throw new UploadError(CONNECTION_LOST, null, [], true);
+      await sleep(delays[failures++] ?? 0, signal);
+      if (signal?.aborted) throw new UploadPaused();
+      offset = await serverOffset();
+      const outcome = known();
+      if (outcome) return outcome;
+      continue;
+    }
     const end = Math.min(offset + chunkBytes, file.size);
     let response: Response | null = null;
     let failure: UploadError | null = null;
@@ -311,7 +365,12 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
 
     if (response?.status === 201) return done((await response.json()) as Flight);
     if (response?.status === 202) {
-      offset = ((await response.json()) as { offset: number }).offset;
+      const answer = (await response.json()) as StatusAnswer;
+      if (answer.pending) {
+        options.onProgress?.({ sent: file.size, total: file.size });
+        return { pending: true, uploadId };
+      }
+      offset = answer.offset;
       failures = 0;
       options.onProgress?.({ sent: offset, total: file.size });
       continue;
@@ -321,7 +380,8 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
       const error = await apiError(response);
       if (error.code === "server.upload_offset_mismatch") {
         offset = header !== null && /^\d+$/.test(header) ? Number(header) : await serverOffset();
-        if (finished) return done(finished);
+        const outcome = known();
+        if (outcome) return outcome;
         options.onProgress?.({ sent: offset, total: file.size });
         continue;
       }
@@ -338,8 +398,43 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
     await sleep(delay, signal);
     if (signal?.aborted) throw new UploadPaused();
     offset = await serverOffset(); // bytes of the failed chunk may have been stored
-    if (finished) return done(finished);
+    const outcome = known();
+    if (outcome) return outcome;
     options.onProgress?.({ sent: offset, total: file.size });
+  }
+}
+
+export interface FollowOptions {
+  scanId: string;
+  uploadId: string;
+  fetch: typeof fetch;
+  intervalMs?: number;
+  signal?: AbortSignal;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** Wait until a pending upload is added as a flight (after the scan's running job, KAN-90).
+ *  Network errors are retried; a failed import throws its UploadError. */
+export async function waitForFlight(options: FollowOptions): Promise<Flight> {
+  const { signal } = options;
+  const sleep = options.sleep ?? defaultSleep;
+  const url = `/api/scans/${encodeURIComponent(options.scanId)}/uploads/${encodeURIComponent(options.uploadId)}`;
+  for (;;) {
+    if (signal?.aborted) throw new UploadPaused();
+    let response: Response | null = null;
+    try {
+      response = await options.fetch(url, { signal: signal ?? null });
+    } catch {
+      if (signal?.aborted) throw new UploadPaused();
+    }
+    if (response?.ok) {
+      const status = (await response.json()) as StatusAnswer;
+      if (status.flight) return status.flight;
+      if (status.error) throw new UploadError(status.error.cause, status.error.code, status.error.hints, false);
+    } else if (response && response.status !== 503 && response.status !== 502) {
+      throw await apiError(response); // e.g. 404: discarded or the scan was deleted
+    }
+    await sleep(options.intervalMs ?? PENDING_POLL_MS, signal);
   }
 }
 

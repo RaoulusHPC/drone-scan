@@ -126,6 +126,46 @@ test("shows a hint instead of waiting silently while the server does not answer 
   await expect(page.locator("#upload-status")).toContainText("Abhilfe: WLAN prüfen");
 });
 
+test("uploads into another scan while a scan is being processed (KAN-90, AC 1)", async ({ page }) => {
+  /** Given scan "Wohnung EG" with a running job, When a video goes into a new scan,
+   *  Then the upload completes at once and the flight is listed. */
+  const server = new FakeUploadServer();
+  server.busyScans.add("wohnung-eg");
+  await serve(page, server);
+  await page.goto("./upload.html");
+  await page.locator("#scan-select").selectOption("__new__");
+  await page.locator("#scan-name").fill("Haus OG");
+  writeFileSync(video, Buffer.alloc(MiB, 1));
+  await page.locator("#video-input").setInputFiles(video);
+  await page.locator("#start-button").click();
+
+  await expect(page.locator("#upload-status")).toContainText("Fertig: Flug f01");
+  await expect(page.locator("#scan-select")).toHaveValue("haus-og");
+});
+
+test("takes over an upload into a busy scan after the job and offers reprocessing (KAN-90, AC 2)", async ({ page }) => {
+  /** Given "Wohnung EG" with a running job, When a video is uploaded into it,
+   *  Then the page says it is taken over after the processing; once the job ends the flight is
+   *  listed and „Erneut verarbeiten“ leads to the process page. */
+  const server = new FakeUploadServer();
+  server.busyScans.add("wohnung-eg");
+  await serve(page, server);
+  await page.goto("./upload.html");
+  writeFileSync(video, Buffer.alloc(MiB, 1));
+  await page.locator("#video-input").setInputFiles(video);
+  await page.locator("#start-button").click();
+
+  await expect(page.locator("#upload-status")).toContainText("nach der laufenden Verarbeitung übernommen");
+  expect(server.flights).toEqual([]);
+
+  server.finishJob("wohnung-eg");
+
+  await expect(page.locator("#upload-status")).toContainText("Flug f01 (flug1.mp4) ist jetzt im Scan", { timeout: 15_000 });
+  await expect(page.locator("#flight-list li")).toHaveCount(1);
+  await expect(page.locator("#process-link")).toHaveText("Erneut verarbeiten");
+  await expect(page.locator("#process-link")).toHaveAttribute("href", "./process.html?scan=wohnung-eg");
+});
+
 test("explains an unreachable server in German with a remedy", async ({ page }) => {
   await page.route("**/api/**", (route) => route.abort("connectionrefused"));
   await page.goto("./upload.html");

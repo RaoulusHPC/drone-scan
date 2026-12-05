@@ -13,6 +13,10 @@
 * Resume: failed, cancelled and interrupted jobs are queued again and continue with the
   first unfinished stage. Jobs still ``running`` when the server starts were cut off by a
   crash and become ``interrupted``.
+* Uploads during a job (KAN-90): a complete upload into a scan with a waiting or running job
+  is marked pending and added as a flight once no job of the scan is active (worker loop,
+  i.e. right after a job ends, and at server start). Jobs of a scan are not submitted while a
+  flight import into it runs, so a job always sees a stable flight list.
 * Exit 30 (OOM): one retry of the stage with ``server.oom_retry_profile`` of the job's
   profile; the remaining stages then use that profile too.
 
@@ -29,6 +33,7 @@ import signal
 import subprocess
 import sys
 import threading
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,6 +49,7 @@ from dronescan.server.eta import estimate_stages, remaining_s
 from dronescan.server.procs import process_start_ticks, stop_stage_group
 from dronescan.server.scans import move_to_trash, remove_flight
 from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStatus, new_job_id
+from dronescan.server.uploads import add_pending, pending_uploads
 
 JOBS_DIR = "jobs"
 StageName = Literal["ingest", "sfm", "recon", "compress"]
@@ -92,6 +98,9 @@ class JobQueue:
         self.command = command
         self.stage_marker = stage_marker  # command-line text of a verifiable stage process
         self._lock = threading.Lock()  # guards the fields below and every job state change
+        self._imports_done = threading.Condition(self._lock)
+        self._importing: Counter[str] = Counter()  # running flight imports per scan
+        self._sweep = threading.Lock()  # one pass over pending uploads at a time
         self._wake = threading.Event()
         self._stopping = False
         self._cancelled: set[str] = set()
@@ -160,6 +169,7 @@ class JobQueue:
 
     def submit(self, scan_id: str, stages: list[str], profile: str | None, force: bool) -> Job:
         with self._lock:
+            self._wait_for_imports(scan_id)
             if not (self.workspace / scan_id / SCAN_FILE).is_file():  # deleted meanwhile
                 raise JobStateError("server.scan_not_found")
             if any(j.status in ("queued", "running") for j in self.store.jobs(scan_id)):
@@ -177,6 +187,7 @@ class JobQueue:
         returned; the caller removes it. Refused while a job of the scan waits or runs.
         """
         with self._lock:
+            self._wait_for_imports(scan_id)
             if self.active_job(scan_id) is not None:
                 raise JobStateError("server.job_conflict")
             # The scan lock waits for a running flight import (upload) and edits of info.yaml.
@@ -194,6 +205,7 @@ class JobQueue:
         come from ``scans.remove_flight``.
         """
         with self._lock:
+            self._wait_for_imports(scan_id)
             if self.active_job(scan_id) is not None:
                 raise JobStateError("server.job_conflict")
             trash = remove_flight(self.workspace / scan_id, flight_id)
@@ -207,7 +219,12 @@ class JobQueue:
             job = self._get(job_id)
             if job.status == "queued":
                 cause = catalog.cause("common.interrupted")
-                return self._finish(job, "cancelled", error=cause)
+                cancelled = self._finish(job, "cancelled", error=cause)
+                # uploads that waited for this job: the worker may be busy with another scan
+                threading.Thread(
+                    target=self._import_pending_safely, name="pending-imports", daemon=True
+                ).start()
+                return cancelled
             if job.status != "running":
                 raise JobStateError("server.job_not_cancellable")
             self._cancelled.add(job_id)
@@ -222,6 +239,7 @@ class JobQueue:
             job = self._get(job_id)
             if job.status not in ("failed", "cancelled", "interrupted"):
                 raise JobStateError("server.job_not_resumable")
+            self._wait_for_imports(job.scan_id)
             if any(
                 j.status in ("queued", "running") and j.id != job_id
                 for j in self.store.jobs(job.scan_id)
@@ -243,6 +261,53 @@ class JobQueue:
         log.info("job_resumed", job_id=job_id, stages_done=job.stages_done)
         return job
 
+    # --- flight imports (KAN-90) -------------------------------------------------------
+    def import_or_defer(self, scan_id: str, defer: Callable[[], None]) -> bool:
+        """Decide for a complete upload: True means no job of ``scan_id`` waits or runs and the
+        caller adds the flight now, then calls `end_import`. Otherwise ``defer`` runs under the
+        lock (marks the upload pending) and the worker adds it after the job."""
+        with self._lock:
+            if self.active_job(scan_id) is not None:
+                defer()
+                return False
+            self._importing[scan_id] += 1
+            return True
+
+    def end_import(self, scan_id: str) -> None:
+        with self._lock:
+            self._importing[scan_id] -= 1
+            if self._importing[scan_id] <= 0:
+                del self._importing[scan_id]
+            self._imports_done.notify_all()
+
+    def _wait_for_imports(self, scan_id: str) -> None:
+        """Caller holds ``self._lock``: a job must not start while a flight is being added."""
+        while self._importing[scan_id] > 0:
+            self._imports_done.wait()
+
+    def _import_pending_safely(self) -> None:
+        try:
+            self.import_pending()
+        except Exception as exc:  # a thread must not die with a traceback containing paths
+            log.error("pending_import_crashed", error_type=type(exc).__name__)
+
+    def import_pending(self) -> int:
+        """Add pending uploads of scans without a waiting or running job; returns the count."""
+        added = 0
+        with self._sweep:
+            for scan_dir, part in pending_uploads(self.workspace):
+                scan_id = scan_dir.name
+                with self._lock:
+                    if self._stopping or self.active_job(scan_id) is not None:
+                        continue
+                    self._importing[scan_id] += 1
+                try:
+                    if part.pending() and add_pending(scan_dir, part) is not None:
+                        added += 1
+                finally:
+                    self.end_import(scan_id)
+        return added
+
     def _get(self, job_id: str) -> Job:
         job = self.store.get(job_id)
         if job is None:
@@ -252,6 +317,7 @@ class JobQueue:
     # --- worker ------------------------------------------------------------------------
     def _loop(self) -> None:
         while True:
+            self._import_pending_safely()  # right after a job ended, before the next one starts
             with self._lock:
                 if self._stopping:
                     return

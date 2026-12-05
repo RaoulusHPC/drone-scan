@@ -32,9 +32,11 @@ export interface FakeResponse {
 }
 
 interface Part {
+  scanId: string;
   filename: string;
   total: number;
   size: number; // bytes stored (the content itself is not needed)
+  pending?: boolean; // complete, waits for the scan's running job (KAN-90)
 }
 
 /** Server state; ``failNext`` lets a test drop chunk requests or keep only a prefix. */
@@ -48,6 +50,19 @@ export class FakeUploadServer {
   readonly chunkLog: string[] = [];
   /** Per upcoming chunk: "drop" fails before storing, a number keeps that many bytes then fails. */
   failNext: ("ok" | "drop" | number)[] = [];
+  /** Scans with a running job: complete uploads into them stay pending (KAN-90). */
+  readonly busyScans = new Set<string>();
+
+  /** The job of ``scanId`` ends: its pending uploads become flights. */
+  finishJob(scanId: string): void {
+    this.busyScans.delete(scanId);
+    for (const [id, part] of this.parts) {
+      if (part.scanId === scanId && part.pending) {
+        this.parts.delete(id);
+        this.done.set(id, { flight: this.addFlight(part.filename), total: part.total });
+      }
+    }
+  }
 
   handle(req: FakeRequest): FakeResponse | "network-error" {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -61,7 +76,7 @@ export class FakeUploadServer {
     }
     const flights = path.match(/^\/api\/scans\/([^/]+)\/flights$/);
     if (flights && req.method === "GET") return ok(this.flights);
-    if (flights && req.method === "POST") return this.chunk(req, url);
+    if (flights && req.method === "POST") return this.chunk(req, url, decodeURIComponent(flights[1] ?? ""));
     const upload = path.match(/^\/api\/scans\/([^/]+)\/uploads\/([^/]+)$/);
     if (upload) {
       const id = decodeURIComponent(upload[2] ?? "");
@@ -76,19 +91,19 @@ export class FakeUploadServer {
         this.parts.delete(id);
         return { status: 204, headers: {}, json: null };
       }
-      return ok({ upload_id: id, filename: part.filename, offset: part.size, total: part.total });
+      return ok({ upload_id: id, filename: part.filename, offset: part.size, total: part.total, pending: part.pending ?? false });
     }
     return error(404, "server.scan_not_found");
   }
 
-  private chunk(req: FakeRequest, url: URL): FakeResponse | "network-error" {
+  private chunk(req: FakeRequest, url: URL, scanId: string): FakeResponse | "network-error" {
     const id = req.headers["upload-id"] ?? "";
     const range = (req.headers["content-range"] ?? "").match(/^bytes (\d+)-(\d+)\/(\d+)$/);
     const filename = url.searchParams.get("filename") ?? "";
     if (!/^[a-z0-9][a-z0-9-]{7,63}$/.test(id) || !range) return error(422, "server.invalid_request");
     const [first, last, total] = [Number(range[1]), Number(range[2]), Number(range[3])];
     this.chunkLog.push(`${first}-${last}/${total}`);
-    const part = this.parts.get(id) ?? { filename, total, size: 0 };
+    const part = this.parts.get(id) ?? { scanId, filename, total, size: 0 };
     if (first !== part.size) {
       return { ...error(409, "server.upload_offset_mismatch"), headers: { "upload-offset": String(part.size) } };
     }
@@ -105,7 +120,21 @@ export class FakeUploadServer {
     if (part.size < total) {
       return { status: 202, headers: {}, json: { upload_id: id, filename, offset: part.size, total } };
     }
+    if (this.busyScans.has(scanId)) {
+      part.pending = true;
+      return { status: 202, headers: {}, json: { upload_id: id, filename, offset: total, total, pending: true } };
+    }
     this.parts.delete(id);
+    const flight = this.addFlight(filename);
+    this.done.set(id, { flight, total });
+    if (this.loseFinalAnswer) {
+      this.loseFinalAnswer = false;
+      return "network-error";
+    }
+    return { status: 201, headers: {}, json: flight };
+  }
+
+  private addFlight(filename: string): FakeFlight {
     const flight: FakeFlight = {
       id: `f${String(this.flights.length + 1).padStart(2, "0")}`,
       source_name: filename,
@@ -121,12 +150,7 @@ export class FakeUploadServer {
       added: "2026-12-04T12:00:00Z",
     };
     this.flights.push(flight);
-    this.done.set(id, { flight, total });
-    if (this.loseFinalAnswer) {
-      this.loseFinalAnswer = false;
-      return "network-error";
-    }
-    return { status: 201, headers: {}, json: flight };
+    return flight;
   }
 }
 

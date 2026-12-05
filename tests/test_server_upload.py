@@ -22,7 +22,7 @@ from starlette.types import ASGIApp, Message, Scope
 from dronescan.capture.scan import create_scan
 from tests import test_ingest, test_server
 from tests.test_ingest import needs_ffmpeg, panning, write_video
-from tests.test_server import BASE_URL, new_scan, server_settings, submit, wait_for
+from tests.test_server import BASE_URL, new_scan, server_settings
 
 # fixtures shared with tests/test_server.py and tests/test_ingest.py
 workspace = test_server.workspace
@@ -96,6 +96,8 @@ def test_chunked_upload_registers_the_flight_with_metadata(
         "offset": cuts[1],
         "total": size,
         "flight": None,
+        "pending": False,
+        "error": None,
     }
     flight = answers[2].json()
     assert flight["id"] == "f01" and flight["source_name"] == "flug1.mp4"
@@ -393,18 +395,6 @@ def test_invalid_video_is_refused_on_the_last_chunk_and_discarded(
     assert response.status_code == 422 and response.json()["code"] == "capture.scan_invalid"
     assert parts(workspace, scan_id) == []
     assert not (workspace / scan_id / "flights").exists()
-
-
-def test_chunk_during_a_job_is_a_conflict(client: TestClient, workspace: Path) -> None:
-    """Given a scan with a running job, When a chunk arrives, Then 409 server.job_conflict."""
-    scan_id = new_scan(client, workspace, {"ingest": {"sleep": 60}})
-    job_id = submit(client, scan_id)["id"]
-
-    response = put_chunk(client, scan_id, b"x" * 10, 0, 100)
-
-    assert response.status_code == 409 and response.json()["code"] == "server.job_conflict"
-    client.post(f"/api/jobs/{job_id}/cancel")
-    wait_for(client, job_id)
 
 
 def test_status_of_unknown_or_invalid_upload_is_404(client: TestClient, workspace: Path) -> None:

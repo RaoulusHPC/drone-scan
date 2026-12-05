@@ -4,9 +4,11 @@
 Usage: ``fake_stage.py <stage> <scan_dir> <profile> <force 0|1>``. The behaviour per stage
 comes from ``<scan_dir>/fake.json``: ``{"<stage>": {"exit": 0, "sleep": 0.0, "warnings": [],
 "hints": [], "error_code": null, "ignore_sigint": false, "no_manifest": false,
-"exit_by_profile": {"<profile>": <exit>}}}``. Every run appends ``<stage> <profile> <force>``
-to ``<scan_dir>/calls.log``; a second stage process running at the same time is recorded
-in ``<scan_dir>/../overlap.log``.
+"exit_by_profile": {"<profile>": <exit>}}}``. A ``sleep`` ends early once ``<scan_dir>/release``
+exists. ``"snapshot": true`` copies ``scan.yaml`` to ``<stage>.scan-start``/``.scan-end`` at
+the start and end of the stage (the flight list the job saw). Every run appends
+``<stage> <profile> <force>`` to ``<scan_dir>/calls.log``; a second stage process running at
+the same time is recorded in ``<scan_dir>/../overlap.log``.
 """
 
 from __future__ import annotations
@@ -40,17 +42,21 @@ def main() -> int:
     with (scan_dir / "calls.log").open("a") as handle:  # tests wait for this line
         handle.write(f"{stage} {profile} {force}\n")
     started = datetime.now(UTC)
+    if spec.get("snapshot"):
+        (scan_dir / f"{stage}.scan-start").write_bytes((scan_dir / "scan.yaml").read_bytes())
     code = int(spec.get("exit_by_profile", {}).get(profile, spec.get("exit", 0)))
     error: str | None = None
     error_code = spec.get("error_code")
     try:
         deadline = time.monotonic() + float(spec.get("sleep", 0.0))
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not (scan_dir / "release").exists():
             time.sleep(0.02)
     except KeyboardInterrupt:
         code, error, error_code = 1, "Abgebrochen", "common.interrupted"
     finally:
         marker.unlink(missing_ok=True)
+    if spec.get("snapshot"):
+        (scan_dir / f"{stage}.scan-end").write_bytes((scan_dir / "scan.yaml").read_bytes())
     if spec.get("no_manifest"):
         return code
     if code and error is None:
