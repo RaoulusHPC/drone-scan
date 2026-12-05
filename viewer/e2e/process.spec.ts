@@ -29,6 +29,12 @@ class FakeJobs {
   cut: number | null = null;
   gate: Promise<void> | null = null;
   light: Light = "grün";
+  scan: ScanSummary = { ...SCAN };
+  /** Jobs of the scan before the page opens (newest first). */
+  history: Job[] = [];
+  flights: { id: string; added: string }[] = [{ id: "f01", added: "2026-12-04T09:20:00Z" }];
+  /** Answer of GET …/events; 200 serves the events, anything else refuses the stream. */
+  eventsStatus = 200;
   ingestDone = false;
 
   constructor() {
@@ -116,7 +122,8 @@ async function serve(page: Page, fake: FakeJobs, onStart: (fake: FakeJobs) => vo
     route.fulfill({ status, contentType: "application/json", headers: { Date: new Date().toUTCString() }, body: JSON.stringify(body) });
   await page.route("**/api/scans**", (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === "/api/scans") return json(route, 200, [SCAN]);
+    if (url.pathname === "/api/scans") return json(route, 200, [fake.scan]);
+    if (url.pathname === `/api/scans/${SCAN.id}/flights`) return json(route, 200, fake.flights);
     if (url.pathname === `/api/scans/${SCAN.id}/results/ingest` && fake.ingestDone) {
       const quality = { overall: fake.light, flights: { f01: fake.light }, hints: fake.light === "rot" ? HINTS_RED : [] };
       return json(route, 200, { stage: "ingest", status: fake.light === "rot" ? "quality_insufficient" : "ok", metrics: { quality } });
@@ -128,7 +135,7 @@ async function serve(page: Page, fake: FakeJobs, onStart: (fake: FakeJobs) => vo
     const url = new URL(request.url());
     log.push(`${request.method()} ${url.pathname}`);
     if (request.method() === "GET" && url.pathname === "/api/jobs") {
-      return json(route, 200, log.some((l) => l === "POST /api/jobs") ? [fake.job] : []);
+      return json(route, 200, log.some((l) => l === "POST /api/jobs") ? [fake.job] : fake.history);
     }
     if (request.method() === "POST" && url.pathname === "/api/jobs") {
       fake.jobEvent(); // queued
@@ -146,6 +153,7 @@ async function serve(page: Page, fake: FakeJobs, onStart: (fake: FakeJobs) => vo
     if (url.pathname.endsWith("/events")) {
       // Chromium's reconnect carries Last-Event-ID, but intercepted requests do not show it: a
       // reconnect after the cut gets what the server would send for it (the events after the cut).
+      if (fake.eventsStatus !== 200) return json(route, fake.eventsStatus, { code: "server.job_not_found", cause: "Diesen Job gibt es nicht.", hints: [] });
       let after = 0;
       if (fake.cut !== null && streams++ > 0) {
         if (fake.gate) await fake.gate;
@@ -292,4 +300,52 @@ test("the scan overview leads to the processing page", async ({ page }) => {
     "href",
     `./process.html?scan=${SCAN.id}`,
   );
+});
+
+function failedQualityJob(fake: FakeJobs): Job {
+  return {
+    ...fake.job,
+    status: "failed",
+    current_stage: "ingest",
+    exit_code: 20,
+    error: "Die Aufnahme reicht für ein 3D-Modell nicht aus.",
+    error_code: "ingest.quality_red",
+    hints: HINTS_RED,
+    finished: "2026-12-04T10:00:00Z",
+  };
+}
+
+test("exit 20 stays visible until a new video is uploaded (AC 2)", async ({ page }) => {
+  /** Given the last job failed with exit 20, When the page opens again without a new flight, Then it
+   *  shows that failure; after a new upload (flight added later) it shows no stale message or ampel. */
+  const fake = new FakeJobs();
+  fake.light = "rot";
+  fake.ingestDone = true;
+  fake.scan = { ...SCAN, status: "failed" };
+  fake.history = [failedQualityJob(fake)];
+  await serve(page, fake, () => {});
+  await page.goto(`./process.html?scan=${SCAN.id}`);
+  await expect(page.locator("#result-panel")).toContainText("Die Aufnahme reicht für ein 3D-Modell nicht aus.");
+  await expect(page.locator("#quality summary")).toHaveText("Aufnahmequalität unzureichend");
+
+  fake.flights = [...fake.flights, { id: "f02", added: "2026-12-04T11:00:00Z" }];
+  fake.scan = { ...fake.scan, flights: 2 };
+  await page.reload();
+
+  await expect(page.getByRole("button", { name: "Verarbeiten" })).toBeVisible();
+  await expect(page.locator("#result-panel")).toBeHidden();
+  await expect(page.locator("#quality")).toBeHidden();
+});
+
+test("a refused event stream ends the waiting with a clear message", async ({ page }) => {
+  /** Given the server refuses the event stream (e.g. job deleted on another device), Then the page does
+   *  not wait forever with "neuer Versuch läuft" but asks to reload. */
+  const fake = new FakeJobs();
+  fake.eventsStatus = 404;
+  await serve(page, fake, (f) => void (f.job.status = "running"));
+  await page.goto(`./process.html?scan=${SCAN.id}`);
+  await page.getByRole("button", { name: "Verarbeiten" }).click();
+
+  await expect(page.locator("#process-error")).toContainText("Der Server liefert keinen Fortschritt mehr.");
+  await expect(page.locator("#job-offline")).toBeHidden();
 });

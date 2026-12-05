@@ -33,6 +33,8 @@ const SERVER_UNREACHABLE =
   "und die Seite neu laden.";
 const NO_SCAN = "Kein Scan gewählt. Abhilfe: in „Alle Scans“ einen Scan auswählen.";
 const CONNECTION_LOST = "Verbindung zum Server unterbrochen, neuer Versuch läuft … Die Verarbeitung läuft auf dem Laptop weiter.";
+const STREAM_REFUSED =
+  "Der Server liefert keinen Fortschritt mehr. Abhilfe: Seite neu laden; die Verarbeitung läuft auf dem Laptop weiter.";
 /** The remaining time is coarse (minutes): a slow tick is enough. */
 const TICK_MS = 5_000;
 
@@ -227,9 +229,20 @@ function follow(current: Job): void {
   source.addEventListener("job", onEvent);
   source.addEventListener("stage", onEvent);
   source.addEventListener("open", () => void (ui.offline.hidden = true));
+  const stream = source;
   source.addEventListener("error", () => {
-    // EventSource reconnects by itself and continues after Last-Event-ID
-    if (source) Object.assign(ui.offline, { hidden: false, textContent: CONNECTION_LOST });
+    if (source !== stream) return;
+    if (stream.readyState !== EventSource.CLOSED) {
+      // EventSource reconnects by itself and continues after Last-Event-ID
+      Object.assign(ui.offline, { hidden: false, textContent: CONNECTION_LOST });
+      return;
+    }
+    // reconnect refused (e.g. scan deleted on another device): EventSource gives up for good
+    closeStream();
+    void getJob(`/api/jobs/${encodeURIComponent(current.id)}`).then(
+      (latest) => (FINAL.has(latest.status) ? finish(latest) : showError(new UploadError(STREAM_REFUSED, null, [], true))),
+      showError,
+    );
   });
 }
 
@@ -276,8 +289,12 @@ async function start(): Promise<void> {
     follow(await getJob("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scan_id: scanId }) }));
   } catch (err) {
     if (err instanceof UploadError && err.code === "server.job_conflict") {
-      const active = await activeJob(); // started meanwhile, e.g. on another device: follow it
-      if (active) return follow(active);
+      try {
+        const active = await activeJob(); // started meanwhile, e.g. on another device: follow it
+        if (active) return follow(active);
+      } catch (inner) {
+        return showError(inner);
+      }
     }
     showError(err);
   } finally {

@@ -14,8 +14,9 @@ from pathlib import Path
 import pytest
 
 from dronescan.capture.scan import SCAN_FILE, FlightMeta, ScanMeta
-from dronescan.common.config import StageEta
+from dronescan.common.config import StageEta, available_profiles, load_settings
 from dronescan.server.eta import estimate_stages, remaining_s, video_seconds
+from dronescan.server.queue import PIPELINE
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 MODEL = {
@@ -144,3 +145,10 @@ def test_remaining_sums_current_and_later_stages() -> None:
     assert remaining_s([40.0, 100.0, 5.0], 1) == pytest.approx(105.0)
     assert remaining_s([40.0, None, 5.0], 1) == pytest.approx(5.0)
     assert remaining_s([None, None], 0) is None
+
+
+@pytest.mark.parametrize("profile", available_profiles())
+def test_every_profile_has_start_values_for_exactly_the_pipeline(profile: str) -> None:
+    """Given a shipped profile, Then server.eta names every pipeline stage and nothing else
+    (a typo such as ``recn`` would silently drop the stage from the remaining time)."""
+    assert set(load_settings(profile).server.eta) == set(PIPELINE)
