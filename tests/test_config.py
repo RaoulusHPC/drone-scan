@@ -101,6 +101,7 @@ server:
   shutdown_grace_s: 1
   max_upload_gb: 1
   upload_stale_h: 1
+  upload_idle_timeout_s: 30
   lan_ca_days: 30
   lan_cert_days: 30
   lan_cert_renew_days: 1

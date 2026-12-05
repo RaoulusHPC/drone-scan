@@ -338,6 +338,11 @@ class ServerSettings(_Section):
         description="Partial uploads (KAN-30) untouched for this many hours are removed at "
         "server start.",
     )
+    upload_idle_timeout_s: float = Field(
+        gt=0,
+        description="Seconds without new bytes after which an upload request counts as "
+        "interrupted (KAN-85); the bytes received so far are kept.",
+    )
     oom_retry_profile: str | None = Field(
         default=None,
         pattern=r"^[a-z0-9_]+$",

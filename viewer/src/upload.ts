@@ -11,6 +11,7 @@ import { registerServiceWorker } from "./pwa";
 import {
   type Flight,
   RateMeter,
+  STALL_MS,
   UploadError,
   UploadPaused,
   apiError,
@@ -18,6 +19,7 @@ import {
   formatBytes,
   formatDuration,
   uploadFlight,
+  xhrSender,
 } from "./upload-client";
 
 registerServiceWorker(window, import.meta.env.PROD); // installable PWA (KAN-54)
@@ -29,6 +31,11 @@ const RATE_WINDOW_MS = 15_000;
 const SERVER_UNREACHABLE =
   "Der drone-scan-Server ist nicht erreichbar. Abhilfe: auf dem Laptop `drone-scan serve` starten " +
   "und die Seite neu laden.";
+const PREPARING = "Upload wird vorbereitet …";
+const PREPARING_STALLED =
+  `Der Server antwortet seit ${STALL_MS / 1000} s nicht. Die Seite versucht es weiter. Abhilfe: WLAN ` +
+  "prüfen; hilft das nicht, „Pausieren“ und dann „Fortsetzen“ tippen. Bereits übertragene Teile " +
+  "bleiben erhalten.";
 const NAME_MISSING = "Bitte einen Namen für den neuen Scan eingeben. Abhilfe: z. B. „Wohnung EG“.";
 
 interface ScanSummary {
@@ -196,7 +203,11 @@ async function upload(): Promise<void> {
   clearError();
   setState("uploading");
   ui.progressPanel.hidden = false;
-  ui.status.textContent = "Upload wird vorbereitet …";
+  ui.status.textContent = PREPARING;
+  // no silent waiting (KAN-85): still preparing after STALL_MS means the server does not answer
+  const preparing = setTimeout(() => {
+    if (ui.status.textContent === PREPARING) ui.status.textContent = PREPARING_STALLED;
+  }, STALL_MS);
   controller = new AbortController();
   const meter = new RateMeter(RATE_WINDOW_MS);
   await keepScreenOn(true);
@@ -206,15 +217,16 @@ async function upload(): Promise<void> {
       scanId,
       file,
       fetch: (input, init) => fetch(input, init),
+      sendChunk: xhrSender(), // progress within a chunk, not only every 8 MiB
       store,
       signal: controller.signal,
       onResume: (offset) => {
         ui.status.textContent = `Angefangener Upload gefunden, weiter bei ${formatBytes(offset)}.`;
       },
-      onRetry: (attempt, delayMs) => {
+      onRetry: (attempt, delayMs, failure) => {
         meter.reset();
-        ui.status.textContent =
-          `Verbindung unterbrochen. Neuer Versuch ${attempt} in ${formatDuration(delayMs / 1000)} …`;
+        const reason = failure.stalled ? `Keine Übertragung seit ${STALL_MS / 1000} s` : "Verbindung unterbrochen";
+        ui.status.textContent = `${reason}. Neuer Versuch ${attempt} in ${formatDuration(delayMs / 1000)} …`;
       },
       onProgress: ({ sent, total }) => {
         meter.add(performance.now(), sent);
@@ -244,6 +256,7 @@ async function upload(): Promise<void> {
       setState("error");
     }
   } finally {
+    clearTimeout(preparing);
     controller = null;
     await keepScreenOn(false);
   }
