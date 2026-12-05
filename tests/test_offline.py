@@ -52,7 +52,12 @@ NETWORK_MODULES = frozenset(
     }
 )
 # The one sanctioned exception: the explicit, user-started model download.
-ALLOWED = {"common/models_pull.py": {"urllib.request", "http.client", "ssl"}}
+ALLOWED = {
+    "common/models_pull.py": {"urllib.request", "http.client", "ssl"},
+    # serve --lan (KAN-54): binds its listening sockets and reads the local address of the
+    # default route (UDP connect, nothing is sent); no outgoing connection.
+    "server/lan.py": {"socket"},
+}
 
 
 def network_imports(path: Path) -> set[str]:

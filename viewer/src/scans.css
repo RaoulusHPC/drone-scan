@@ -149,3 +149,14 @@
   margin-top: 0;
   font-size: 1.2rem;
 }
+
+/* pairing a phone (KAN-54) */
+#pairing figure {
+  margin: 1rem 0;
+}
+#pairing img {
+  width: min(16rem, 80vw);
+  height: auto;
+  image-rendering: pixelated;
+  background: #fff;
+}

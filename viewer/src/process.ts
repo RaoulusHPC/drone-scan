@@ -24,9 +24,12 @@ import {
   stepText,
   stepTone,
 } from "./process-view";
+import { registerServiceWorker } from "./pwa";
 import { renderQuality } from "./quality-panel";
 import { type ScanSummary, uploadHref, walkthroughHref } from "./scans-view";
 import { UploadError, apiError } from "./upload-client";
+
+registerServiceWorker(window, import.meta.env.PROD); // installable PWA (KAN-54)
 
 const SERVER_UNREACHABLE =
   "Der drone-scan-Server ist nicht erreichbar. Abhilfe: auf dem Laptop `drone-scan serve` starten " +

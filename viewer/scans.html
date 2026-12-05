@@ -24,6 +24,17 @@
       <ul id="scan-list" aria-label="Scans"></ul>
       <p id="scans-total"></p>
 
+      <!-- only in the browser on the laptop while `drone-scan serve --lan` runs (KAN-54) -->
+      <section id="pairing" hidden aria-labelledby="pairing-title">
+        <h2 id="pairing-title">Handy koppeln</h2>
+        <p>Das Handy muss im selben WLAN sein und die lokale CA installiert haben (docs/lan-handy.md). Der QR-Code gilt nur einmal und nur wenige Minuten.</p>
+        <p class="actions"><button id="pairing-button" type="button" class="button">QR-Code zum Koppeln anzeigen</button></p>
+        <figure id="pairing-code" hidden>
+          <img id="pairing-qr" alt="QR-Code mit der Kopplungsadresse" />
+          <figcaption id="pairing-expiry"></figcaption>
+        </figure>
+      </section>
+
       <p class="back"><a href="./">Zur Begehung</a></p>
 
       <footer id="about">

@@ -455,13 +455,82 @@ codes:
       Anfrage abgelehnt: Sie kam nicht über localhost oder von einer fremden Webseite
       (Schutz vor DNS-Rebinding und Cross-Site-Anfragen).
     hints:
-      - "Abhilfe: die Oberfläche über http://127.0.0.1:<port> bzw. http://localhost:<port> öffnen."
+      - >-
+        Abhilfe: die Oberfläche über http://127.0.0.1:<port> bzw. http://localhost:<port>
+        öffnen; im WLAN nur über die Adresse, die `drone-scan serve --lan` anzeigt.
   - id: server.not_loopback
     exit_code: 2
     scope: server
-    cause: "`serve` darf nur an localhost gebunden werden (Zugriff aus dem LAN folgt mit HTTPS, KAN-54)."
+    cause: "`serve` ohne --lan darf nur an localhost gebunden werden."
     hints:
-      - "Abhilfe: --host weglassen oder 127.0.0.1, ::1 bzw. localhost angeben."
+      - >-
+        Abhilfe: --host weglassen oder 127.0.0.1, ::1 bzw. localhost angeben; für das Handy im
+        WLAN `drone-scan serve --lan` verwenden (HTTPS mit Kopplung, docs/lan-handy.md).
+  - id: server.lan_address_invalid
+    exit_code: 2
+    scope: server
+    cause: >-
+      Die Adresse für --lan ist keine konkrete private LAN-Adresse (z. B. 0.0.0.0, eine
+      öffentliche Adresse oder ein Platzhalter).
+    hints:
+      - >-
+        Abhilfe: die IP-Adresse des Rechners im WLAN angeben, z. B. --host 192.168.178.20
+        (`ip -brief address` zeigt sie).
+  - id: server.lan_address_unknown
+    exit_code: 2
+    scope: server
+    cause: Die LAN-Adresse des Rechners ließ sich nicht ermitteln (keine Netzwerkverbindung bzw. keine Standardroute).
+    hints:
+      - "Abhilfe: WLAN verbinden oder die Adresse mit --host angeben, z. B. --host 192.168.178.20."
+  - id: server.lan_cert_mismatch
+    exit_code: 2
+    scope: server
+    cause: >-
+      Die vorhandene lokale CA gilt nicht für diese Adresse (sie darf nur die Adressen
+      signieren, für die sie erzeugt wurde; z. B. nach einer neuen DHCP-Adresse).
+    hints:
+      - >-
+        Abhilfe: die alte Adresse mit --host angeben oder `drone-scan lan cert --force --host
+        <neue Adresse>` ausführen und die neue CA auf dem Handy installieren (die alte
+        entfernen). Dauerhaft: im Router eine feste Adresse für den Rechner reservieren.
+  - id: server.lan_bind_failed
+    exit_code: 1
+    scope: server
+    cause: Der Server konnte sich nicht an die Adresse binden (Port belegt oder Adresse gehört nicht zu diesem Rechner).
+    hints:
+      - "Abhilfe: anderen --port wählen bzw. den anderen Server beenden; mit --host die eigene LAN-Adresse angeben."
+  - id: server.not_paired
+    exit_code: 1
+    scope: server
+    cause: Dieses Gerät ist nicht mit dem Server gekoppelt (oder die Kopplung ist abgelaufen bzw. widerrufen).
+    hints:
+      - >-
+        Abhilfe: am Rechner `drone-scan lan pair` ausführen (oder in der Oberfläche am Rechner
+        „Handy koppeln“ wählen) und den QR-Code mit dem Handy scannen.
+  - id: server.pairing_invalid
+    exit_code: 1
+    scope: server
+    cause: Der Kopplungscode ist ungültig, schon benutzt oder abgelaufen.
+    hints:
+      - "Abhilfe: mit `drone-scan lan pair` einen neuen QR-Code erzeugen und ihn innerhalb der Gültigkeit scannen."
+  - id: server.pairing_rate_limited
+    exit_code: 1
+    scope: server
+    cause: Zu viele fehlgeschlagene Kopplungsversuche in kurzer Zeit.
+    hints:
+      - "Abhilfe: eine Minute warten und dann einen frisch erzeugten QR-Code scannen."
+  - id: server.pairing_local_only
+    exit_code: 1
+    scope: server
+    cause: Neue Kopplungscodes gibt es nur am Rechner selbst (über localhost), nicht aus dem LAN.
+    hints:
+      - "Abhilfe: am Rechner `drone-scan lan pair` ausführen oder die Oberfläche dort über https://127.0.0.1:<port> öffnen."
+  - id: server.lan_disabled
+    exit_code: 1
+    scope: server
+    cause: Der Server läuft ohne --lan; Kopplung und Zertifikat gibt es nur im LAN-Modus.
+    hints:
+      - "Abhilfe: den Server mit `drone-scan serve --lan` starten."
   - id: server.extra_missing
     exit_code: 1
     scope: server

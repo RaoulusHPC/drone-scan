@@ -7,6 +7,7 @@ import "./style.css";
 import "./upload.css";
 import { aboutView } from "./about";
 import { processHref } from "./process-view";
+import { registerServiceWorker } from "./pwa";
 import {
   type Flight,
   RateMeter,
@@ -18,6 +19,8 @@ import {
   formatDuration,
   uploadFlight,
 } from "./upload-client";
+
+registerServiceWorker(window, import.meta.env.PROD); // installable PWA (KAN-54)
 
 const NEW_SCAN = "__new__";
 /** Throughput is averaged over this window (phone uplinks fluctuate). */

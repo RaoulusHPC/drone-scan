@@ -6,6 +6,7 @@ import "./style.css";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 import * as THREE from "three";
 import { aboutView } from "./about";
+import { registerServiceWorker } from "./pwa";
 import { type SceneFrame, ViewerControls } from "./controls";
 import { FloorMap } from "./floor";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
@@ -13,6 +14,8 @@ import { type Mode, parseParams } from "./params";
 import { renderQuality } from "./quality-panel";
 import { FpsMeter } from "./stats";
 import { hasWebGL2 } from "./webgl";
+
+registerServiceWorker(window, import.meta.env.PROD); // installable PWA (KAN-54)
 
 /** Upper bound of splat centres used for the floor map (stride sampling above). */
 const FLOOR_SAMPLES = 300_000;

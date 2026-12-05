@@ -21,6 +21,7 @@ licenses:
   - 0BSD
   - CC0-1.0
   - curl
+  - MIT-0 # PO decision 2026-12-05 (KAN-54): cffi, required by cryptography
 
 # NVIDIA GPU runtime (ADR-0012, PO 2026-11-21): CUDA runtime, cuBLAS, cuDNN, cuSPARSELt, NCCL,
 # NVSHMEM, cuda-bindings and the nvidia/cuda base images are proprietary but allowed like the
@@ -37,6 +38,11 @@ licenses:
 # Apache-2.0, Zlib, 0BSD/BSD/CC0/BSL-1.0 options only (license-auditor KAN-43, 2026-11-26). Not
 # visible to the gate, which reads only package metadata. Re-check on every Spark upgrade.
 
+# cryptography (pyca, Apache-2.0 OR BSD-3-Clause, `server` extra, KAN-54) statically links OpenSSL
+# (Apache-2.0) and Rust crates (asn1 BSD-3, pem/openssl-sys MIT, openssl Apache-2.0, pyo3, base64,
+# once_cell, itoa MIT OR Apache-2.0) into _rust.abi3.so (license-auditor KAN-54, 2026-12-05). Not
+# visible to the gate, which reads only package metadata. Re-check on every cryptography upgrade.
+
 # Additionally allowed for model weights and data in models.lock (ADR-0007: CC-BY-4.0 for data).
 data_licenses:
   - CC-BY-4.0
@@ -48,3 +54,8 @@ overrides:
     license: BSD-3-Clause
     source: https://github.com/ekalinin/nodeenv/blob/1.12.0/LICENSE
     checked: 2026-11-21
+  segno:
+    version: "1.6.6"
+    license: BSD-3-Clause
+    source: https://github.com/heuer/segno/blob/1.6.6/LICENSE
+    checked: 2026-12-05

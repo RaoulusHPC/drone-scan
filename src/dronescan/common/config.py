@@ -312,11 +312,12 @@ class StageEta(_Section):
 
 
 class ServerSettings(_Section):
-    """`drone-scan serve` (KAN-52): REST API and job queue, local only."""
+    """`drone-scan serve` (KAN-52): REST API and job queue; LAN only with `--lan` (KAN-54)."""
 
     host: str = Field(
         min_length=1,
-        description="Listen address; only loopback (127.0.0.1, ::1, localhost) until KAN-54.",
+        description="Listen address without --lan; only loopback (127.0.0.1, ::1, localhost). "
+        "`serve --lan` binds the LAN address plus 127.0.0.1 with HTTPS (ADR-0013).",
     )
     port: int = Field(ge=1, le=65535)
     events_poll_s: float = Field(gt=0, description="Seconds between checks for new SSE events.")
@@ -342,6 +343,23 @@ class ServerSettings(_Section):
         pattern=r"^[a-z0-9_]+$",
         description="Smaller profile the queue retries a stage with once after exit 30 "
         "(None: no retry).",
+    )
+    lan_ca_days: int = Field(gt=0, description="Validity of the local LAN CA (days).")
+    lan_cert_days: int = Field(
+        gt=0, le=397, description="Validity of the server certificate (days; browsers: <= 397)."
+    )
+    lan_cert_renew_days: int = Field(
+        ge=0, description="`lan cert` issues a new server certificate this many days before expiry."
+    )
+    lan_pair_ttl_min: float = Field(gt=0, description="Minutes a one-time pairing token is valid.")
+    lan_session_days: float = Field(gt=0, description="Days a paired device stays paired.")
+    lan_pair_failures_per_min: int = Field(
+        gt=0, description="Failed pairing attempts per minute before /pair answers 429."
+    )
+    viewer_dir: Path | None = Field(
+        default=None,
+        description="Built PWA served under / (None: viewer/dist of this checkout; missing: "
+        "API only). Env: DRONESCAN_SERVER__VIEWER_DIR.",
     )
     eta: dict[str, StageEta] = Field(
         default_factory=dict,

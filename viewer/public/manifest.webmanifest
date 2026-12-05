@@ -1,12 +1,32 @@
 {
-  "name": "drone-scan Begehung",
-  "short_name": "Begehung",
+  "id": "./",
+  "name": "drone-scan",
+  "short_name": "drone-scan",
   "lang": "de",
-  "start_url": "./",
+  "start_url": "./scans.html",
   "scope": "./",
   "display": "fullscreen",
   "orientation": "any",
   "background_color": "#101418",
   "theme_color": "#101418",
-  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
 }
