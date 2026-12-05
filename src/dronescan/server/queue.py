@@ -42,7 +42,7 @@ from dronescan.common.config import ProfileError, ServerSettings, load_settings
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
 from dronescan.server.eta import estimate_stages, remaining_s
 from dronescan.server.procs import process_start_ticks, stop_stage_group
-from dronescan.server.scans import move_to_trash
+from dronescan.server.scans import move_to_trash, remove_flight
 from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStatus, new_job_id
 
 JOBS_DIR = "jobs"
@@ -184,6 +184,20 @@ class JobQueue:
                 trash = move_to_trash(self.workspace, scan_id)
             self.store.delete_jobs(scan_id)
         log.info("scan_deleted")  # no id: ids are slugs of names
+        return trash
+
+    def remove_flight(self, scan_id: str, flight_id: str) -> list[Path]:
+        """Remove one flight from ``scan_id`` (KAN-83); returns the renamed leftovers to delete.
+
+        Refused while a job of the scan waits or runs (the job reads the flight list); a running
+        upload into the scan is waited for by the scan lock. ``FlightNotFoundError``/``ScanError``
+        come from ``scans.remove_flight``.
+        """
+        with self._lock:
+            if self.active_job(scan_id) is not None:
+                raise JobStateError("server.job_conflict")
+            trash = remove_flight(self.workspace / scan_id, flight_id)
+        log.info("flight_removed", flight=flight_id)
         return trash
 
     def cancel(self, job_id: str) -> Job:

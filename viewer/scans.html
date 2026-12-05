@@ -56,6 +56,18 @@
       </form>
     </dialog>
 
+    <dialog id="flight-dialog" aria-labelledby="flight-title">
+      <form method="dialog">
+        <h2 id="flight-title">Flug entfernen?</h2>
+        <p id="flight-text"></p>
+        <p>Video und daraus berechnete Zwischenstände werden endgültig entfernt. Die Begehung wird beim nächsten Verarbeiten neu berechnet. Das lässt sich nicht rückgängig machen.</p>
+        <div class="actions">
+          <button id="flight-cancel" type="submit" value="cancel" class="button" autofocus>Abbrechen</button>
+          <button id="flight-confirm" type="submit" value="remove" class="button danger">Flug entfernen</button>
+        </div>
+      </form>
+    </dialog>
+
     <noscript>Für die Scan-Übersicht wird JavaScript benötigt. Abhilfe: JavaScript im Browser aktivieren.</noscript>
     <script type="module" src="./src/scans.ts"></script>
   </body>

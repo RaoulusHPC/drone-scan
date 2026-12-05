@@ -52,6 +52,7 @@ Quelle ist `src/dronescan/common/error_catalog.yaml`; die Tabelle wird daraus er
 | `recon.prepare_failed` | 1 | Entzerren, Bilder lesen oder Szene laden ist fehlgeschlagen, oder das Training schrieb keine Messwerte bzw. endete mit einem Fehler. | Abhilfe: Logdateien in recon/work/logs/ prüfen und mit --force erneut ausführen. |
 | `recon.train_timeout` | 1 | Das Training wurde nach splat.timeout_s abgebrochen oder der Worker antwortet nicht. | Abhilfe: andere GPU-Programme schließen; auf langsamen Rechnern DRONESCAN_SPLAT__TIMEOUT_S erhöhen oder DRONESCAN_SPLAT__MAX_ITERATIONS senken. |
 | `server.extra_missing` | 1 | Für `drone-scan serve` fehlen FastAPI bzw. uvicorn. | Abhilfe: das optionale Paket installieren mit `uv sync --extra server` (bzw. `pip install 'drone-scan[server]'`). |
+| `server.flight_remove_failed` | 1 | Der Flug konnte nicht entfernt werden (fehlende Schreibrechte oder Dateien in Benutzung). | Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, Schreibrechte im Workspace prüfen und erneut versuchen. |
 | `server.host_not_allowed` | 1 | Anfrage abgelehnt: Sie kam nicht über localhost oder von einer fremden Webseite (Schutz vor DNS-Rebinding und Cross-Site-Anfragen). | Abhilfe: die Oberfläche über http://127.0.0.1:<port> bzw. http://localhost:<port> öffnen; im WLAN nur über die Adresse, die `drone-scan serve --lan` anzeigt. |
 | `server.job_conflict` | 1 | Für diesen Scan wartet oder läuft bereits ein Job. | Abhilfe: den laufenden Job abwarten oder abbrechen (POST /api/jobs/{id}/cancel). |
 | `server.job_interrupted` | 1 | Der Server wurde beendet, während der Job lief. | Abhilfe: Job fortsetzen (POST /api/jobs/{id}/resume); fertige Stufen werden übersprungen. |
@@ -92,6 +93,7 @@ Quelle ist `src/dronescan/common/error_catalog.yaml`; die Tabelle wird daraus er
 | `models.lock_missing` | 10 | models.lock wurde nicht gefunden. | Abhilfe: im Repository-Verzeichnis ausführen oder den Pfad mit --lock bzw. DRONESCAN_MODELS_LOCK angeben. |
 | `models.not_available` | 10 | Ein von einer Stufe benötigtes Modell steht nicht in models.lock, ist nicht heruntergeladen, nicht lesbar oder beschädigt. | Abhilfe: einmalig `drone-scan models pull <name>` ausführen (einziger Netzwerkzugriff). |
 | `recon.sfm_missing` | 10 | Die Kameraposen fehlen, weil 'sfm' nicht erfolgreich gelaufen ist. | Abhilfe: vorherige Stufe bzw. den Import für diesen Scan ausführen und den Pfad mit --scan prüfen. |
+| `server.flight_not_found` | 10 | Den angefragten Flug gibt es in diesem Scan nicht (mehr). | Abhilfe: Flug-ID prüfen (GET /api/scans/{id}/flights); eventuell wurde er schon entfernt. |
 | `server.job_not_found` | 10 | Den angefragten Job gibt es nicht. | Abhilfe: Job-ID prüfen (GET /api/jobs). |
 | `server.result_not_found` | 10 | Für diese Stufe liegt (noch) kein Ergebnis vor. | Abhilfe: zuerst einen Job mit dieser Stufe starten und abwarten, bis er fertig ist. |
 | `server.scan_not_found` | 10 | Den angefragten Scan gibt es im Workspace nicht. | Abhilfe: Scan-ID prüfen (GET /api/scans) oder den Scan zuerst anlegen. |

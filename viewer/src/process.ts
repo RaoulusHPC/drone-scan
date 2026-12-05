@@ -26,7 +26,16 @@ import {
 } from "./process-view";
 import { registerServiceWorker } from "./pwa";
 import { renderQuality } from "./quality-panel";
-import { type ScanSummary, uploadHref, walkthroughHref } from "./scans-view";
+import {
+  type FlightSummary,
+  type ScanSummary,
+  flightLabel,
+  flightUrl,
+  newestFlight,
+  removeFlightText,
+  uploadHref,
+  walkthroughHref,
+} from "./scans-view";
 import { UploadError, apiError } from "./upload-client";
 
 registerServiceWorker(window, import.meta.env.PROD); // installable PWA (KAN-54)
@@ -72,6 +81,11 @@ const ui = {
   resultHints: el<HTMLUListElement>("result-hints"),
   resultLink: el<HTMLAnchorElement>("result-link"),
   resultButton: el<HTMLButtonElement>("result-button"),
+  replaceButton: el<HTMLButtonElement>("replace-button"),
+  replaceDialog: el<HTMLDialogElement>("replace-dialog"),
+  replaceText: el<HTMLParagraphElement>("replace-text"),
+  replaceChoice: el<HTMLParagraphElement>("replace-choice"),
+  replaceSelect: el<HTMLSelectElement>("replace-select"),
   uploadLink: el<HTMLAnchorElement>("upload-link"),
 };
 
@@ -258,6 +272,8 @@ function showNext(step: NextStep, finished: Job): void {
   ui.resultCause.hidden = !ui.resultCause.textContent;
   ui.resultHints.replaceChildren(...list(finished.hints));
   ui.resultLink.hidden = ui.resultButton.hidden = true;
+  // exit 20 (recording insufficient): the bad video can be removed instead of only adding another
+  ui.replaceButton.hidden = !(finished.status === "failed" && finished.exit_code === 20);
   if (step.action === "walkthrough" || step.action === "upload") {
     Object.assign(ui.resultLink, {
       hidden: false,
@@ -315,6 +331,49 @@ async function resume(): Promise<void> {
     ui.resultButton.disabled = false;
     showError(err);
   }
+}
+
+/** "Video ersetzen" (KAN-83): remove a flight after a confirmation, then go to the upload page. */
+async function replaceVideo(): Promise<void> {
+  clearError();
+  let flights: FlightSummary[];
+  try {
+    flights = (await (await request(`/api/scans/${encodeURIComponent(scanId)}/flights`)).json()) as FlightSummary[];
+  } catch (err) {
+    return showError(err);
+  }
+  const newest = newestFlight(flights);
+  if (!newest) {
+    window.location.assign(uploadHref(scanId)); // nothing to remove
+    return;
+  }
+  ui.replaceSelect.replaceChildren(
+    ...flights.map((flight) => Object.assign(document.createElement("option"), { value: flight.id, textContent: flightLabel(flight), selected: flight.id === newest.id })),
+  );
+  ui.replaceChoice.hidden = flights.length === 1;
+  const describe = (): void => {
+    const chosen = flights.find((flight) => flight.id === ui.replaceSelect.value) ?? newest;
+    ui.replaceText.textContent = removeFlightText(chosen, flights.length - 1);
+  };
+  ui.replaceSelect.onchange = describe;
+  describe();
+  ui.replaceDialog.returnValue = "";
+  ui.replaceDialog.onclose = () => {
+    if (ui.replaceDialog.returnValue === "replace") void removeAndUpload(ui.replaceSelect.value);
+  };
+  ui.replaceDialog.showModal();
+}
+
+async function removeAndUpload(flightId: string): Promise<void> {
+  ui.replaceButton.disabled = true;
+  try {
+    await request(flightUrl(scanId, flightId), { method: "DELETE" });
+  } catch (err) {
+    ui.replaceButton.disabled = false;
+    showError(err);
+    return;
+  }
+  window.location.assign(uploadHref(scanId));
 }
 
 async function cancel(): Promise<void> {
@@ -393,6 +452,7 @@ async function load(): Promise<void> {
 
 ui.start.addEventListener("click", () => void start());
 ui.resultButton.addEventListener("click", () => void resume());
+ui.replaceButton.addEventListener("click", () => void replaceVideo());
 ui.cancel.addEventListener("click", () => void cancel());
 document.addEventListener("visibilitychange", () => {
   // the browser drops the wake lock when the page is hidden

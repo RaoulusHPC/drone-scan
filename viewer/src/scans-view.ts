@@ -77,3 +77,53 @@ export function totalText(scans: readonly ScanSummary[]): string {
   const bytes = scans.reduce((sum, scan) => sum + scan.size_bytes, 0);
   return `${scans.length === 1 ? "1 Scan" : `${scans.length} Scans`} · ${formatSize(bytes)} belegt`;
 }
+
+// --- removing one flight (KAN-83) -------------------------------------------------------
+
+/** One entry of GET /api/scans/{id}/flights (the fields the UI shows). */
+export interface FlightSummary {
+  id: string;
+  source_name: string;
+  duration_s: number;
+  added: string;
+}
+
+/** "1:05 min" for 65 s. */
+export function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")} min`;
+}
+
+/** "flug1.mp4 · 1:05 min"; the file name is the one the user uploaded. */
+export function flightLabel(flight: FlightSummary): string {
+  return `${flight.source_name} · ${formatDuration(flight.duration_s)}`;
+}
+
+/** DELETE target of one flight; both ids are encoded (the server accepts only f<digits>). */
+export function flightUrl(scanId: string, flightId: string): string {
+  return `/api/scans/${encodeURIComponent(scanId)}/flights/${encodeURIComponent(flightId)}`;
+}
+
+/** A job reads the flight list while it waits or runs; the server refuses (409) then. */
+export function canRemoveFlight(status: ScanStatus): boolean {
+  return status !== "queued" && status !== "running";
+}
+
+/** Confirmation text; says what goes and what stays. */
+export function removeFlightText(flight: FlightSummary, remaining: number): string {
+  const rest =
+    remaining === 0
+      ? "Danach hat der Scan kein Video mehr."
+      : remaining === 1
+        ? "Danach bleibt 1 Flug im Scan."
+        : `Danach bleiben ${remaining} Flüge im Scan.`;
+  return `„${flightLabel(flight)}“ wird entfernt. ${rest}`;
+}
+
+/** The flight added last (the one a pilot usually replaces); undefined without flights. */
+export function newestFlight(flights: readonly FlightSummary[]): FlightSummary | undefined {
+  return flights.reduce<FlightSummary | undefined>(
+    (best, flight) => (best === undefined || Date.parse(flight.added) >= Date.parse(best.added) ? flight : best),
+    undefined,
+  );
+}

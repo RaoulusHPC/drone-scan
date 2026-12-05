@@ -434,6 +434,18 @@ codes:
     cause: Der Server wurde beendet, während der Job lief.
     hints:
       - "Abhilfe: Job fortsetzen (POST /api/jobs/{id}/resume); fertige Stufen werden übersprungen."
+  - id: server.flight_not_found
+    exit_code: 10
+    scope: server
+    cause: Den angefragten Flug gibt es in diesem Scan nicht (mehr).
+    hints:
+      - "Abhilfe: Flug-ID prüfen (GET /api/scans/{id}/flights); eventuell wurde er schon entfernt."
+  - id: server.flight_remove_failed
+    exit_code: 1
+    scope: server
+    cause: Der Flug konnte nicht entfernt werden (fehlende Schreibrechte oder Dateien in Benutzung).
+    hints:
+      - "Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, Schreibrechte im Workspace prüfen und erneut versuchen."
   - id: server.scan_delete_failed
     exit_code: 1
     scope: server

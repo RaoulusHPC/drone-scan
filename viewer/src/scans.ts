@@ -9,12 +9,17 @@ import "./scans.css";
 import { aboutView } from "./about";
 import { expiryText, pairingAvailable, registerServiceWorker, svgImageSource } from "./pwa";
 import {
+  type FlightSummary,
   NAME_MAX,
   NOTES_MAX,
   type ScanSummary,
+  canRemoveFlight,
+  flightLabel,
+  flightUrl,
   flightsText,
   formatDate,
   formatSize,
+  removeFlightText,
   statusText,
   statusTone,
   totalText,
@@ -46,6 +51,8 @@ const ui = {
   errorHints: el<HTMLUListElement>("scans-error-hints"),
   dialog: el<HTMLDialogElement>("delete-dialog"),
   dialogText: el<HTMLParagraphElement>("delete-text"),
+  flightDialog: el<HTMLDialogElement>("flight-dialog"),
+  flightText: el<HTMLParagraphElement>("flight-text"),
 };
 
 // source code notice (KAN-74, AGPL-3.0 section 13), as on the other pages
@@ -121,7 +128,7 @@ function card(scan: ScanSummary): HTMLLIElement {
   remove.addEventListener("click", () => confirmDelete(scan));
   actions.append(remove);
 
-  item.append(node("header", {}, node("h2", { textContent: scan.name }), badge), meta, notes, actions, editor(scan));
+  item.append(node("header", {}, node("h2", { textContent: scan.name }), badge), meta, notes, actions, editor(scan), flightsPanel(scan));
   return item;
 }
 
@@ -168,6 +175,68 @@ function editor(scan: ScanSummary): HTMLDetailsElement {
       });
   });
   return node("details", { className: "editor" }, node("summary", { textContent: "Umbenennen / Notizen" }), form);
+}
+
+/** The videos of the scan, loaded when "Videos" is opened; each can be removed (KAN-83). */
+function flightsPanel(scan: ScanSummary): HTMLDetailsElement {
+  const list = node("ul", { className: "flight-list" });
+  list.setAttribute("aria-label", "Videos");
+  const state = node("p", { className: "flight-state", role: "status" });
+  const panel = node("details", { className: "flights" }, node("summary", { textContent: "Videos verwalten" }), state, list);
+  if (scan.flights === 0) panel.hidden = true;
+  panel.addEventListener("toggle", () => {
+    if (panel.open) void showFlights(scan, list, state);
+  });
+  return panel;
+}
+
+async function showFlights(scan: ScanSummary, list: HTMLUListElement, state: HTMLElement): Promise<void> {
+  state.textContent = "Videos werden geladen …";
+  try {
+    const flights = (await (await request(`${scanUrl(scan.id)}/flights`)).json()) as FlightSummary[];
+    state.textContent = flights.length === 0 ? "Keine Videos." : "";
+    list.replaceChildren(
+      ...flights.map((flight) => {
+        const remove = node("button", { type: "button", className: "button danger remove-flight", textContent: "Flug entfernen" });
+        remove.disabled = !canRemoveFlight(scan.status);
+        remove.title = remove.disabled ? "Während der Verarbeitung nicht möglich. Abhilfe: Verarbeitung abwarten oder abbrechen." : "";
+        remove.addEventListener("click", () => confirmRemoveFlight(scan, flight, flights.length - 1));
+        const item = node("li", {}, node("span", { className: "flight-name", textContent: flightLabel(flight) }), remove);
+        item.dataset["flight"] = flight.id;
+        return item;
+      }),
+    );
+  } catch (err) {
+    state.textContent = "";
+    showError(err);
+  }
+}
+
+function confirmRemoveFlight(scan: ScanSummary, flight: FlightSummary, remaining: number): void {
+  ui.flightText.textContent = removeFlightText(flight, remaining);
+  ui.flightDialog.returnValue = "";
+  ui.flightDialog.onclose = () => {
+    if (ui.flightDialog.returnValue === "remove") void removeFlight(scan.id, flight.id);
+  };
+  ui.flightDialog.showModal();
+}
+
+async function removeFlight(scanId: string, flightId: string): Promise<void> {
+  clearError();
+  try {
+    await request(flightUrl(scanId, flightId), { method: "DELETE" });
+  } catch (err) {
+    showError(err);
+    return;
+  }
+  try {
+    // status, flight count and size changed: take the card from the server
+    scans = (await (await request("/api/scans")).json()) as ScanSummary[];
+    render();
+    document.querySelector<HTMLDetailsElement>(`li[data-scan="${CSS.escape(scanId)}"] details.flights`)?.setAttribute("open", "");
+  } catch (err) {
+    showError(err);
+  }
 }
 
 async function saveScan(id: string, changes: { name?: string; notes?: string }): Promise<void> {

@@ -69,7 +69,7 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-")
 
 
-def _write_scan(scan_dir: Path, meta: ScanMeta) -> None:
+def write_scan(scan_dir: Path, meta: ScanMeta) -> None:
     _write_yaml(scan_dir / SCAN_FILE, meta)
 
 
@@ -125,7 +125,7 @@ def create_scan(workspace: Path, name: str) -> ScanMeta:
         except FileExistsError:
             continue
         meta = ScanMeta(id=scan_id, name=name.strip(), created=datetime.now(UTC))
-        _write_scan(scan_dir, meta)
+        write_scan(scan_dir, meta)
         return meta
     raise ScanError(f"Zu viele Scans mit dem Namen '{slug}'. Abhilfe: einen anderen Namen wählen.")
 
@@ -253,7 +253,7 @@ def add_flight(
                 camera=camera,
             )
             meta.flights.append(flight)
-            _write_scan(scan_dir, meta)
+            write_scan(scan_dir, meta)
         except OSError as exc:
             _cleanup(flight_dir, scan_flights, created_flights_dir)
             raise ScanError(
