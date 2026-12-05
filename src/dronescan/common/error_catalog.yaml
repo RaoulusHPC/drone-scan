@@ -557,3 +557,9 @@ codes:
     cause: Auf diesem Workspace läuft bereits ein Server (zwei Server würden sich gegenseitig die Stufenprozesse beenden).
     hints:
       - "Abhilfe: den anderen Server beenden oder einen anderen --workspace angeben."
+  - id: server.viewer_missing
+    exit_code: 1
+    scope: server
+    cause: Die Weboberfläche (PWA) ist nicht gebaut; ohne sie führt die Kopplung im LAN ins Leere.
+    hints:
+      - "Abhilfe: `make viewer-build` ausführen (legt viewer/dist/ an; `make setup` erledigt das beim ersten Einrichten) und `drone-scan serve --lan` erneut starten."

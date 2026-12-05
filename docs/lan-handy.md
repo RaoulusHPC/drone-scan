@@ -2,6 +2,8 @@
 
 Anleitung zu KAN-54 (US-039) und ADR-0013. Damit öffnest du drone-scan auf dem Handy und installierst die App auf dem Startbildschirm. Getestet wird mit einem Pixel 8 Pro unter GrapheneOS und dem Browser Vanadium (Chromium-basiert). Mit Chrome auf Android funktioniert es genauso.
 
+**Reihenfolge auf dem Server-Rechner:** `make setup` → `make viewer-build` → `drone-scan lan cert` → `drone-scan serve --lan`. `make setup` baut die Weboberfläche bereits mit; `make viewer-build` wiederholst du nach Änderungen am Viewer oder wenn `viewer/dist/` fehlt (fehlende Pakete installiert es selbst). Ohne gebaute Oberfläche bricht `serve --lan` mit `server.viewer_missing` ab.
+
 **Vorab: feste Adresse und Firewall**
 
 - Der Server-Rechner braucht eine **feste LAN-Adresse**. Hat er mehrere Netzwerkschnittstellen im selben Subnetz (z. B. Kabel und WLAN), wähle eine davon aus, am besten das Kabel, und reserviere sie im Router.
@@ -94,6 +96,7 @@ Zeigt Vanadium trotz installierter CA eine Zertifikatswarnung (z. B. `NET::ERR_C
 |---|---|
 | `server.lan_address_invalid` | `--host` ist keine konkrete private Adresse (z. B. `0.0.0.0` oder eine öffentliche IP) |
 | `server.lan_address_unknown` | Keine Netzwerkverbindung; Adresse mit `--host` angeben |
+| `server.viewer_missing` | Weboberfläche nicht gebaut; `make viewer-build` ausführen |
 | `server.lan_cert_mismatch` | Die CA gilt nicht für diese Adresse (neue DHCP-Adresse) |
 | `server.not_paired` | Das Gerät ist nicht oder nicht mehr gekoppelt |
 | `server.pairing_invalid` | Der QR-Code ist abgelaufen oder schon benutzt |

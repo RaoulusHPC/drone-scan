@@ -1,6 +1,6 @@
 # drone-scan (Arbeitstitel)
 
-Open-Source-Pipeline: Drohnen- oder Smartphone-Video → 3D-Modell von Innenräumen (Gaussian Splatting) → **Gegenstandssuche** und **virtuelle Begehung**. Läuft lokal auf einem Laptop mit RTX 2060 (6 GB), Bedienung per Android-Browser.
+Open-Source-Pipeline: Drohnen- oder Smartphone-Video → 3D-Modell von Innenräumen (Gaussian Splatting) → **Gegenstandssuche** und **virtuelle Begehung**. Läuft lokal auf einem Rechner mit RTX 2060 (6 GB), Bedienung per Android-Browser.
 
 **Status:** Projektaufsetzung (Sprint 0). Noch kein lauffähiger Code. Der erste Schritt ist Epic EP-01 im Jira-Projekt „DRN“ (Schlüssel `KAN`).
 
@@ -16,6 +16,13 @@ Open-Source-Pipeline: Drohnen- oder Smartphone-Video → 3D-Modell von Innenräu
 | [docs/uebergabe-claude-code.md](docs/uebergabe-claude-code.md) | Start mit Claude Code, Jira-Sync |
 | [docs/drohnen-recherche.md](docs/drohnen-recherche.md) | Drohnenvergleich und Empfehlung |
 | [docs/lan-handy.md](docs/lan-handy.md) | Handy im WLAN: HTTPS, Kopplung, App installieren |
+
+## Reihenfolge für den Handy-Zugriff
+
+1. `make setup` (richtet auch die Viewer-Pakete ein und baut die Weboberfläche)
+2. `make viewer-build` (nur nötig, wenn `viewer/dist/` fehlt oder der Viewer geändert wurde; installiert fehlende Pakete selbst)
+3. `drone-scan lan cert` (Zertifikat, einmalig; siehe [docs/lan-handy.md](docs/lan-handy.md))
+4. `drone-scan serve --lan` (bricht mit `server.viewer_missing` ab, solange `viewer/dist/` fehlt)
 
 ## Voraussetzungen (GPU-Container)
 
