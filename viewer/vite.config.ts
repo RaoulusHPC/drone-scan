@@ -65,13 +65,13 @@ export default defineConfig({
   plugins: [scanFiles(process.env["SCAN"]), apiProxyGuard(api)],
   // THIRD-PARTY-LICENSES.md: licence texts of all bundled npm packages (MIT/Apache notices). Spark's
   // inlined WASM crates are permissive too (license-auditor KAN-43) but not listed by Vite.
-  // upload.html (KAN-30) and scans.html (KAN-55) are further pages of the same PWA
+  // upload.html (KAN-30), scans.html (KAN-55) and process.html (KAN-53) are further pages of the same PWA
   build: {
     target: "es2022",
     sourcemap: true,
     chunkSizeWarningLimit: 4096,
     license: { fileName: "THIRD-PARTY-LICENSES.md" },
-    rolldownOptions: { input: { main: "index.html", upload: "upload.html", scans: "scans.html" } },
+    rolldownOptions: { input: { main: "index.html", upload: "upload.html", scans: "scans.html", process: "process.html" } },
   },
   // With API=http://127.0.0.1:8765 /api goes to `drone-scan serve` (loopback only, api-proxy.ts)
   server: {

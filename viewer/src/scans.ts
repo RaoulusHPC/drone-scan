@@ -20,6 +20,7 @@ import {
   uploadHref,
   walkthroughHref,
 } from "./scans-view";
+import { processHref } from "./process-view";
 import { UploadError, apiError } from "./upload-client";
 
 const SERVER_UNREACHABLE =
@@ -106,6 +107,11 @@ function card(scan: ScanSummary): HTMLLIElement {
   const actions = node("div", { className: "actions" });
   if (scan.status === "ready") {
     actions.append(node("a", { className: "button primary", href: walkthroughHref(scan.id), textContent: "Begehung öffnen" }));
+  }
+  if (scan.status === "queued" || scan.status === "running") {
+    actions.append(node("a", { className: "button primary", href: processHref(scan.id), textContent: "Fortschritt ansehen" }));
+  } else if (scan.status !== "empty" && scan.status !== "ready") {
+    actions.append(node("a", { className: "button primary", href: processHref(scan.id), textContent: "Verarbeiten" }));
   }
   actions.append(node("a", { className: "button", href: uploadHref(scan.id), textContent: "Video hochladen" }));
   const remove = node("button", { type: "button", className: "button danger delete-button", textContent: "Löschen" });
