@@ -106,6 +106,26 @@ test("creates a new scan before the upload", async ({ page }) => {
   await expect(page.locator("#scan-select")).toHaveValue("haus-og");
 });
 
+test("shows a hint instead of waiting silently while the server does not answer (KAN-85, AC 3)", async ({ page }) => {
+  /** Given a server that never answers the creation of the new scan,
+   *  When the upload is still being prepared 15 s later, Then the page says so with a remedy. */
+  const server = new FakeUploadServer();
+  await page.clock.install();
+  await serve(page, server, async (route) => route.request().method() === "POST"); // held, never answered
+  await page.goto("./upload.html");
+  await page.locator("#scan-select").selectOption("__new__");
+  await page.locator("#scan-name").fill("Haus OG");
+  writeFileSync(video, Buffer.alloc(MiB, 1));
+  await page.locator("#video-input").setInputFiles(video);
+  await page.locator("#start-button").click();
+  await expect(page.locator("#upload-status")).toHaveText("Upload wird vorbereitet …");
+
+  await page.clock.fastForward(15_000);
+
+  await expect(page.locator("#upload-status")).toContainText("Der Server antwortet seit 15 s nicht");
+  await expect(page.locator("#upload-status")).toContainText("Abhilfe: WLAN prüfen");
+});
+
 test("explains an unreachable server in German with a remedy", async ({ page }) => {
   await page.route("**/api/**", (route) => route.abort("connectionrefused"));
   await page.goto("./upload.html");

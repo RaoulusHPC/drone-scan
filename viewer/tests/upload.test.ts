@@ -2,6 +2,8 @@
 // Chunked, resumable upload from the phone browser (KAN-30, US-015).
 import { describe, expect, it } from "vitest";
 import {
+  CONNECTION_STALLED,
+  type ChunkSender,
   type KeyValueStore,
   type UploadFile,
   RateMeter,
@@ -10,6 +12,7 @@ import {
   contentRange,
   flightSummary,
   formatBytes,
+  fetchSender,
   formatDuration,
   storageKey,
   uploadFlight,
@@ -256,6 +259,148 @@ describe("chunked upload (AC 1)", () => {
     /** Given a 4.5 GiB file, When the last chunk's range is built, Then no 32-bit overflow occurs. */
     const total = 4.5 * 1024 ** 3;
     expect(contentRange(total - 100, total, total)).toBe("bytes 4831838108-4831838207/4831838208");
+  });
+});
+
+/** Sender over the fake server that reports the body in ``steps`` progress events. */
+function steppingSender(server: FakeUploadServer, steps: number): ChunkSender {
+  const send = fetchSender(fetchFor(server));
+  return async (request) => {
+    for (let i = 1; i < steps; i++) request.onUploadProgress(Math.floor((request.body.size * i) / steps));
+    return send(request);
+  };
+}
+
+/** Sender whose first ``hangs`` requests send ``loaded`` bytes and then nothing (until aborted). */
+function hangingSender(server: FakeUploadServer, hangs: number, loaded = 3): ChunkSender {
+  const send = fetchSender(fetchFor(server));
+  let left = hangs;
+  return (request) => {
+    if (left-- <= 0) return send(request);
+    request.onUploadProgress(loaded);
+    return new Promise((_, reject) =>
+      request.signal.addEventListener("abort", () => reject(new TypeError("aborted")), { once: true }),
+    );
+  };
+}
+
+describe("hanging connections (KAN-85)", () => {
+  it("keeps a slow fetch chunk without progress events alive", async () => {
+    /** Given the default fetch sender (no progress within a chunk), a stall limit of 20 ms and
+     *  a chunk that takes 60 ms to send, When the upload runs, Then it is not aborted. */
+    const server = new FakeUploadServer();
+    const http = fetchFor(server);
+    const slow: typeof fetch = async (input, init) => {
+      if (init?.method === "POST") await new Promise((resolve) => setTimeout(resolve, 60));
+      return http(input, init);
+    };
+    const retries: number[] = [];
+
+    await uploadFlight({
+      scanId: "wohnung-eg",
+      file: video(10),
+      fetch: slow,
+      store: new MemoryStore(),
+      stallMs: 20,
+      onRetry: (attempt) => retries.push(attempt),
+    });
+
+    expect(retries).toEqual([]);
+  });
+
+  it("marks a server 408 server.upload_stalled as stalled", () => {
+    expect(new UploadError("x", "server.upload_stalled", [], true).stalled).toBe(true);
+    expect(new UploadError("x", null, [], true).stalled).toBe(false);
+  });
+
+  it("reports progress within a chunk, not only after it (AC 3)", async () => {
+    /** Given one 20-byte chunk sent with progress events at 5, 10 and 15 bytes,
+     *  When it is uploaded, Then onProgress sees the bytes within the chunk. */
+    const server = new FakeUploadServer();
+    const progress: number[] = [];
+
+    await uploadFlight({
+      scanId: "wohnung-eg",
+      file: video(20),
+      fetch: fetchFor(server),
+      sendChunk: steppingSender(server, 4),
+      store: new MemoryStore(),
+      onProgress: (p) => progress.push(p.sent),
+    });
+
+    expect(progress).toEqual([0, 5, 10, 15, 20]);
+  });
+
+  it("aborts a chunk without progress and retries it (AC 3, AC 4)", async () => {
+    /** Given a chunk request that sends 3 bytes and then hangs, and a stall limit of 30 ms,
+     *  When the upload runs, Then the request is aborted, retried with the stalled reason
+     *  and the upload completes. */
+    const server = new FakeUploadServer();
+    const reasons: string[] = [];
+    const stalledFlags: boolean[] = [];
+
+    const flight = await uploadFlight({
+      scanId: "wohnung-eg",
+      file: video(25),
+      fetch: fetchFor(server),
+      sendChunk: hangingSender(server, 1),
+      store: new MemoryStore(),
+      chunkBytes: 10,
+      stallMs: 30,
+      sleep: noSleep,
+      onRetry: (_, __, failure) => (reasons.push(failure.message), stalledFlags.push(failure.stalled)),
+    });
+
+    expect(reasons).toEqual([CONNECTION_STALLED]);
+    expect(stalledFlags).toEqual([true]);
+    expect(server.chunkLog).toEqual(["0-9/25", "10-19/25", "20-24/25"]);
+    expect(flight.id).toBe("f01");
+  });
+
+  it("does not wait forever for the offset query of a resumed upload (AC 3)", async () => {
+    /** Given a stored upload id and a server whose status answer never comes,
+     *  When the upload starts, Then the query is given up after the stall limit and the upload
+     *  continues from the offset the chunk answer reports. */
+    const server = new FakeUploadServer();
+    const store = new MemoryStore();
+    const file = video(25);
+    store.setItem(storageKey("wohnung-eg", file), "0f8c2a4e-5b1d-4c3e-9a7f-1234567890ab");
+    const http = fetchFor(server);
+    const hangingStatus: typeof fetch = (input, init) =>
+      String(input).includes("/uploads/")
+        ? new Promise((_, reject) =>
+            init?.signal?.addEventListener("abort", () => reject(new TypeError("aborted")), { once: true }),
+          )
+        : http(input, init);
+
+    const flight = await uploadFlight({ scanId: "wohnung-eg", file, fetch: hangingStatus, store, chunkBytes: 10, stallMs: 30 });
+
+    expect(flight.id).toBe("f01");
+  });
+
+  it("does not abort while the server processes a completely sent chunk", async () => {
+    /** Given a stall limit of 20 ms and a server that answers 60 ms after the whole body arrived
+     *  (import of the last chunk), When the upload runs, Then no retry happens. */
+    const server = new FakeUploadServer();
+    const send = fetchSender(fetchFor(server));
+    const slowAnswer: ChunkSender = async (request) => {
+      request.onUploadProgress(request.body.size);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return send(request);
+    };
+    const retries: number[] = [];
+
+    await uploadFlight({
+      scanId: "wohnung-eg",
+      file: video(10),
+      fetch: fetchFor(server),
+      sendChunk: slowAnswer,
+      store: new MemoryStore(),
+      stallMs: 20,
+      onRetry: (attempt) => retries.push(attempt),
+    });
+
+    expect(retries).toEqual([]);
   });
 });
 
