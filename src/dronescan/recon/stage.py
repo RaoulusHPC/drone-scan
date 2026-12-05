@@ -130,9 +130,10 @@ class ReconStage(Stage):
         return [sfm / COLMAP_DIR / SPARSE_DIR] + [ingest / f.id / FRAMES_DIR for f in flights]
 
     def params(self, settings: Settings) -> dict[str, Any]:
-        # The timeout does not change the result; the VRAM limit can (OOM retry with less detail).
+        # The timeout and the extra evaluations (eval_at) do not change the result; the VRAM limit
+        # can (OOM retry with less detail).
         return {
-            **settings.splat.model_dump(exclude={"timeout_s"}),
+            **settings.splat.model_dump(exclude={"timeout_s", "eval_at"}),
             "vram_limit_gb": settings.vram_limit_gb,
         }
 
@@ -240,6 +241,7 @@ class ReconStage(Stage):
             max_image_edge_px=cfg.max_image_edge_px,
             sh_degree=cfg.sh_degree,
             holdout_every=cfg.holdout_every,
+            eval_at=[step for step in cfg.eval_at if step <= cfg.max_iterations],
         )
         try:
             first = self._attempt(ctx, worker, work, job, 1)
@@ -319,6 +321,8 @@ class ReconStage(Stage):
             init_points=result.init_points,
             init_points_used=result.init_points_used,
         )
+        if result.curve:  # only with eval_at (make bench): held-out quality during training
+            ctx.metrics["curve"] = [point.model_dump() for point in result.curve]
         ctx.metrics.setdefault("oom_retry", False)
         held, train = result.psnr_db, result.train_psnr_db
         if held is not None and train is not None and train - held > cfg.overfit_warn_gap_db:

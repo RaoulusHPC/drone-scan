@@ -420,6 +420,12 @@ Propellerschutz ist Pflicht. Not-Aus liegt auf einem Schalter der Fernsteuerung.
 | Q-8 | Neue Abhängigkeit mit NC-Lizenz | Erscheint im Gate-Report als **`NC`** (ADR-0012); unklare Lizenz oder Copyleft in der Laufzeit → **CI schlägt fehl** (`make license-gate`, Teil von `make check`) |
 | Q-9 | Unscharfes Video | Exit 20 mit **mind. 1 konkretem Hinweis** statt Absturz |
 
+**Messung (KAN-27):** `make bench` misst Q-1 bis Q-4 und die Gaussian-Grenze von Q-7 auf Referenzräumen. Q-5/Q-6 kommen dazu, sobald die Suche existiert. Die Bench lässt die echten Stufen (ingest → sfm → recon → compress) je Raum in `workspace/bench/<lauf>/` laufen. Sie schreibt `bench.json`, `bench.csv` und `report.md` mit Ampel und Differenzen zum letzten Lauf mit gleichem Profil auf derselben GPU. Die Manifeste bleiben erhalten, die Scans werden gelöscht (`--keep` behält sie).
+- **Räume:** `tests/bench/bench.yaml` enthält die Schwellen und nur freigegebene Clips. Private Aufnahmen stehen in `data/bench/rooms.local.yaml` (gitignored, gleiches Schema). Berichte und Logs nennen Räume nur mit Id und Kategorie.
+- **Q-1:** Die Bench rechnet die Gesamtlaufzeit eines Raums mit `area_m2` linear auf 60 m² hoch und nennt die GPU. Gemessen wird auf den Entwicklungs-GPUs, nicht auf der RTX 2060.
+- **GPU:** Standard ist die GTX 1060. `make bench GPU=1` nutzt die RTX 2070 SUPER (PO-Freigabe bis auf Widerruf). Vor jedem Raum muss die GPU frei sein: Ein Compute-Prozess ab `gpu_busy_min_mib` (400 MiB) führt zu `bench.gpu_busy`. Kleinere Prozesse sind Desktop-Prozesse der Anzeige-GPU (Browser, Systemmonitor) und zählen nicht.
+- **Trainingskurve:** `make bench EVAL_AT=3000,5000,…` setzt `splat.eval_at`. Ein Trainingslauf liefert so Holdout-PSNR/SSIM bei mehreren Iterationszahlen (`curve` im recon-Manifest). Die Auswertungen messen nur, sie ändern weder das Ergebnis noch den Cache-Schlüssel. Ohne Override (`[]`) läuft das Training unverändert. `ITERATIONS=n` überschreibt `splat.max_iterations` für einen Lauf.
+
 ---
 
 ## 11. Risiken und technische Schulden
