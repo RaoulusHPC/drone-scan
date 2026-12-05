@@ -2,34 +2,35 @@
 // Camera navigation (KAN-43): "Orbit" (three.js OrbitControls: one finger/left mouse rotates,
 // two fingers/wheel zoom and pan) and "Begehung" (walk: swipe/mouse drag = look, two fingers
 // or wheel = move, eye height above the floor). WASD/arrow keys move in both modes.
+// Touch screens get their own sensitivity and smoothed walk gestures (KAN-86, sensitivity.ts).
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import type { FloorMap } from "./floor";
+import type { SceneFrame } from "./frame";
 import { GestureTracker } from "./gestures";
 import { isMovementKey, keyMove } from "./keyboard";
 import type { Mode } from "./params";
+import {
+  InputSmoother,
+  TOUCH_PAN_SPEED,
+  TOUCH_ZOOM_SPEED,
+  type WalkInput,
+  lookRadiansPerPixel,
+  moveUnitsPerPixel,
+  orbitRotateSpeed,
+} from "./sensitivity";
 import { type WalkState, horizontalAxes, look, placeWalker, walk } from "./walk";
 
 /** Walking speed in room heights per second (0.5 = 1.25 m/s in a 2.5 m room). */
 const KEY_SPEED = 0.5;
-/** Two-finger/wheel movement: a drag over the full screen height moves this many room heights. */
-const DRAG_DISTANCE = 1.5;
 const WHEEL_STEP = 0.0015;
-/** Start view in orbit mode: camera offset from the scene centre, in units (up, back). */
-const ORBIT_START_UP = 0.3;
-const ORBIT_START_BACK = 1.2;
+/** Orbit zoom limits in units (no zooming through the target, no getting lost outside). */
+const ORBIT_MIN_DISTANCE = 0.05;
+const ORBIT_MAX_DISTANCE = 4;
 /** Orbit target distance ahead of the walker when switching back to orbit, in units. */
 const ORBIT_TARGET_AHEAD = 0.8;
 /** Near/far clipping planes as fractions/multiples of the unit. */
 const CLIP_RATIO = 200;
-
-export interface SceneFrame {
-  /** Characteristic size (room height, or bounding box height without a floor map). */
-  readonly unit: number;
-  readonly center: THREE.Vector3;
-  readonly floor: FloorMap | null;
-}
 
 export class ViewerControls {
   readonly orbit: OrbitControls;
@@ -37,6 +38,8 @@ export class ViewerControls {
   private walker: WalkState = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
   private readonly keys = new Set<string>();
   private readonly gestures = new GestureTracker();
+  /** Touch walk input not applied yet (released frame by frame in `update`). */
+  private readonly smoother = new InputSmoother();
   private frame: SceneFrame | null = null;
   private readonly abort = new AbortController();
 
@@ -64,23 +67,48 @@ export class ViewerControls {
     return this._mode;
   }
 
-  /** Frames the loaded scene: orbit around its centre from inside the room. */
+  /** Frames the loaded scene and shows its start view (inside the room at eye height). */
   setScene(frame: SceneFrame): void {
     this.frame = frame;
-    const { center, unit } = frame;
+    const { unit } = frame;
     this.camera.near = unit / CLIP_RATIO;
     this.camera.far = unit * CLIP_RATIO;
     this.camera.updateProjectionMatrix();
-    this.orbit.target.copy(center);
-    this.camera.position.copy(center).add(new THREE.Vector3(0, unit * ORBIT_START_UP, unit * ORBIT_START_BACK));
-    this.orbit.update();
-    if (this._mode === "walk") this.placeWalkerAtCamera(); // a new scene while walking
+    this.orbit.minDistance = unit * ORBIT_MIN_DISTANCE;
+    this.orbit.maxDistance = unit * ORBIT_MAX_DISTANCE;
+    this.resetView();
+  }
+
+  /** Back to the start view of the scene ("Ansicht zurücksetzen"), in the current mode. */
+  resetView(): void {
+    const frame = this.frame;
+    if (!frame) return;
+    const { position, target, yaw } = frame.start;
+    this.gestures.clear();
+    this.smoother.clear();
+    this.keys.clear();
+    if (this._mode === "walk") {
+      this.walker = placeWalker(position.x, position.z, yaw, position.y, frame.floor);
+      this.applyWalker();
+      return;
+    }
+    // without damping, update() applies the rest of the last gesture's momentum at once and
+    // clears it; the second pass then sets the start pose exactly
+    const damping = this.orbit.enableDamping;
+    this.orbit.enableDamping = false;
+    for (let pass = 0; pass < 2; pass++) {
+      this.orbit.target.set(target.x, target.y, target.z);
+      this.camera.position.set(position.x, position.y, position.z);
+      this.orbit.update();
+    }
+    this.orbit.enableDamping = damping;
   }
 
   setMode(mode: Mode): void {
     if (mode === this._mode) return;
     this._mode = mode;
     this.gestures.clear();
+    this.smoother.clear();
     const frame = this.frame;
     if (mode === "walk") {
       this.orbit.enabled = false;
@@ -99,6 +127,7 @@ export class ViewerControls {
     const move = keyMove(this.keys);
     const step = (this.frame?.unit ?? 1) * KEY_SPEED * dt;
     if (this._mode === "walk") {
+      if (!this.smoother.idle) this.applyInput(this.smoother.take(dt));
       if (move.forward || move.strafe) {
         this.walker = walk(this.walker, move.forward * step, move.strafe * step, this.frame?.floor ?? null);
       }
@@ -149,8 +178,22 @@ export class ViewerControls {
     if (isMovementKey(e.code)) e.preventDefault(); // arrows would scroll the page
   }
 
+  private applyInput(input: WalkInput): void {
+    if (input.yaw || input.pitch) this.walker = look(this.walker, input.yaw, input.pitch, 1);
+    if (input.forward || input.strafe) {
+      this.walker = walk(this.walker, input.forward, input.strafe, this.frame?.floor ?? null);
+    }
+  }
+
   private onPointerDown(e: PointerEvent): void {
-    if (this._mode !== "walk") return;
+    if (this._mode !== "walk") {
+      // OrbitControls reads these on every move; its own pointerdown listener ran first
+      const touch = e.pointerType === "touch";
+      this.orbit.rotateSpeed = touch ? orbitRotateSpeed(this.dom.clientWidth, this.dom.clientHeight) : 1;
+      this.orbit.zoomSpeed = touch ? TOUCH_ZOOM_SPEED : 1;
+      this.orbit.panSpeed = touch ? TOUCH_PAN_SPEED : 1;
+      return;
+    }
     this.dom.setPointerCapture(e.pointerId);
     this.gestures.down({ id: e.pointerId, x: e.clientX, y: e.clientY });
   }
@@ -158,15 +201,15 @@ export class ViewerControls {
   private onPointerMove(e: PointerEvent): void {
     if (this._mode !== "walk") return;
     const d = this.gestures.move({ id: e.pointerId, x: e.clientX, y: e.clientY });
+    if (!d.lookX && !d.lookY && !d.forward && !d.strafe) return;
+    const touch = e.pointerType === "touch";
+    const width = this.dom.clientWidth || 1;
     const height = this.dom.clientHeight || 1;
-    if (d.lookX || d.lookY) {
-      const radiansPerPixel = THREE.MathUtils.degToRad(this.camera.fov) / height;
-      this.walker = look(this.walker, d.lookX, d.lookY, radiansPerPixel);
-    }
-    if (d.forward || d.strafe) {
-      const perPixel = ((this.frame?.unit ?? 1) * DRAG_DISTANCE) / height;
-      this.walker = walk(this.walker, d.forward * perPixel, d.strafe * perPixel, this.frame?.floor ?? null);
-    }
+    const radians = lookRadiansPerPixel(touch, this.camera.fov, width, height);
+    const units = moveUnitsPerPixel(touch, this.frame?.unit ?? 1, height);
+    const input = { yaw: d.lookX * radians.yaw, pitch: d.lookY * radians.pitch, forward: d.forward * units, strafe: d.strafe * units };
+    if (touch) this.smoother.add(input); // smoothed with a short glide in update()
+    else this.applyInput(input); // mouse: direct, as before
   }
 
   private onWheel(e: WheelEvent): void {

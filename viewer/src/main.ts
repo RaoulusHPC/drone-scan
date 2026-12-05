@@ -7,8 +7,9 @@ import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 import * as THREE from "three";
 import { aboutView } from "./about";
 import { registerServiceWorker } from "./pwa";
-import { type SceneFrame, ViewerControls } from "./controls";
+import { ViewerControls } from "./controls";
 import { FloorMap } from "./floor";
+import { type SceneFrame, computeFrame } from "./frame";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
 import { type Mode, parseParams } from "./params";
 import { renderQuality } from "./quality-panel";
@@ -44,6 +45,8 @@ const ui = {
   fileInput: el<HTMLInputElement>("file-input"),
   toolbar: el<HTMLDivElement>("toolbar"),
   modeButton: el<HTMLButtonElement>("mode-button"),
+  resetButton: el<HTMLButtonElement>("reset-button"),
+  statsButton: el<HTMLButtonElement>("stats-button"),
   help: el<HTMLParagraphElement>("help"),
   quality: el<HTMLDetailsElement>("quality"),
   stats: el<HTMLPreElement>("stats"),
@@ -147,14 +150,8 @@ function sceneFrame(mesh: SplatMesh): SceneFrame {
     positions[n++] = world.y;
     positions[n++] = world.z;
   });
-  const floor = FloorMap.fromPositions(positions.subarray(0, n));
-  if (floor) {
-    const c = floor.center;
-    return { floor, unit: floor.roomHeight, center: new THREE.Vector3(c.x, floor.floorY + floor.eyeHeight, c.z) };
-  }
-  const box = mesh.getBoundingBox(true).applyMatrix4(mesh.matrixWorld);
-  const size = box.getSize(new THREE.Vector3());
-  return { floor: null, unit: Math.max(size.y, 1e-3), center: box.getCenter(new THREE.Vector3()) };
+  const sample = positions.subarray(0, n);
+  return computeFrame(sample, FloorMap.fromPositions(sample));
 }
 
 function start(): void {
@@ -176,6 +173,7 @@ function start(): void {
   const controls = new ViewerControls(camera, renderer.domElement, updateModeUi);
   updateModeUi("orbit");
   ui.modeButton.addEventListener("click", () => controls.setMode(controls.mode === "orbit" ? "walk" : "orbit"));
+  ui.resetButton.addEventListener("click", () => controls.resetView());
 
   window.addEventListener("resize", () => {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -183,8 +181,17 @@ function start(): void {
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
-  const meter = params.stats ? new FpsMeter() : null;
-  ui.stats.hidden = !meter;
+  // fps overlay (Q-7): `?stats=1` or the "fps" switch in the toolbar (KAN-86)
+  let meter: FpsMeter | null = null;
+  let statsOn = false;
+  const showStats = (on: boolean): void => {
+    statsOn = on;
+    meter = on ? new FpsMeter() : null;
+    ui.stats.hidden = !on;
+    ui.statsButton.setAttribute("aria-pressed", String(on));
+  };
+  showStats(params.stats);
+  ui.statsButton.addEventListener("click", () => showStats(!statsOn));
   let current: SplatMesh | null = null;
   let info = "";
   const clock = new THREE.Clock();
@@ -232,6 +239,8 @@ function start(): void {
         mode: () => controls.mode,
         fps: () => meter?.fps ?? null,
         position: () => camera.position.toArray(),
+        direction: () => camera.getWorldDirection(new THREE.Vector3()).toArray(),
+        start: () => frame.start,
       },
     });
   }
