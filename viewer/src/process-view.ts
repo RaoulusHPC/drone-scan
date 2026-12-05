@@ -22,6 +22,7 @@ export interface Job {
   error_code: string | null;
   warnings: string[];
   hints: string[];
+  finished: string | null;
 }
 
 /** One event of GET /api/jobs/{id}/events (``data`` of an SSE message). */

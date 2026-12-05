@@ -32,6 +32,7 @@ function job(overrides: Partial<Job> = {}): Job {
     error_code: null,
     warnings: [],
     hints: [],
+    finished: null,
     ...overrides,
   };
 }

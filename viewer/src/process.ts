@@ -351,13 +351,17 @@ async function load(): Promise<void> {
       follow(await getJob(`/api/jobs/${encodeURIComponent(latest.id)}`));
     } else {
       showStart(scan);
-      // the last job failed and nothing changed since: show its message and next step
-      if (latest && latest.status !== "succeeded" && latest.status === scan.status) {
+      // a flight added after the last job makes its result stale (e.g. new video after exit 20)
+      const flights = (await (await request(`/api/scans/${encodeURIComponent(scanId)}/flights`)).json()) as { added: string }[];
+      const ended = latest?.finished ? Date.parse(latest.finished) : Number.NaN;
+      const stale = flights.some((f) => Date.parse(f.added) > ended);
+      if (stale && scan.status !== "empty") {
+        // old ampel and message belong to the old videos: they follow the next ingest
+      } else if (latest && latest.status !== "succeeded") {
         job = latest;
         showNext(nextStep(latest), latest);
       }
-      // after new uploads the old ampel would be stale: it follows the next ingest
-      if (scan.status !== "empty" && scan.status !== "uploaded") void loadQuality();
+      if (!stale && scan.status !== "empty" && scan.status !== "uploaded") void loadQuality();
     }
   } catch (err) {
     showError(err);

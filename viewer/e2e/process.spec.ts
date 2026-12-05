@@ -46,6 +46,7 @@ class FakeJobs {
       error_code: null,
       warnings: [],
       hints: [],
+      finished: null,
     };
   }
 
