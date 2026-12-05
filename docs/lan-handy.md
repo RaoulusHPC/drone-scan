@@ -2,16 +2,21 @@
 
 Anleitung zu KAN-54 (US-039) und ADR-0013. Damit öffnest du drone-scan auf dem Handy und installierst die App auf dem Startbildschirm. Getestet wird mit einem Pixel 8 Pro unter GrapheneOS und dem Browser Vanadium (Chromium-basiert). Mit Chrome auf Android funktioniert es genauso.
 
+**Vorab: feste Adresse und Firewall**
+
+- Der Server-Rechner braucht eine **feste LAN-Adresse**. Hat er mehrere Netzwerkschnittstellen im selben Subnetz (z. B. Kabel und WLAN), wähle eine davon aus, am besten das Kabel, und reserviere sie im Router.
+- Ist auf dem Server-Rechner eine lokale Firewall aktiv (z. B. ufw), öffnest du Port 8765 für dein Heimnetz selbst, z. B. `sudo ufw allow from 192.168.1.0/24 to any port 8765 proto tcp`. drone-scan verändert Firewall-Regeln nie.
+
 **Grundsätze**
 
-- Der Server ist im WLAN nur erreichbar, wenn du ihn mit `--lan` startest. Ohne `--lan` bleibt er auf dem Laptop (localhost).
-- Die Verbindung läuft über HTTPS mit einer **eigenen lokalen CA**. Sie kann nur Zertifikate für die Adresse(n) deines Laptops ausstellen (X.509 *Name Constraints*). Würde ihr Schlüssel kopiert, könnte damit niemand andere Webseiten auf deinem Handy fälschen.
+- Der Server ist im WLAN nur erreichbar, wenn du ihn mit `--lan` startest. Ohne `--lan` bleibt er auf dem Server-Rechner (localhost).
+- Die Verbindung läuft über HTTPS mit einer **eigenen lokalen CA**. Sie kann nur Zertifikate für die Adresse(n) deines Server-Rechners ausstellen (X.509 *Name Constraints*). Würde ihr Schlüssel kopiert, könnte damit niemand andere Webseiten auf deinem Handy fälschen.
 - Nur **gekoppelte** Geräte sehen Scans, laden hoch oder starten Jobs. Andere Geräte im WLAN bekommen nur die leere App-Hülle, also öffentlichen Quellcode ohne Daten.
 - Die CA auf dem Handy installierst **du selbst**. drone-scan verändert weder dein Handy noch die Firewall oder den Router.
 
-## 1. Feste Adresse für den Laptop (empfohlen)
+## 1. Feste Adresse für den Server-Rechner (empfohlen)
 
-Das Zertifikat gilt für eine bestimmte IP-Adresse. Reserviere im Router (DHCP) eine feste Adresse für den Laptop. Sonst musst du nach einem Adresswechsel ein neues Zertifikat und eine neue CA erzeugen (Fehler `server.lan_cert_mismatch`).
+Das Zertifikat gilt für eine bestimmte IP-Adresse. Reserviere im Router (DHCP) eine feste Adresse für den Server-Rechner. Sonst musst du nach einem Adresswechsel ein neues Zertifikat und eine neue CA erzeugen (Fehler `server.lan_cert_mismatch`).
 
 Die aktuelle Adresse zeigt dieser Befehl:
 
@@ -52,11 +57,11 @@ Das Terminal zeigt den CA-Fingerabdruck, die Adressen und einen **QR-Code**. Sca
 
 Der Code wird beim ersten Aufruf verbraucht. Hat eine Link-Vorschau (z. B. in einem Messenger) ihn vorher geöffnet, erzeuge einen neuen. Teile den Link deshalb nicht über Messenger, sondern scanne ihn direkt.
 
-Weitere Geräte oder ein abgelaufener Code: Führe am Laptop `drone-scan lan pair` aus. Alternativ öffnest du auf dem Laptop `https://127.0.0.1:8765/scans.html` und wählst „QR-Code zum Koppeln anzeigen“. Neue Codes gibt es nie aus dem WLAN, nur am Laptop selbst.
+Weitere Geräte oder ein abgelaufener Code: Führe am Server-Rechner `drone-scan lan pair` aus. Alternativ öffnest du auf dem Server-Rechner `https://127.0.0.1:8765/scans.html` und wählst „QR-Code zum Koppeln anzeigen“. Neue Codes gibt es nie aus dem WLAN, nur am Server-Rechner selbst.
 
 ## 5. App installieren
 
-In Vanadium: **Menü (⋮) → „App installieren“** bzw. **„Zum Startbildschirm hinzufügen“**. Die App startet danach im Vollbild mit der Scan-Übersicht. Die App-Hülle bleibt im Cache, damit die App auch bei ausgeschaltetem Laptop öffnet. Scans, Szenen und Videos landen nie im Cache.
+In Vanadium: **Menü (⋮) → „App installieren“** bzw. **„Zum Startbildschirm hinzufügen“**. Die App startet danach im Vollbild mit der Scan-Übersicht. Die App-Hülle bleibt im Cache, damit die App auch bei ausgeschaltetem Server-Rechner öffnet. Scans, Szenen und Videos landen nie im Cache.
 
 ## 6. Entkoppeln und aufräumen
 
@@ -67,7 +72,7 @@ In Vanadium: **Menü (⋮) → „App installieren“** bzw. **„Zum Startbilds
   ```
 
 - CA vom Handy entfernen: **Vertrauenswürdige Anmeldedaten → Nutzer → drone-scan LAN CA → Entfernen**.
-- Zertifikate auf dem Laptop löschen: den Ordner `~/.local/state/drone-scan/lan/` entfernen.
+- Zertifikate auf dem Server-Rechner löschen: den Ordner `~/.local/state/drone-scan/lan/` entfernen.
 
 ## Manuelle Prüfung durch den PO (Auflage 3 zu ADR-0013)
 
