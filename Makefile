@@ -21,6 +21,7 @@ setup: ## Create Python 3.12 env (uv.lock), install pre-commit hooks
 		echo "Hinweis: git-lfs ist nicht installiert – Beispielclips in data/samples/ werden ohne LFS gespeichert. Abhilfe: sudo apt install git-lfs, danach make setup erneut ausführen. Setup wird fortgesetzt." >&2; \
 	fi
 	$(MAKE) viewer-install
+	$(MAKE) viewer-build
 	@mkdir -p workspace data
 	@mkdir -p "$${DRONESCAN_GPU_LOCK_DIR:-$${XDG_STATE_HOME:-$$HOME/.local/state}/drone-scan}"  # GPU lock dir, mounted into the containers (KAN-80)
 	@if [ -f docker-compose.yml ] || [ -f compose.yaml ]; then docker compose build; else echo "Docker-Compose-Datei fehlt noch (KAN-18) – docker build übersprungen"; fi
@@ -93,7 +94,8 @@ viewer-check: ## Viewer: TypeScript check + Vitest
 viewer-dev: ## Vite dev server for viewer/ (SCAN=workspace/<id> serves that scan under /scan/; API=http://127.0.0.1:8765 forwards /api to `drone-scan serve`, upload page: /upload.html)
 	PORT=$(VIEWER_PORT) $(PNPM) exec vite
 
-viewer-build: ## Static viewer bundle in viewer/dist/
+viewer-build: ## Static viewer bundle in viewer/dist/ (installs missing packages first)
+	@[ -d viewer/node_modules ] || $(MAKE) viewer-install
 	$(PNPM) run build
 
 viewer-serve: viewer-build ## LAN server for phone measurements (Q-7): only scans of data/samples/kurz.mp4, never private scans

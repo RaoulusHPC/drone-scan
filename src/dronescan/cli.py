@@ -488,7 +488,7 @@ def _serve_lan(workspace: Path, lan_host: str, listen: int, settings: Settings) 
     try:
         import uvicorn
 
-        from dronescan.server.api import create_app
+        from dronescan.server.api import DEFAULT_VIEWER_DIR, create_app
         from dronescan.server.lan import (
             LanAccess,
             LanError,
@@ -501,6 +501,9 @@ def _serve_lan(workspace: Path, lan_host: str, listen: int, settings: Settings) 
     except ImportError as exc:
         raise _missing_server_extra(exc) from exc
     server = settings.server
+    if not ((server.viewer_dir or DEFAULT_VIEWER_DIR) / "index.html").is_file():
+        # Without the PWA the pairing redirect leads nowhere: fail instead of only warning.
+        raise _lan_failure("server.viewer_missing")  # no path in the message (may hold names)
     directory = lan_dir()
     try:
         certs = ensure_certs(

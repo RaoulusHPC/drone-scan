@@ -283,7 +283,7 @@ def test_serve_without_lan_stays_on_loopback(lan_dir: Path) -> None:
 
 
 def test_serve_lan_prints_qr_code_and_binds_lan_plus_loopback_with_tls(
-    tmp_path: Path, lan_dir: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, lan_dir: Path, viewer_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Given `drone-scan serve --lan --host <LAN-IP>` (sockets and uvicorn replaced),
     When it starts,
@@ -291,6 +291,7 @@ def test_serve_lan_prints_qr_code_and_binds_lan_plus_loopback_with_tls(
     fingerprint, binds exactly the LAN address and 127.0.0.1, and runs uvicorn with TLS,
     without access log and without trusting proxy headers (AC 2).
     """
+    monkeypatch.setenv("DRONESCAN_SERVER__VIEWER_DIR", str(viewer_dir))
     bound: list[tuple[str, int]] = []
     started: dict[str, Any] = {}
 
@@ -323,6 +324,38 @@ def test_serve_lan_prints_qr_code_and_binds_lan_plus_loopback_with_tls(
     assert out.getvalue() in result.output  # the printed QR code encodes exactly this URL
     assert "CA-Fingerabdruck" in result.output
     assert token not in (lan_dir / STATE_FILE).read_text()  # stored as hash only
+
+
+def test_serve_lan_aborts_without_built_viewer(
+    tmp_path: Path, lan_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given a viewer directory without index.html (PWA not built),
+    When `drone-scan serve --lan` starts,
+    Then it exits with 1 (server.viewer_missing) and the hint `make viewer-build`,
+    and creates no certificates and binds no socket.
+    """
+    empty = tmp_path / "dist"
+    empty.mkdir()
+    monkeypatch.setenv("DRONESCAN_SERVER__VIEWER_DIR", str(empty))
+
+    def no_bind(host: str, port: int) -> Any:
+        raise AssertionError("must not bind")
+
+    monkeypatch.setattr("dronescan.server.lan.bind_socket", no_bind)
+    result = runner.invoke(cli_app, ["serve", "--lan", "--host", LAN_IP])
+
+    assert result.exit_code == 1, result.output
+    assert "server.viewer_missing" in result.output
+    assert "make viewer-build" in result.output
+    assert not lan_dir.exists()
+
+
+def test_serve_without_lan_only_warns_when_viewer_is_missing(tmp_path: Path) -> None:
+    """Given no built viewer,
+    When the app is created for local development (no --lan),
+    Then it still starts (warning only) and answers the API."""
+    with client_for(tmp_path, tmp_path / "none", None) as client:
+        assert client.get("/api/about").status_code == 200
 
 
 def test_lan_pair_and_unpair(tmp_path: Path, lan_dir: Path, viewer_dir: Path) -> None:
