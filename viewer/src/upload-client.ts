@@ -4,17 +4,25 @@
 // 202 with the stored offset and 201 with the flight after the last chunk. After an interruption
 // GET /api/scans/{id}/uploads/{upload_id} tells where to continue. The upload id lives in
 // localStorage, so choosing the same file again after a reload resumes the upload.
+// Chunks go out over XMLHttpRequest (progress within a chunk); a request without progress for
+// STALL_MS is aborted and retried, so a hanging connection never blocks the upload (KAN-85).
 
 /** 8 MiB: small enough for slow phone uplinks, large enough for few requests (4 GiB = 512). */
 export const CHUNK_BYTES = 8 * 1024 * 1024;
 /** Waits before the automatic retries after a network error; afterwards the upload pauses. */
 export const RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 5_000, 10_000, 20_000, 30_000];
 const RETRYABLE_STATUS = new Set([408, 502, 503, 504]);
+/** No upload progress (or no answer to the status query) for this long: the request hangs. */
+export const STALL_MS = 15_000;
 
 export const EMPTY_FILE = "Die gewählte Datei ist leer. Abhilfe: eine andere Videodatei wählen.";
 export const CONNECTION_LOST =
   "Die Verbindung zum Server ist unterbrochen. Abhilfe: WLAN prüfen und „Fortsetzen“ tippen; " +
   "bereits übertragene Teile bleiben erhalten.";
+
+export const CONNECTION_STALLED =
+  "Seit 15 s kommen keine Daten beim Server an. Abhilfe: WLAN prüfen; der Upload wird " +
+  "automatisch neu versucht, bereits übertragene Teile bleiben erhalten.";
 
 export interface UploadFile {
   readonly name: string;
@@ -44,12 +52,27 @@ export interface UploadProgress {
   total: number;
 }
 
+/** One chunk POST; ``onUploadProgress`` gets the bytes of ``body`` sent so far. */
+export interface ChunkRequest {
+  url: string;
+  headers: Record<string, string>;
+  body: Blob;
+  signal: AbortSignal;
+  onUploadProgress: (loaded: number) => void;
+}
+
+export type ChunkSender = (request: ChunkRequest) => Promise<Response>;
+
 export interface UploadOptions {
   scanId: string;
   file: UploadFile;
   fetch: typeof fetch;
+  /** Sends the chunks; default: ``fetch`` (no progress within a chunk), the page uses XHR. */
+  sendChunk?: ChunkSender;
   store: KeyValueStore;
   chunkBytes?: number;
+  /** A request without progress for this long is aborted and retried (default STALL_MS). */
+  stallMs?: number;
   retryDelaysMs?: readonly number[];
   signal?: AbortSignal;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -57,8 +80,8 @@ export interface UploadOptions {
   onProgress?: (progress: UploadProgress) => void;
   /** An earlier upload of this file is continued at ``offset`` bytes. */
   onResume?: (offset: number) => void;
-  /** Network error: retry ``attempt`` follows after ``delayMs``. */
-  onRetry?: (attempt: number, delayMs: number) => void;
+  /** Network error ``failure``: retry ``attempt`` follows after ``delayMs``. */
+  onRetry?: (attempt: number, delayMs: number, failure: UploadError) => void;
 }
 
 /** Refused upload: ``code``/``hints`` from the server (null code: network or HTTP error). */
@@ -89,6 +112,80 @@ export function storageKey(scanId: string, file: UploadFile): string {
 /** ``Content-Range`` of the bytes ``[first, end)`` of a ``total``-byte file. */
 export function contentRange(first: number, end: number, total: number): string {
   return `bytes ${first}-${end - 1}/${total}`;
+}
+
+/** ``fetch`` as ChunkSender: reports progress only once the whole chunk is sent. */
+export function fetchSender(http: typeof fetch): ChunkSender {
+  return async ({ url, headers, body, signal, onUploadProgress }) => {
+    const response = await http(url, { method: "POST", headers, body, signal });
+    onUploadProgress(body.size);
+    return response;
+  };
+}
+
+/** XMLHttpRequest as ChunkSender: unlike fetch it reports upload progress within a chunk. */
+export function xhrSender(): ChunkSender {
+  return ({ url, headers, body, signal, onUploadProgress }) =>
+    new Promise<Response>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const abort = (): void => xhr.abort();
+      xhr.open("POST", url);
+      for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+      xhr.upload.onprogress = (event) => onUploadProgress(event.loaded);
+      xhr.upload.onload = () => onUploadProgress(body.size);
+      xhr.onload = () => {
+        signal.removeEventListener("abort", abort);
+        const responseHeaders = new Headers();
+        for (const line of xhr.getAllResponseHeaders().trim().split(/[\r\n]+/)) {
+          const colon = line.indexOf(":");
+          if (colon > 0) responseHeaders.append(line.slice(0, colon).trim(), line.slice(colon + 1).trim());
+        }
+        const text = xhr.status === 204 ? null : xhr.responseText;
+        resolve(new Response(text, { status: xhr.status, headers: responseHeaders }));
+      };
+      xhr.onerror = xhr.onabort = xhr.ontimeout = () => {
+        signal.removeEventListener("abort", abort);
+        reject(new TypeError("Failed to send chunk"));
+      };
+      if (signal.aborted) return reject(new TypeError("aborted"));
+      signal.addEventListener("abort", abort, { once: true });
+      xhr.send(body);
+    });
+}
+
+/** Abort signal of one request: follows ``outer`` and fires after ``ms`` without ``kick()``. */
+class Watchdog {
+  private readonly controller = new AbortController();
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private readonly follow = (): void => this.controller.abort();
+  stalled = false;
+
+  constructor(
+    private readonly ms: number,
+    private readonly outer?: AbortSignal,
+  ) {
+    if (outer?.aborted) this.controller.abort();
+    outer?.addEventListener("abort", this.follow, { once: true });
+    this.kick();
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  kick(): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.stalled = true;
+      this.controller.abort();
+    }, this.ms);
+  }
+
+  /** The request needs no watch any more (body sent: the server may take long to answer). */
+  stop(): void {
+    clearTimeout(this.timer);
+    this.outer?.removeEventListener("abort", this.follow);
+  }
 }
 
 function defaultId(): string {
@@ -128,7 +225,9 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
   const chunkBytes = options.chunkBytes ?? CHUNK_BYTES;
   const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
   const sleep = options.sleep ?? defaultSleep;
+  const stallMs = options.stallMs ?? STALL_MS;
   const http = options.fetch;
+  const send = options.sendChunk ?? fetchSender(http);
   if (file.size === 0) throw new UploadError(EMPTY_FILE, null, [], false);
 
   const key = storageKey(scanId, file);
@@ -143,8 +242,9 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
   let finished: Flight | null = null;
   /** Stored offset on the server; 0 if it does not know the upload (or cannot answer now). */
   const serverOffset = async (): Promise<number> => {
+    const watchdog = new Watchdog(stallMs, signal); // a hanging answer must not block (KAN-85)
     try {
-      const response = await http(statusUrl, { signal: signal ?? null });
+      const response = await http(statusUrl, { signal: watchdog.signal });
       if (!response.ok) return 0;
       const status = (await response.json()) as { offset: number; total: number; flight?: Flight | null };
       if (status.total !== file.size) return 0;
@@ -153,6 +253,8 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
     } catch {
       if (signal?.aborted) throw new UploadPaused();
       return 0;
+    } finally {
+      watchdog.stop();
     }
   };
   const done = (flight: Flight): Flight => {
@@ -172,20 +274,30 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
     const end = Math.min(offset + chunkBytes, file.size);
     let response: Response | null = null;
     let failure: UploadError | null = null;
+    const body = file.slice(offset, end);
+    const watchdog = new Watchdog(stallMs, signal);
+    const start = offset;
     try {
-      response = await http(chunkUrl, {
-        method: "POST",
+      response = await send({
+        url: chunkUrl,
         headers: {
           "Content-Type": "application/octet-stream",
           "Upload-Id": uploadId,
           "Content-Range": contentRange(offset, end, file.size),
         },
-        body: file.slice(offset, end),
-        signal: signal ?? null,
+        body,
+        signal: watchdog.signal,
+        onUploadProgress: (loaded) => {
+          if (loaded >= body.size) watchdog.stop();
+          else watchdog.kick();
+          if (loaded > 0 && loaded < body.size) options.onProgress?.({ sent: start + loaded, total: file.size });
+        },
       });
     } catch {
       if (signal?.aborted) throw new UploadPaused();
-      failure = new UploadError(CONNECTION_LOST, null, [], true);
+      failure = new UploadError(watchdog.stalled ? CONNECTION_STALLED : CONNECTION_LOST, null, [], true);
+    } finally {
+      watchdog.stop();
     }
 
     if (response?.status === 201) return done((await response.json()) as Flight);
@@ -213,7 +325,7 @@ export async function uploadFlight(options: UploadOptions): Promise<Flight> {
     if (failures >= delays.length) throw failure;
     const delay = delays[failures] ?? 0;
     failures += 1;
-    options.onRetry?.(failures, delay);
+    options.onRetry?.(failures, delay, failure);
     await sleep(delay, signal);
     if (signal?.aborted) throw new UploadPaused();
     offset = await serverOffset(); // bytes of the failed chunk may have been stored

@@ -84,14 +84,18 @@ from dronescan.server.store import DB_NAME, FINAL, Job, JobEvent, JobStore
 from dronescan.server.uploads import (
     UPLOAD_DIR,
     UPLOAD_ID,
+    BodyEnd,
     ChunkError,
+    ChunkRange,
     OffsetMismatch,
     PartialUpload,
     UploadStatus,
     check_chunk,
+    commit_chunk,
+    new_staging_file,
     parse_content_range,
     purge_stale,
-    receive_chunk,
+    read_body,
 )
 
 API_PREFIX = "/api"
@@ -635,16 +639,19 @@ def create_app(
         tmp = Path(tempfile.mkdtemp(dir=uploads))
         try:
             video = tmp / name
-            size = 0
             try:
                 with video.open("wb") as handle:
-                    async for chunk in request.stream():
-                        size += len(chunk)
-                        if size > limit:
-                            raise ApiError(413, "server.upload_too_large")
-                        await run_in_threadpool(handle.write, chunk)
+                    size, end = await read_body(
+                        request, handle, limit, server.upload_idle_timeout_s
+                    )
             except OSError as exc:
                 raise ApiError(500, "server.upload_failed") from exc
+            if end is BodyEnd.TOO_LONG:
+                raise ApiError(413, "server.upload_too_large")
+            if end is BodyEnd.STALLED:
+                raise ApiError(408, "server.upload_stalled")
+            if end is BodyEnd.DISCONNECTED:
+                raise ApiError(500, "server.upload_failed")
             if size == 0:
                 raise ApiError(422, "server.invalid_request", "Der Upload enthält keine Daten.")
             return await import_flight(target_dir, video, profile)
@@ -689,36 +696,88 @@ def create_app(
                 "Content-Range: bytes <erstes>-<letztes>/<gesamt>.",
             )
         part = PartialUpload(target_dir / UPLOAD_DIR, upload_id)
-        async with upload_lock(f"{target_dir.name}/{upload_id}"):
+        key = f"{target_dir.name}/{upload_id}"
+        async with upload_lock(key):
             done = await run_in_threadpool(part.finished)
             if done is not None and (done.total, done.flight.source_name) == (chunk.total, name):
                 return done.flight  # repeated last chunk: the first answer got lost
             try:
                 await run_in_threadpool(check_chunk, part, chunk, name, camera, limit)
-                offset = await receive_chunk(request, part, chunk)
             except OffsetMismatch as exc:
                 raise ApiError(409, exc.code, headers={"Upload-Offset": str(exc.offset)}) from exc
             except ChunkError as exc:
                 raise ApiError(exc.status_code, exc.code, exc.cause) from exc
             except OSError as exc:
                 raise ApiError(500, "server.upload_failed") from exc
-            if offset < chunk.total:
-                status_ = UploadStatus(
-                    upload_id=upload_id, filename=name, offset=offset, total=chunk.total
-                )
-                return JSONResponse(status_.model_dump(mode="json"), status_code=202)
+        # The body is read without the lock: a hanging connection must not block the client's
+        # retry over another route (KAN-85); the bytes are appended under the lock afterwards.
+        staged = new_staging_file(part)
+        try:
             try:
-                video = part.dir / name
-                try:
-                    part.data.rename(video)
-                except FileNotFoundError as exc:  # scan deleted during the upload
-                    raise ApiError(404, "server.scan_not_found") from exc
-                flight = await import_flight(target_dir, video, profile)
-            except BaseException:
-                await run_in_threadpool(part.discard)  # invalid video: resuming cannot help
-                raise
-            await run_in_threadpool(part.finish, chunk.total, flight)
-            return flight
+                with staged.open("wb") as handle:
+                    received, end = await read_body(
+                        request, handle, chunk.length, server.upload_idle_timeout_s
+                    )
+            except OSError as exc:
+                raise ApiError(500, "server.upload_failed") from exc
+            if end is BodyEnd.TOO_LONG:
+                raise ApiError(
+                    422,
+                    "server.invalid_request",
+                    "Der Teil ist länger als im Content-Range angegeben. "
+                    "Abhilfe: Upload fortsetzen.",
+                )
+            async with upload_lock(key):
+                return await store_chunk(
+                    part, chunk, staged, received, end, target_dir, name, profile
+                )
+        finally:
+            staged.unlink(missing_ok=True)
+
+    async def store_chunk(
+        part: PartialUpload,
+        chunk: ChunkRange,
+        staged: Path,
+        received: int,
+        end: BodyEnd,
+        target_dir: Path,
+        name: str,
+        profile: CameraProfile | None,
+    ) -> FlightMeta | JSONResponse:
+        """Append a received chunk (upload lock held); import the video after the last one."""
+        done = await run_in_threadpool(part.finished)
+        if done is not None and (done.total, done.flight.source_name) == (chunk.total, name):
+            return done.flight  # another request for the same last chunk completed the upload
+        try:
+            offset = await run_in_threadpool(commit_chunk, part, chunk, staged, received)
+        except OffsetMismatch as exc:
+            # 408 also when the hanging bytes are useless: the client continues at the offset
+            code = "server.upload_stalled" if end is BodyEnd.STALLED else exc.code
+            status_code = 408 if end is BodyEnd.STALLED else 409
+            raise ApiError(status_code, code, headers={"Upload-Offset": str(exc.offset)}) from exc
+        except ChunkError as exc:
+            raise ApiError(exc.status_code, exc.code, exc.cause) from exc
+        except OSError as exc:
+            raise ApiError(500, "server.upload_failed") from exc
+        if end is BodyEnd.STALLED:
+            raise ApiError(408, "server.upload_stalled", headers={"Upload-Offset": str(offset)})
+        if offset < chunk.total:
+            status_ = UploadStatus(
+                upload_id=part.upload_id, filename=name, offset=offset, total=chunk.total
+            )
+            return JSONResponse(status_.model_dump(mode="json"), status_code=202)
+        try:
+            video = part.dir / name
+            try:
+                part.data.rename(video)
+            except FileNotFoundError as exc:  # scan deleted during the upload
+                raise ApiError(404, "server.scan_not_found") from exc
+            flight = await import_flight(target_dir, video, profile)
+        except BaseException:
+            await run_in_threadpool(part.discard)  # invalid video: resuming cannot help
+            raise
+        await run_in_threadpool(part.finish, chunk.total, flight)
+        return flight
 
     def partial_upload(scan_id: str, upload_id: str) -> PartialUpload:
         if not UPLOAD_ID.fullmatch(upload_id):

@@ -422,6 +422,12 @@ codes:
     cause: Der Teil passt nicht an die bisher empfangenen Daten (anderer Startpunkt als Upload-Offset).
     hints:
       - "Abhilfe: ab dem Byte im Header Upload-Offset weitersenden; die App macht das automatisch."
+  - id: server.upload_stalled
+    exit_code: 1
+    scope: server
+    cause: Beim Upload kamen länger als server.upload_idle_timeout_s (Profil) keine Daten an; die Verbindung stockt (z. B. WLAN-Wechsel oder VPN).
+    hints:
+      - "Abhilfe: WLAN prüfen und den Upload fortsetzen; bereits empfangene Teile bleiben erhalten, die App setzt automatisch ab Upload-Offset fort."
   - id: server.upload_disk_full
     exit_code: 1
     scope: server

@@ -5,19 +5,24 @@ The flight upload (``POST /api/scans/{id}/flights``) takes either the whole vide
 body or, with the headers ``Upload-Id`` and ``Content-Range: bytes <first>-<last>/<total>``, one
 chunk of it. Chunks are appended to ``<scan>/.uploads/part-<upload_id>/data``; the client asks
 ``GET …/uploads/{upload_id}`` for the stored offset after an interruption. Bytes received before a
-connection drop are kept: they are a correct prefix of the chunk. A completed upload leaves
-``done-<upload_id>.json`` with the flight, so a client whose final answer was lost learns the
-result instead of uploading the video a second time.
+connection drop or after ``server.upload_idle_timeout_s`` without data are kept: they are a
+correct prefix of the chunk. Each request reads its body without a lock into a staging file and
+appends it under the lock afterwards, so a hanging connection never blocks a retry (KAN-85).
+A completed upload leaves ``done-<upload_id>.json`` with the flight, so a client whose final
+answer was lost learns the result instead of uploading the video a second time.
 """
 
 from __future__ import annotations
 
 import re
+import secrets
 import shutil
 import time
+from enum import Enum
 from pathlib import Path
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 
+import anyio
 import structlog
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -27,6 +32,8 @@ from dronescan.capture.scan import FlightMeta
 
 UPLOAD_DIR = ".uploads"
 PART_PREFIX = "part-"
+STAGING_PREFIX = "in-"
+COPY_BYTES = 1024 * 1024
 UPLOAD_ID = re.compile(r"^[a-z0-9][a-z0-9-]{7,63}$")
 _CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 
@@ -181,32 +188,68 @@ def check_chunk(
         part.begin(filename, chunk.total, camera)
 
 
-async def receive_chunk(request: Request, part: PartialUpload, chunk: ChunkRange) -> int:
-    """Append the request body to ``part`` and return the new offset.
+class BodyEnd(Enum):
+    """How reading a request body ended."""
 
-    A body longer than announced is refused and truncated away; a shorter one or a dropped
-    connection keeps what arrived (the client continues from the stored offset).
+    COMPLETE = "complete"
+    DISCONNECTED = "disconnected"
+    STALLED = "stalled"  # no bytes for idle_timeout_s: a hanging connection (KAN-85)
+    TOO_LONG = "too_long"
+
+
+async def read_body(
+    request: Request, handle: BinaryIO, limit: int, idle_timeout_s: float
+) -> tuple[int, BodyEnd]:
+    """Write the request body to ``handle``; returns the bytes written and how reading ended.
+
+    Every wait for the next piece of the body is bounded by ``idle_timeout_s``: uvicorn has no
+    body timeout, and a silent connection would otherwise keep the request open forever. Bytes
+    beyond ``limit`` are not written (TOO_LONG).
     """
     received = 0
-    too_long = False
-    with part.data.open("ab") as handle:
-        try:
-            async for data in request.stream():
-                if received + len(data) > chunk.length:
-                    too_long = True
-                    break
-                received += len(data)
-                await run_in_threadpool(handle.write, data)
-        except ClientDisconnect:
-            log.info("upload_chunk_disconnected", received=received)
-        if too_long:
-            handle.truncate(chunk.first)
-    if too_long:
-        raise ChunkError(
-            422,
-            "server.invalid_request",
-            "Der Teil ist länger als im Content-Range angegeben. Abhilfe: Upload fortsetzen.",
-        )
+    stream = request.stream()
+    try:
+        while True:
+            with anyio.move_on_after(idle_timeout_s) as idle:
+                data = await anext(stream, None)
+            if idle.cancelled_caught:
+                log.info("upload_body_stalled", received=received)
+                return received, BodyEnd.STALLED
+            if data is None:
+                return received, BodyEnd.COMPLETE
+            if received + len(data) > limit:
+                return received, BodyEnd.TOO_LONG
+            received += len(data)
+            await run_in_threadpool(handle.write, data)
+    except ClientDisconnect:
+        log.info("upload_body_disconnected", received=received)
+        return received, BodyEnd.DISCONNECTED
+
+
+def new_staging_file(part: PartialUpload) -> Path:
+    """Private file of one chunk request below the partial upload: bodies are read without a
+    lock (a hanging request must not block the next one, KAN-85) and appended afterwards."""
+    return part.dir / f"{STAGING_PREFIX}{secrets.token_hex(8)}"
+
+
+def commit_chunk(part: PartialUpload, chunk: ChunkRange, staged: Path, received: int) -> int:
+    """Append the staged bytes ``[chunk.first, chunk.first + received)`` that continue the
+    stored data and return the new offset. Call with the upload lock held.
+
+    Another request for the same range may have stored part of it meanwhile (a retry over a
+    second route while the first connection hangs): only the bytes beyond the stored offset
+    are appended. Staged bytes that do not reach the stored offset raise OffsetMismatch.
+    """
+    if part.meta() is None:  # discarded (DELETE) or completed meanwhile
+        raise ChunkError(404, "server.upload_not_found")
+    offset = part.offset()
+    skip = offset - chunk.first
+    if skip < 0 or skip > received:
+        raise OffsetMismatch(offset)
+    if skip < received:
+        with staged.open("rb") as source, part.data.open("ab") as target:
+            source.seek(skip)
+            shutil.copyfileobj(source, target, COPY_BYTES)
     return chunk.first + received
 
 
