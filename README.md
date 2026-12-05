@@ -15,6 +15,7 @@ Open-Source-Pipeline: Drohnen- oder Smartphone-Video → 3D-Modell von Innenräu
 | [docs/user-stories.md](docs/user-stories.md) | Backlog (generiert aus `backlog/backlog.yaml`) |
 | [docs/uebergabe-claude-code.md](docs/uebergabe-claude-code.md) | Start mit Claude Code, Jira-Sync |
 | [docs/drohnen-recherche.md](docs/drohnen-recherche.md) | Drohnenvergleich und Empfehlung |
+| [docs/lan-handy.md](docs/lan-handy.md) | Handy im WLAN: HTTPS, Kopplung, App installieren |
 
 ## Voraussetzungen (GPU-Container)
 

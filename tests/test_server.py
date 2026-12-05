@@ -444,7 +444,7 @@ def test_unexpected_errors_use_the_error_format(
 def test_serve_refuses_non_loopback_hosts() -> None:
     """Given `drone-scan serve --host 0.0.0.0`
     When it starts
-    Then it refuses (exit 2, server.not_loopback); LAN access comes with KAN-54.
+    Then it refuses (exit 2, server.not_loopback); LAN access only with --lan (KAN-54).
     """
     result = runner.invoke(cli_app, ["serve", "--host", "0.0.0.0"])
 

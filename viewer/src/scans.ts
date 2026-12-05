@@ -7,6 +7,7 @@ import "./style.css";
 import "./upload.css";
 import "./scans.css";
 import { aboutView } from "./about";
+import { expiryText, pairingAvailable, registerServiceWorker, svgImageSource } from "./pwa";
 import {
   NAME_MAX,
   NOTES_MAX,
@@ -21,6 +22,8 @@ import {
   walkthroughHref,
 } from "./scans-view";
 import { UploadError, apiError } from "./upload-client";
+
+registerServiceWorker(window, import.meta.env.PROD); // installable PWA (KAN-54)
 
 const SERVER_UNREACHABLE =
   "Der drone-scan-Server ist nicht erreichbar. Abhilfe: auf dem Laptop `drone-scan serve` starten " +
@@ -216,4 +219,40 @@ async function load(): Promise<void> {
   }
 }
 
+// --- pairing a phone (KAN-54): QR code from POST /api/lan/pairing, loopback only -----------
+const pairing = {
+  section: el<HTMLElement>("pairing"),
+  button: el<HTMLButtonElement>("pairing-button"),
+  code: el<HTMLElement>("pairing-code"),
+  qr: el<HTMLImageElement>("pairing-qr"),
+  expiry: el<HTMLElement>("pairing-expiry"),
+};
+
+async function showPairing(): Promise<void> {
+  try {
+    const offer = (await (await request("/api/lan/pairing", { method: "POST" })).json()) as {
+      qr_svg: string;
+      expires: string;
+    };
+    clearError();
+    pairing.qr.src = svgImageSource(offer.qr_svg);
+    pairing.expiry.textContent = expiryText(offer.expires);
+    pairing.code.hidden = false;
+  } catch (err) {
+    showError(err);
+  }
+}
+
+async function offerPairing(): Promise<void> {
+  try {
+    const health = (await (await fetch("/api/health")).json()) as { lan?: unknown };
+    pairing.section.hidden = !pairingAvailable(health, location.hostname);
+  } catch {
+    // no server: the scan list shows the error
+  }
+}
+
+pairing.button.addEventListener("click", () => void showPairing());
+
 void load();
+void offerPairing();

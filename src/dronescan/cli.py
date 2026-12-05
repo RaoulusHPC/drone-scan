@@ -26,7 +26,12 @@ from dronescan.capture.camera import (
 from dronescan.capture.scan import ScanError, add_flight, create_scan, resolve_scan_dir
 from dronescan.common import error_catalog as catalog
 from dronescan.common.camera_models import CAMERA_MODELS
-from dronescan.common.config import ProfileError, describe_validation_error, load_settings
+from dronescan.common.config import (
+    ProfileError,
+    Settings,
+    describe_validation_error,
+    load_settings,
+)
 from dronescan.common.logging import configure_logging
 from dronescan.common.models_lock import ModelsLock, load_models_lock, model_status
 from dronescan.common.stage import ExitCode, register_stage
@@ -113,7 +118,12 @@ models_app = typer.Typer(
 app.add_typer(scan_app, name="scan")
 app.add_typer(flight_app, name="flight")
 app.add_typer(camera_app, name="camera")
+lan_app = typer.Typer(
+    help="Zugriff vom Handy im WLAN: Zertifikat und Kopplung (ADR-0013, docs/lan-handy.md).",
+    no_args_is_help=True,
+)
 app.add_typer(models_app, name="models")
+app.add_typer(lan_app, name="lan")
 
 
 @scan_app.command("create")
@@ -354,25 +364,10 @@ def models_pull(
         typer.echo(f"{entry.name}: {result}, SHA-256 geprüft.")
 
 
-@app.command("serve")
-def serve(
-    workspace: WorkspaceOption = Path("workspace"),
-    host: Annotated[
-        str | None,
-        typer.Option("--host", help="Adresse (Standard: server.host, nur localhost erlaubt)."),
-    ] = None,
-    port: Annotated[
-        int | None,
-        typer.Option("--port", min=1, max=65535, help="Port (Standard: server.port)."),
-    ] = None,
-    profile: Annotated[
-        str | None,
-        typer.Option("--profile", help="Profil des Servers und Standardprofil der Jobs."),
-    ] = None,
-) -> None:
-    """Lokalen API-Server mit Job-Queue starten (REST + Server-Sent Events, nur localhost)."""
+def _server_settings(profile: str | None) -> Settings:
+    """Settings for `serve` and `lan`; usage/config errors end the command."""
     try:
-        settings = load_settings(profile)
+        return load_settings(profile)
     except ProfileError as exc:
         _echo_code("cli.usage")
         raise typer.BadParameter(str(exc), param_hint="--profile / DRONESCAN_PROFILE") from exc
@@ -380,6 +375,86 @@ def serve(
         typer.echo(describe_validation_error(exc, profile), err=True)
         _echo_code("cli.config_invalid")
         raise typer.Exit(code=int(ExitCode.ERROR)) from exc
+
+
+def _missing_server_extra(exc: ImportError) -> typer.Exit:
+    typer.echo(
+        f"{catalog.cause('server.extra_missing')} {catalog.hint('server.extra_missing')}",
+        err=True,
+    )
+    _echo_code("server.extra_missing")
+    return typer.Exit(code=int(ExitCode.ERROR))
+
+
+def _lan_failure(code: str, detail: str = "") -> typer.Exit:
+    """Message of a LAN error (cause, detail, remedy); usage errors exit 2, others 1."""
+    error = catalog.get(code)
+    suffix = f" ({detail})" if detail else ""
+    typer.echo(f"{error.cause}{suffix} {catalog.hint(code)}", err=True)
+    _echo_code(code)
+    return typer.Exit(code=error.exit_code)
+
+
+def _lan_host(host: str | None) -> str:
+    """Explicit --host or the address of the default route; only concrete private addresses."""
+    from dronescan.server.lan import is_lan_ip, lan_address
+
+    address = host or lan_address()
+    if address is None:
+        raise _lan_failure("server.lan_address_unknown")
+    address = address.strip("[]").lower()
+    if not is_lan_ip(address):
+        raise _lan_failure("server.lan_address_invalid", address)
+    return address
+
+
+def _echo_pairing(url: str, ttl_min: float) -> None:
+    from dronescan.server.lan import qr_text
+
+    typer.echo(f"Handy koppeln: QR-Code scannen (einmalig, {ttl_min:g} min gültig):")
+    typer.echo(qr_text(url))
+    typer.echo(url)
+
+
+PortOption = Annotated[
+    int | None, typer.Option("--port", min=1, max=65535, help="Port (Standard: server.port).")
+]
+ProfileOption = Annotated[
+    str | None, typer.Option("--profile", help="Profil (Standard: DRONESCAN_PROFILE).")
+]
+
+
+@app.command("serve")
+def serve(
+    workspace: WorkspaceOption = Path("workspace"),
+    host: Annotated[
+        str | None,
+        typer.Option(
+            "--host",
+            help="Adresse (Standard: server.host, nur localhost). Mit --lan: die LAN-Adresse "
+            "dieses Rechners (Standard: Adresse der Standardroute).",
+        ),
+    ] = None,
+    port: PortOption = None,
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", help="Profil des Servers und Standardprofil der Jobs."),
+    ] = None,
+    lan: Annotated[
+        bool,
+        typer.Option(
+            "--lan",
+            help="Auch im WLAN erreichbar: HTTPS mit lokaler CA, Zugriff nur für gekoppelte "
+            "Geräte (QR-Code), docs/lan-handy.md.",
+        ),
+    ] = False,
+) -> None:
+    """Lokalen API-Server mit Job-Queue und PWA starten (nur localhost, mit --lan auch im WLAN)."""
+    settings = _server_settings(profile)
+    listen = port or settings.server.port
+    if lan:
+        _serve_lan(workspace, _lan_host(host), listen, settings)
+        return
     bind = host or settings.server.host
     if not is_loopback(bind):
         _echo_code("server.not_loopback")
@@ -392,14 +467,8 @@ def serve(
 
         from dronescan.server.api import create_app
     except ImportError as exc:
-        typer.echo(
-            f"{catalog.cause('server.extra_missing')} {catalog.hint('server.extra_missing')}",
-            err=True,
-        )
-        _echo_code("server.extra_missing")
-        raise typer.Exit(code=int(ExitCode.ERROR)) from exc
-    listen = port or settings.server.port
-    typer.echo(f"drone-scan-Server: http://{bind}:{listen}/api (Strg+C beendet)")
+        raise _missing_server_extra(exc) from exc
+    typer.echo(f"drone-scan-Server: http://{bind}:{listen}/ (Strg+C beendet)")
     # No access log: request paths contain scan ids, which may be names of people (CLAUDE.md).
     # Open SSE streams follow running jobs: after the grace time uvicorn closes them, so Ctrl+C
     # reaches the lifespan shutdown, which interrupts the running job (resumable).
@@ -411,6 +480,137 @@ def serve(
         log_level="warning",
         timeout_graceful_shutdown=int(settings.server.shutdown_grace_s),
     )
+
+
+def _serve_lan(workspace: Path, lan_host: str, listen: int, settings: Settings) -> None:
+    """`serve --lan` (ADR-0013): TLS on the LAN address and 127.0.0.1, pairing QR code."""
+    try:
+        import uvicorn
+
+        from dronescan.server.api import create_app
+        from dronescan.server.lan import (
+            LanAccess,
+            LanError,
+            LanState,
+            bind_socket,
+            ensure_certs,
+            lan_dir,
+            pairing_url,
+        )
+    except ImportError as exc:
+        raise _missing_server_extra(exc) from exc
+    server = settings.server
+    directory = lan_dir()
+    try:
+        certs = ensure_certs(
+            directory,
+            [lan_host],
+            server.lan_ca_days,
+            server.lan_cert_days,
+            server.lan_cert_renew_days,
+        )
+        sockets = [bind_socket("127.0.0.1", listen), bind_socket(lan_host, listen)]
+    except LanError as exc:
+        raise _lan_failure(exc.code, exc.detail) from exc
+    if certs.created_ca:
+        typer.echo(
+            f"Neue lokale CA erzeugt: {certs.ca_cert}. Auf dem Handy einmalig installieren "
+            "(docs/lan-handy.md)."
+        )
+    typer.echo(f"CA-Fingerabdruck (SHA-256): {certs.ca_fingerprint}")
+    typer.echo(f"CA zum Installieren: https://{lan_host}:{listen}/ca.crt")
+    token, _ = LanState(directory).issue_pairing_token(server.lan_pair_ttl_min * 60)
+    _echo_pairing(pairing_url(lan_host, listen, token), server.lan_pair_ttl_min)
+    typer.echo(f"drone-scan-Server: https://{lan_host}:{listen}/ und https://127.0.0.1:{listen}/")
+    typer.echo("Weitere Geräte: `drone-scan lan pair`. Strg+C beendet.")
+    config = uvicorn.Config(
+        create_app(workspace, settings, lan=LanAccess(lan_host, listen, directory)),
+        ssl_certfile=str(certs.server_cert),
+        ssl_keyfile=str(certs.server_key),
+        access_log=False,  # the pairing token is in the URL of /pair (ADR-0013, condition 1)
+        log_level="warning",
+        proxy_headers=False,  # the client address decides about pairing: never from headers
+        timeout_graceful_shutdown=int(server.shutdown_grace_s),
+    )
+    uvicorn.Server(config).run(sockets=sockets)
+
+
+@lan_app.command("cert")
+def lan_cert(
+    host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--host",
+            help="LAN-Adresse oder Name dieses Rechners, mehrfach möglich (Standard: Adresse "
+            "der Standardroute).",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Neue CA erzeugen (auf dem Handy neu installieren)."),
+    ] = False,
+    profile: ProfileOption = None,
+) -> None:
+    """Lokale CA und Serverzertifikat für `serve --lan` erzeugen bzw. erneuern."""
+    settings = _server_settings(profile)
+    try:
+        from dronescan.server.lan import LanError, ensure_certs, lan_dir
+    except ImportError as exc:
+        raise _missing_server_extra(exc) from exc
+    hosts = [_lan_host(h) for h in host] if host else [_lan_host(None)]
+    server = settings.server
+    try:
+        certs = ensure_certs(
+            lan_dir(),
+            hosts,
+            server.lan_ca_days,
+            server.lan_cert_days,
+            server.lan_cert_renew_days,
+            force=force,
+        )
+    except LanError as exc:
+        raise _lan_failure(exc.code, exc.detail) from exc
+    if certs.created_ca:
+        typer.echo("Neue lokale CA erzeugt: auf dem Handy installieren (docs/lan-handy.md).")
+    typer.echo(
+        "Serverzertifikat neu ausgestellt." if certs.renewed else "Zertifikate sind aktuell."
+    )
+    typer.echo(f"CA-Zertifikat: {certs.ca_cert}")
+    typer.echo(f"CA-Fingerabdruck (SHA-256): {certs.ca_fingerprint}")
+    typer.echo(f"Adressen: {', '.join(certs.hosts)}")
+    typer.echo(f"Serverzertifikat gültig bis: {certs.not_after:%Y-%m-%d}")
+
+
+@lan_app.command("pair")
+def lan_pair(
+    host: Annotated[
+        str | None,
+        typer.Option("--host", help="LAN-Adresse des Servers (Standard: Standardroute)."),
+    ] = None,
+    port: PortOption = None,
+    profile: ProfileOption = None,
+) -> None:
+    """Neuen Kopplungscode (QR) für ein weiteres Gerät ausgeben (Server mit --lan)."""
+    settings = _server_settings(profile)
+    try:
+        from dronescan.server.lan import LanState, lan_dir, pairing_url
+    except ImportError as exc:
+        raise _missing_server_extra(exc) from exc
+    lan_host = _lan_host(host)
+    ttl_min = settings.server.lan_pair_ttl_min
+    token, _ = LanState(lan_dir()).issue_pairing_token(ttl_min * 60)
+    _echo_pairing(pairing_url(lan_host, port or settings.server.port, token), ttl_min)
+
+
+@lan_app.command("unpair")
+def lan_unpair() -> None:
+    """Alle gekoppelten Geräte entfernen und offene Kopplungscodes ungültig machen."""
+    try:
+        from dronescan.server.lan import LanState, lan_dir
+    except ImportError as exc:
+        raise _missing_server_extra(exc) from exc
+    count = LanState(lan_dir()).revoke_all()
+    typer.echo(f"{count} Kopplung(en) entfernt. Geräte müssen neu gekoppelt werden.")
 
 
 register_stage(app, IngestStage)

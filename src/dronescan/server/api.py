@@ -9,10 +9,16 @@ code from ``error_catalog.yaml``. The app only serves what lies in the workspace
 Binding to loopback is not enough against web pages in the local browser: requests whose
 ``Host`` is not a loopback name (DNS rebinding) and writes with a foreign ``Origin`` (CSRF)
 are refused with 403 ``server.host_not_allowed``.
+
+With ``lan`` (``serve --lan``, KAN-54, ADR-0013) the bound LAN address is allowed as
+``Host``/``Origin`` as well, and clients that are not on loopback need a paired session
+(cookie from ``/pair``) for everything under ``/api``. The built PWA (``viewer/dist``) is
+served under ``/`` in both modes; it is public code without scan data.
 """
 
 from __future__ import annotations
 
+import mimetypes
 import re
 import shutil
 import tempfile
@@ -27,8 +33,9 @@ import anyio
 import structlog
 from fastapi import Depends, FastAPI, Header, Query, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.sse import EventSourceResponse, ServerSentEvent
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
@@ -53,6 +60,7 @@ from dronescan.common import error_catalog as catalog
 from dronescan.common.config import Settings, available_profiles
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 from dronescan.server import is_loopback
+from dronescan.server.lan import FailureLimiter, LanAccess, LanState, pairing_url, qr_svg
 from dronescan.server.queue import (
     PIPELINE,
     JobQueue,
@@ -84,6 +92,8 @@ from dronescan.server.uploads import (
 )
 
 API_PREFIX = "/api"
+SESSION_COOKIE = "__Host-dronescan_session"  # __Host-: Secure, Path=/, no Domain (ADR-0013)
+DEFAULT_VIEWER_DIR = Path(__file__).resolve().parents[3] / "viewer" / "dist"
 GIB = 1024**3
 VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".avi"})
 RESULT_FILES: dict[str, tuple[str, ...]] = {
@@ -96,6 +106,7 @@ _SCAN_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _FILENAME = re.compile(r"^[\w][\w .-]*$")
 
 log = structlog.get_logger(__name__)
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 
 class ErrorResponse(BaseModel):
@@ -122,6 +133,13 @@ class ApiError(Exception):
 class Health(BaseModel):
     status: Literal["ok"] = "ok"
     version: str
+    lan: bool = Field(default=False, description="Server runs with --lan (HTTPS, pairing).")
+
+
+class PairingOffer(BaseModel):
+    url: str = Field(description="Pairing address for the phone (contains the one-time token).")
+    expires: datetime
+    qr_svg: str = Field(description="QR code of ``url`` as inline SVG.")
 
 
 class ScanCreate(BaseModel):
@@ -181,7 +199,7 @@ class JobCreate(BaseModel):
 
 
 _ERRORS: dict[int | str, dict[str, object]] = {
-    code: {"model": ErrorResponse} for code in (403, 404, 409, 413, 422, 500, 507)
+    code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 413, 422, 429, 500, 507)
 }
 
 
@@ -195,14 +213,35 @@ def _host_name(host_header: str) -> str:
     return host_header.rsplit(":", 1)[0] if host_header.count(":") == 1 else host_header
 
 
-def _request_allowed(request: Request) -> bool:
-    """Loopback ``Host`` always; a write may only come from a loopback ``Origin`` (or none)."""
-    if not is_loopback(_host_name(request.headers.get("host", ""))):
+def _request_allowed(request: Request, lan: LanAccess | None = None) -> bool:
+    """Loopback (or the bound LAN address) as ``Host``; writes only from such an ``Origin``."""
+    host = _host_name(request.headers.get("host", "")).lower()
+    if not (is_loopback(host) or (lan is not None and host == lan.host)):
         return False
     origin = request.headers.get("origin")
     if origin is None or request.method in _SAFE_METHODS:
         return True
-    return is_loopback(urlsplit(origin).hostname or "")
+    parts = urlsplit(origin)
+    if is_loopback(parts.hostname or ""):
+        return True
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        lan is not None
+        and parts.scheme == "https"
+        and parts.hostname == lan.host
+        and port == lan.port
+    )
+
+
+def _client_is_local(request: Request) -> bool:
+    return request.client is not None and is_loopback(request.client.host)
+
+
+def _needs_session(path: str) -> bool:
+    return path == API_PREFIX or path.startswith(f"{API_PREFIX}/")
 
 
 def _error(
@@ -227,13 +266,19 @@ def create_app(
     command: StageCommand = stage_command,
     run_queue: bool = True,
     stage_marker: str = "dronescan",
+    lan: LanAccess | None = None,
 ) -> FastAPI:
-    """App for ``workspace``; ``run_queue`` False leaves jobs queued (tests of the API only)."""
+    """App for ``workspace``; ``run_queue`` False leaves jobs queued (tests of the API only).
+
+    ``lan``: LAN mode of ``serve --lan`` (pairing, sessions); None serves loopback only.
+    """
     workspace.mkdir(parents=True, exist_ok=True)
     store = JobStore(workspace / DB_NAME)
     queue = JobQueue(store, workspace, settings.server, command, stage_marker)
     server = settings.server
     notice = build_notice(server)
+    lan_state = LanState(lan.directory) if lan is not None else None
+    pair_failures = FailureLimiter(server.lan_pair_failures_per_min)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -269,12 +314,26 @@ def create_app(
     app.state.queue, app.state.store = queue, store
 
     @app.middleware("http")
-    async def local_only(
+    async def access_guard(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        if not _request_allowed(request):
-            return _error(403, "server.host_not_allowed")
-        return await call_next(request)
+        if not _request_allowed(request, lan):
+            response: Response = _error(403, "server.host_not_allowed")
+        elif (
+            lan_state is not None
+            and not _client_is_local(request)
+            and _needs_session(request.url.path)
+            and not await run_in_threadpool(
+                lan_state.session_valid, request.cookies.get(SESSION_COOKIE)
+            )
+        ):
+            response = _error(401, "server.not_paired")
+        else:
+            response = await call_next(request)
+        # The pairing token is in the URL of /pair: never pass it on as a referrer.
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
 
     @app.exception_handler(ApiError)
     async def api_error(_: Request, exc: ApiError) -> JSONResponse:
@@ -323,7 +382,64 @@ def create_app(
     # --- health ------------------------------------------------------------------------
     @app.get(f"{API_PREFIX}/health", tags=["system"])
     def health() -> Health:
-        return Health(version=__version__)
+        return Health(version=__version__, lan=lan is not None)
+
+    # --- LAN pairing (KAN-54, ADR-0013) -----------------------------------------------
+    def lan_mode() -> tuple[LanAccess, LanState]:
+        if lan is None or lan_state is None:
+            raise ApiError(404, "server.lan_disabled")
+        return lan, lan_state
+
+    @app.post(f"{API_PREFIX}/lan/pairing", status_code=201, tags=["system"])
+    async def new_pairing(request: Request) -> PairingOffer:
+        """New one-time pairing code with QR code; only on the server machine (loopback)."""
+        access, state = lan_mode()
+        if not _client_is_local(request):
+            raise ApiError(403, "server.pairing_local_only")
+        token, expires = await run_in_threadpool(
+            state.issue_pairing_token, server.lan_pair_ttl_min * 60
+        )
+        url = pairing_url(access.host, access.port, token)
+        return PairingOffer(
+            url=url, expires=datetime.fromtimestamp(expires).astimezone(), qr_svg=qr_svg(url)
+        )
+
+    @app.get("/pair", include_in_schema=False)
+    async def pair(t: str = "") -> Response:
+        """Exchange a one-time token for the session cookie, then 303 to a URL without it."""
+        _, state = lan_mode()
+        if pair_failures.blocked():
+            raise ApiError(429, "server.pairing_rate_limited")
+        session = await run_in_threadpool(state.redeem, t, server.lan_session_days * 86400)
+        if session is None:
+            pair_failures.failed()
+            log.info("pairing_failed")  # never the token (ADR-0013, condition 1)
+            raise ApiError(403, "server.pairing_invalid", headers={"Cache-Control": "no-store"})
+        secret, _expires = session
+        response = RedirectResponse(
+            "/scans.html", status_code=303, headers={"Cache-Control": "no-store"}
+        )
+        response.set_cookie(
+            SESSION_COOKIE,
+            secret,
+            max_age=int(server.lan_session_days * 86400),
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="strict",
+        )
+        log.info("device_paired")
+        return response
+
+    @app.get("/ca.crt", include_in_schema=False)
+    def ca_certificate() -> FileResponse:
+        """Public certificate of the local CA, to install on the phone (no key)."""
+        access, _ = lan_mode()
+        return FileResponse(
+            access.ca_cert,
+            media_type="application/x-x509-ca-cert",
+            filename="drone-scan-ca.crt",
+        )
 
     # --- scans and flights -------------------------------------------------------------
     def summary(path: Path, meta: ScanMeta, latest_job: Job | None) -> ScanSummary:
@@ -702,5 +818,12 @@ def create_app(
             if (current is None or current.status in FINAL) and not events:
                 return
             await anyio.sleep(server.events_poll_s)
+
+    # --- PWA (KAN-54): after all routes, so /api, /pair and /ca.crt take precedence -------
+    viewer_dir = server.viewer_dir or DEFAULT_VIEWER_DIR
+    if (viewer_dir / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=viewer_dir, html=True), name="viewer")
+    else:
+        log.warning("viewer_missing", hint="make viewer-build")  # no path: may contain names
 
     return app

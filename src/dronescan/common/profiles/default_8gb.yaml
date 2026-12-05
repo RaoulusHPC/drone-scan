@@ -72,8 +72,8 @@ compress: # stage compress (KAN-42): SPZ for phones, CPU only
   sh_degree: 1 # view-dependent colour of degree 1 only: smaller file, less GPU load on phones
 search:
   detector_batch_size: 8
-server: # `drone-scan serve` (KAN-52): REST API + job queue, local only
-  host: 127.0.0.1 # loopback only; LAN access (HTTPS) follows in KAN-54
+server: # `drone-scan serve` (KAN-52): REST API + job queue; LAN only with --lan (KAN-54)
+  host: 127.0.0.1 # loopback only; `serve --lan` adds the LAN address with HTTPS (ADR-0013)
   port: 8765
   events_poll_s: 0.5 # SSE progress latency
   queue_poll_s: 1
@@ -81,4 +81,10 @@ server: # `drone-scan serve` (KAN-52): REST API + job queue, local only
   shutdown_grace_s: 5 # Ctrl+C: open SSE streams are closed after this
   max_upload_gb: 8
   upload_stale_h: 72 # interrupted phone uploads can be resumed this long, then they are removed
+  lan_ca_days: 3650 # local CA (ADR-0013); a new CA must be installed on the phone again
+  lan_cert_days: 397 # server certificate; browsers refuse longer validity
+  lan_cert_renew_days: 30 # `lan cert` / `serve --lan` renew the server certificate this early
+  lan_pair_ttl_min: 10 # one-time pairing token (QR code)
+  lan_session_days: 30 # a paired phone stays paired this long
+  lan_pair_failures_per_min: 5 # then /pair answers 429
   oom_retry_profile: low_vram_6gb # exit 30: the queue retries the stage once with it
