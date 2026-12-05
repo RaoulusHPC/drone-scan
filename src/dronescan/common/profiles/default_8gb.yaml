@@ -82,3 +82,11 @@ server: # `drone-scan serve` (KAN-52): REST API + job queue, local only
   max_upload_gb: 8
   upload_stale_h: 72 # interrupted phone uploads can be resumed this long, then they are removed
   oom_retry_profile: low_vram_6gb # exit 30: the queue retries the stage once with it
+  # Remaining-time start estimate per stage (KAN-53): fixed_s + per_video_s * video seconds.
+  # Spike 01 (GTX 1060, 86 s clip) scaled to 30 000 iterations; earlier runs with this profile
+  # correct the values (median ratio).
+  eta:
+    ingest: { fixed_s: 5, per_video_s: 0.5 }
+    sfm: { fixed_s: 30, per_video_s: 8.5 }
+    recon: { fixed_s: 6700, per_video_s: 0.4 }
+    compress: { fixed_s: 30, per_video_s: 0 }

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#101418" />
+    <meta name="description" content="Scan mit einem Klick zum 3D-Modell verarbeiten und die Begehung öffnen" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <title>drone-scan Verarbeitung</title>
+  </head>
+  <body class="upload-page process-page" data-state="loading">
+    <main>
+      <h1>Verarbeitung</h1>
+      <p id="scan-name" class="scan-name"></p>
+
+      <div id="process-error" role="alert" hidden>
+        <p id="process-error-text"></p>
+        <ul id="process-error-hints"></ul>
+      </div>
+
+      <p id="process-loading" role="status">Wird geladen …</p>
+
+      <section id="start-panel" hidden>
+        <p id="start-text"></p>
+        <div class="actions">
+          <button id="start-button" type="button" class="button primary">Verarbeiten</button>
+          <a id="start-walkthrough" class="button" hidden>Begehung öffnen</a>
+        </div>
+      </section>
+
+      <section id="progress-panel" aria-label="Fortschritt" hidden>
+        <progress id="job-progress" max="100" value="0"></progress>
+        <p id="job-status" role="status" aria-live="polite"></p>
+        <p id="job-remaining"></p>
+        <p id="job-offline" role="status" hidden></p>
+        <ol id="step-list" aria-label="Schritte"></ol>
+        <ul id="job-warnings" class="warnings" aria-label="Warnungen" hidden></ul>
+        <div class="actions">
+          <button id="cancel-button" type="button" class="button" hidden>Abbrechen</button>
+        </div>
+      </section>
+
+      <details id="quality" hidden></details>
+
+      <section id="result-panel" role="alert" hidden>
+        <p id="result-text"></p>
+        <p id="result-cause"></p>
+        <ul id="result-hints"></ul>
+        <div class="actions">
+          <a id="result-link" class="button primary" hidden></a>
+          <button id="result-button" type="button" class="button primary" hidden></button>
+        </div>
+      </section>
+
+      <p class="back"><a href="./scans.html">Alle Scans</a> · <a id="upload-link" href="./upload.html">Video hochladen</a></p>
+
+      <footer id="about">
+        <p id="about-license">drone-scan steht unter der GNU Affero General Public License, Version 3 oder neuer (AGPL-3.0-or-later).</p>
+        <p id="about-version"></p>
+        <p><a id="source-link" href="https://github.com/RaoulusHPC/drone-scan" rel="noopener noreferrer">Quellcode ansehen</a></p>
+      </footer>
+    </main>
+
+    <noscript>Für die Verarbeitung wird JavaScript benötigt. Abhilfe: JavaScript im Browser aktivieren.</noscript>
+    <script type="module" src="./src/process.ts"></script>
+  </body>
+</html>

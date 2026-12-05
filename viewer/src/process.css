@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Processing page (KAN-53): steps, remaining time and the result, on top of upload.css/scans.css. */
+.scan-name {
+  margin: -0.5rem 0 1rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+#job-progress {
+  width: 100%;
+  height: 1.1rem;
+  accent-color: var(--accent);
+}
+
+#job-status,
+#job-remaining {
+  margin: 0.4rem 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+#job-offline {
+  margin: 0.4rem 0 0;
+  color: var(--red);
+}
+
+#job-remaining {
+  color: var(--muted);
+}
+
+#step-list {
+  margin: 1rem 0 0;
+  padding-left: 1.4rem;
+}
+
+#step-list li {
+  min-height: 2rem;
+}
+
+#step-list li > span:first-child {
+  margin-right: 0.5rem;
+}
+
+.process-page .warnings {
+  margin: 0.8rem 0 0;
+  padding: 0.5rem 0.9rem 0.5rem 1.8rem;
+  border-left: 4px solid var(--accent);
+  border-radius: 0.5rem;
+  background: rgb(255 255 255 / 5%);
+}
+
+.process-page #quality {
+  position: static; /* the viewer's ampel floats over the scene; here it is part of the page */
+  max-width: none;
+  margin-top: 1rem;
+}
+
+#result-panel {
+  margin-top: 1rem;
+  padding: 0.6rem 0.9rem;
+  border-left: 4px solid var(--green);
+  background: rgb(255 255 255 / 5%);
+  border-radius: 0.5rem;
+}
+
+#result-panel:not([data-action="walkthrough"]) {
+  border-left-color: var(--red);
+  background: rgb(229 72 77 / 12%);
+}
+
+#result-panel p,
+#result-panel ul {
+  margin: 0.2rem 0;
+}
+
+#process-error {
+  margin-top: 1rem;
+  padding: 0.6rem 0.9rem;
+  border-left: 4px solid var(--red);
+  background: rgb(229 72 77 / 12%);
+  border-radius: 0.5rem;
+}

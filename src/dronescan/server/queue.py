@@ -40,6 +40,7 @@ from dronescan.capture.scan import SCAN_FILE, scan_lock
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, ServerSettings, load_settings
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
+from dronescan.server.eta import estimate_stages, remaining_s
 from dronescan.server.procs import process_start_ticks, stop_stage_group
 from dronescan.server.scans import move_to_trash
 from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStatus, new_job_id
@@ -265,7 +266,7 @@ class JobQueue:
         while job.stages_done < len(job.stages):
             index = job.stages_done
             stage = job.current_stage = job.stages[index]
-            self._stage_event(job, index, None, "running")
+            self._stage_event(job, index, None, "running", remaining_s(self._estimates(job), index))
             code, manifest, skipped = self._run_stage(job, stage, scan_dir, log_path)
             with self._lock:
                 stopping, cancelled = self._stopping, job.id in self._cancelled
@@ -351,6 +352,19 @@ class JobQueue:
 
         threading.Thread(target=kill_late, name="stage-kill", daemon=True).start()
 
+    def _estimates(self, job: Job) -> list[float | None]:
+        """Seconds per stage of ``job`` (KAN-53); start values from the job's profile."""
+        models = self.settings.eta
+        if job.profile is not None:
+            with contextlib.suppress(ProfileError, ValueError):
+                models = load_settings(job.profile).server.eta
+        try:
+            return estimate_stages(
+                self.workspace, job.scan_id, job.stages, job.profile or "", models
+            )
+        except OSError:  # workspace not readable: progress without a remaining time
+            return [None] * len(job.stages)
+
     def _retry_profile(self, job: Job) -> str | None:
         if job.oom_retried:
             return None
@@ -390,7 +404,12 @@ class JobQueue:
         self._finish(job, "interrupted", catalog.cause(code), code, catalog.hints(code))
 
     def _stage_event(
-        self, job: Job, index: int, manifest: Manifest | None, status: StageStatus | None
+        self,
+        job: Job,
+        index: int,
+        manifest: Manifest | None,
+        status: StageStatus | None,
+        remaining: float | None = None,
     ) -> None:
         """Save ``job`` with a stage event; ``status`` None: the manifest's status."""
         event = JobEvent(
@@ -402,6 +421,7 @@ class JobQueue:
             stage_index=index,
             stage_count=len(job.stages),
             percent=job.progress,
+            remaining_s=remaining,
         )
         if manifest is not None:
             event.warnings, event.hints = list(manifest.warnings), list(manifest.hints)
