@@ -683,7 +683,9 @@ def eta_trace(
         measured = result.stages.get(trace.stage)
         if measured is None or measured.seconds is None:
             return None
-        stages.append(trace.model_copy(update={"seconds": measured.seconds}))
+        wait = measured.lock_wait_s or 0.0  # samples count from the start of the computation
+        samples = [s.model_copy(update={"t": max(0.0, s.t - wait)}) for s in trace.samples]
+        stages.append(trace.model_copy(update={"seconds": measured.seconds, "samples": samples}))
     if result.iterations is None:
         return None
     return EtaTrace(

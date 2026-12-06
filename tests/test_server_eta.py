@@ -390,3 +390,23 @@ def test_golden_trace_kurz_mp4_on_the_gtx_1060_within_25_percent() -> None:
     assert trace.profile == "low_vram_6gb" and trace.gpu and "1060" in trace.gpu
     assert [s.stage for s in trace.stages] == list(PIPELINE)
     assert max_deviation(replay(trace, load_settings("low_vram_6gb"))) <= 0.25
+
+
+def test_tracker_does_not_burst_after_the_countdown_ran_out() -> None:
+    """Given the last sent value has been counted down to 0 (review KAN-93), Then a new value
+    under a minute is not sent every poll, but a longer one or after 60 s is."""
+    tracker = StageTracker.for_stage([100.0], 0, LINEAR, SERVER, 0.0)
+    tracker.sent(10.0, 0.0)
+    assert not tracker.due(5.0, 20.0)
+    assert tracker.due(300.0, 20.0)
+    assert tracker.due(5.0, 61.0)
+
+
+def test_restart_counts_the_stage_from_its_real_start() -> None:
+    """Given a stage that waited 600 s for the GPU lock (review KAN-93), When it restarts,
+    Then the elapsed time and the next event count from the real start."""
+    tracker = StageTracker.for_stage([1000.0], 0, LINEAR, SERVER, 0.0)
+    tracker.sent(1000.0, 0.0)
+    tracker.restart(600.0)
+    assert tracker.remaining(progress(50), 1100.0) == pytest.approx(500, rel=0.01)
+    assert tracker.due(500.0, 600.5)

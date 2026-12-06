@@ -9,7 +9,8 @@ exists. ``"snapshot": true`` copies ``scan.yaml`` to ``<stage>.scan-start``/``.s
 the start and end of the stage (the flight list the job saw). Every run appends
 ``<stage> <profile> <force>`` to ``<scan_dir>/calls.log``; a second stage process running at
 the same time is recorded in ``<scan_dir>/../overlap.log``. ``"progress": [phase, done, total]``
-writes the progress file ``<stage>/progress/progress.json`` at the start (KAN-93).
+writes the progress file ``<stage>/progress/progress.json`` at the start (KAN-93);
+``"started_after": s`` writes the GPU-lock marker ``<stage>/progress/started`` after s seconds.
 """
 
 from __future__ import annotations
@@ -48,6 +49,11 @@ def main() -> int:
         progress = scan_dir / stage / "progress" / "progress.json"
         progress.parent.mkdir(parents=True, exist_ok=True)
         progress.write_text(json.dumps({"phase": phase, "done": done, "total": total}))
+    if "started_after" in spec:
+        time.sleep(float(spec["started_after"]))
+        marker = scan_dir / stage / "progress" / "started"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
     if spec.get("snapshot"):
         (scan_dir / f"{stage}.scan-start").write_bytes((scan_dir / "scan.yaml").read_bytes())
     code = int(spec.get("exit_by_profile", {}).get(profile, spec.get("exit", 0)))

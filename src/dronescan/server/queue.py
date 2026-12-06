@@ -36,7 +36,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Literal
 
@@ -46,7 +46,7 @@ from dronescan.capture.scan import SCAN_FILE, scan_lock
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, ServerSettings, Settings, load_settings
 from dronescan.common.gpu import gpu_name
-from dronescan.common.progress import progress_file, read_progress
+from dronescan.common.progress import progress_file, read_progress, started_marker
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
 from dronescan.server.eta import StageTracker, estimate_stages
 from dronescan.server.procs import process_start_ticks, stop_stage_group
@@ -424,7 +424,9 @@ class JobQueue:
         manifest_path = scan_dir / stage / MANIFEST_NAME
         before = load_manifest(manifest_path)
         progress = progress_file(scan_dir / stage)
-        progress.unlink(missing_ok=True)  # left over from an interrupted run
+        with contextlib.suppress(OSError):  # left over from an interrupted run
+            for old in (progress, started_marker(scan_dir / stage)):
+                old.unlink(missing_ok=True)
         command = self.command(stage, scan_dir, job.profile, job.force)
         with log_path.open("ab") as output:
             proc = subprocess.Popen(
@@ -448,7 +450,8 @@ class JobQueue:
                     self._running = None
                 job.stage_pgid = job.stage_started = None
                 with contextlib.suppress(OSError):
-                    progress.unlink(missing_ok=True)
+                    for done in (progress, started_marker(scan_dir / stage)):
+                        done.unlink(missing_ok=True)
         manifest = load_manifest(manifest_path)
         skipped = (
             code == 0
@@ -469,21 +472,31 @@ class JobQueue:
     ) -> int:
         """Wait for the stage; meanwhile send updated remaining times from its progress file.
 
-        Runs without ``self._lock``: reading the file must not block cancel or uploads.
+        Runs without ``self._lock``: reading the file must not block cancel or uploads. Only
+        ``proc.wait`` ends the loop: a failing update must not lose track of the stage process.
         """
+        marker = started_marker(progress.parent.parent)
+        waiting = True  # a GPU stage may wait for the GPU lock first (marker ends that)
         while True:
             try:
                 return proc.wait(self.settings.progress_poll_s)
             except subprocess.TimeoutExpired:
                 pass
-            state = read_progress(progress)
-            now = time.monotonic()
-            remaining = tracker.remaining(state, now)
-            if tracker.due(remaining, now):
-                tracker.sent(remaining, now)
-                fraction = tracker.fraction(state)
-                percent = None if fraction is None else round(100 * fraction, 1)
-                self._stage_event(job, index, None, "running", remaining, percent, started)
+            try:
+                state = read_progress(progress)
+                now = time.monotonic()
+                if waiting and marker.exists():
+                    since = max(0.0, time.time() - marker.stat().st_mtime)
+                    waiting, started = False, datetime.now(UTC) - timedelta(seconds=since)
+                    tracker.restart(now - since)
+                remaining = tracker.remaining(state, now)
+                if tracker.due(remaining, now):
+                    tracker.sent(remaining, now)
+                    fraction = tracker.fraction(state)
+                    percent = None if fraction is None else round(100 * fraction, 1)
+                    self._stage_event(job, index, None, "running", remaining, percent, started)
+            except Exception as exc:  # only the type: messages may contain paths
+                log.warning("progress_update_failed", job_id=job.id, error_type=type(exc).__name__)
 
     def _signal(self, proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
         """Send ``sig`` to the stage's process group; escalate to SIGKILL after the grace time."""

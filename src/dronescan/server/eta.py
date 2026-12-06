@@ -137,7 +137,8 @@ def _ratios(
         manifest = load_manifest(scan_dir / stage / MANIFEST_NAME)
         if manifest is None or manifest.status != "ok" or manifest.profile != settings.profile:
             continue
-        run_gpu = manifest.metrics.get("gpu")
+        # recon manifests before KAN-93 name the GPU only as "device" (same torch name)
+        run_gpu = manifest.metrics.get("gpu", manifest.metrics.get("device"))
         if stage in GPU_STAGES and not same_gpu(gpu, run_gpu if isinstance(run_gpu, str) else None):
             continue
         values = _run_features(scan_dir, manifest, settings)
@@ -272,8 +273,12 @@ class StageTracker:
         if remaining is None or last is None:
             return False
         expected = last - (now - at)
-        if expected <= 0:
-            return True  # the countdown ran out: the page needs a new value
+        if expected <= 0:  # the countdown ran out: the page needs a new value, but no burst
+            # of events in the last minute
+            return (
+                remaining >= self.settings.progress_event_s
+                or now - at >= self.settings.progress_event_s
+            )
         change = abs(remaining - expected) / expected
         if change > self.settings.progress_event_change:
             return True
@@ -281,6 +286,11 @@ class StageTracker:
 
     def sent(self, remaining: float | None, now: float) -> None:
         self._sent = (remaining, now)
+
+    def restart(self, now: float) -> None:
+        """The stage starts computing only now (it waited for the GPU lock): count from here
+        and send the next value at once."""
+        self.started, self._sent = now, None
 
     @property
     def last_sent(self) -> tuple[float | None, float] | None:

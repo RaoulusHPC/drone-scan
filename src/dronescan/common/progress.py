@@ -19,6 +19,9 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, 
 
 PROGRESS_DIR = "progress"  # own directory: the worker container mounts only this one
 PROGRESS_NAME = "progress.json"
+STARTED_NAME = "started"
+"""Empty marker next to the progress file, written by the stage runner once a GPU stage got the
+GPU lock after waiting for it: its modification time is when the stage really started."""
 
 
 class StageProgress(BaseModel):
@@ -37,6 +40,20 @@ class StageProgress(BaseModel):
 
 def progress_file(stage_dir: Path) -> Path:
     return stage_dir / PROGRESS_DIR / PROGRESS_NAME
+
+
+def started_marker(stage_dir: Path) -> Path:
+    return stage_dir / PROGRESS_DIR / STARTED_NAME
+
+
+def mark_started(stage_dir: Path) -> None:
+    """Best effort, like the progress file."""
+    path = started_marker(stage_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    except OSError:
+        return
 
 
 def write_progress(path: Path, phase: str, done: int, total: int) -> None:

@@ -34,7 +34,7 @@ from dronescan.common.config import Settings, load_settings
 from dronescan.server import is_loopback
 from dronescan.server.api import create_app
 from dronescan.server.procs import process_start_ticks
-from dronescan.server.queue import JobQueue, JobStateError, stage_command
+from dronescan.server.queue import PIPELINE, JobQueue, JobStateError, stage_command
 from dronescan.server.store import FINAL, Job, JobEvent, JobStore
 from tests.test_ingest import needs_ffmpeg, panning, require_ffmpeg, write_video  # noqa: F401
 
@@ -1063,6 +1063,87 @@ def test_running_stage_sends_a_new_remaining_time_from_its_progress(
     assert update.stage_status == "running" and update.stage_percent == 50.0
     assert update.stage_started is not None and update.remaining_s is not None
     assert not (workspace / scan_id / "recon" / "progress" / "progress.json").exists()
+
+
+def recon_events(
+    workspace: Path, job_id: str, until: Callable[[list[JobEvent]], bool]
+) -> list[JobEvent]:
+    """``running`` events of recon, polled from the store until ``until`` holds."""
+    store = JobStore(workspace / "jobs.sqlite3")
+    deadline = time.monotonic() + TIMEOUT_S
+    while time.monotonic() < deadline:
+        events = [
+            e
+            for e in store.events_after(job_id, 0)
+            if e.stage == "recon" and e.stage_status == "running"
+        ]
+        if until(events):
+            return events
+        time.sleep(0.05)
+    raise AssertionError("expected recon events did not arrive")
+
+
+def test_stage_that_waited_for_the_gpu_lock_counts_from_its_real_start(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given a recon stage that waits 0.5 s for the GPU lock (review KAN-93: the wait is no
+    runtime), When the stage runner marks the real start
+    Then a new running event names the later start, so "läuft seit" and the extrapolation
+    count from there."""
+    client = make_client(server_settings(progress_poll_s=0.05))
+    fake = {"recon": {"sleep": 30, "started_after": 0.5}}
+    job_id = submit(client, new_scan(client, workspace, fake))["id"]
+
+    events = recon_events(workspace, job_id, lambda e: len(e) >= 2)
+    (workspace / job_id_scan(client, job_id) / "release").touch()
+    wait_for(client, job_id)
+
+    first, restarted = events[0].stage_started, events[1].stage_started
+    assert first is not None and restarted is not None
+    assert (restarted - first).total_seconds() >= 0.4
+
+
+def job_id_scan(client: TestClient, job_id: str) -> str:
+    scan_id: str = client.get(f"/api/jobs/{job_id}").json()["scan_id"]
+    return scan_id
+
+
+def test_failing_progress_update_does_not_lose_the_stage(
+    make_client: Callable[..., TestClient], workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given reading the progress fails while recon runs (review KAN-93)
+    When the stage ends
+    Then the queue still waits for it and the job succeeds (no orphaned stage process)."""
+
+    def broken(_path: Path) -> None:
+        raise RuntimeError("kaputt")
+
+    monkeypatch.setattr("dronescan.server.queue.read_progress", broken)
+    client = make_client(server_settings(progress_poll_s=0.02))
+    scan_id = new_scan(client, workspace, {"recon": {"sleep": 0.5}})
+    job_id = submit(client, scan_id)["id"]
+
+    job = wait_for(client, job_id)
+
+    assert job["status"] == "succeeded"
+    assert [c.split()[0] for c in calls(workspace, scan_id)] == list(PIPELINE)
+
+
+def test_cancel_while_the_queue_polls_progress(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given a recon stage with a progress file that the queue polls (PM condition 2: no lock
+    while reading), When the job is cancelled, Then it ends cancelled promptly."""
+    client = make_client(server_settings(progress_poll_s=0.02))
+    scan_id = new_scan(client, workspace, {"recon": {"sleep": 30, "progress": ["train", 5, 10]}})
+    job_id = submit(client, scan_id)["id"]
+    recon_events(workspace, job_id, lambda e: any(x.stage_percent is not None for x in e))
+
+    started = time.monotonic()
+    assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 200
+    job = wait_for(client, job_id)
+
+    assert job["status"] == "cancelled" and time.monotonic() - started < 10
 
 
 def test_quality_failure_keeps_exit_code_and_catalog_hints(
