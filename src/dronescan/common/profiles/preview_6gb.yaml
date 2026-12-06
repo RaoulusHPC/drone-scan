@@ -1,0 +1,9 @@
+# Quick preview (KAN-100, ADR-0015): every value of low_vram_6gb, so the same VRAM budget
+# (RTX 2060, 6 GiB), but half the training iterations. Shows early whether a recording is
+# usable (coverage, holes); a later run with the full profile reuses ingest and sfm.
+extends: low_vram_6gb
+preview: true
+splat:
+  # KAN-27 bench (RTX 2070 SUPER): 7 500 it. cost ~1.5 dB PSNR vs. 15 000 at 29-41 % of the
+  # training time (10 000: ~0.5 dB at 43-58 %); below 7 500 the loss grows quickly (5 000: 1.9-3 dB).
+  max_iterations: 7500

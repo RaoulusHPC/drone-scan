@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -354,3 +355,83 @@ def test_splat_retry_must_be_smaller(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ValidationError, match="oom_retry"):
         load_settings("low_vram_6gb")
+
+
+# --- profile inheritance and the preview profile (KAN-100, ADR-0015) ----------------------
+def test_preview_profile_differs_from_low_vram_only_in_iterations() -> None:
+    """Given the shipped preview profile,
+    When it is loaded next to low_vram_6gb,
+    Then it is marked as preview, trains fewer iterations and keeps every other value,
+    so its VRAM budget is the one of low_vram_6gb (ADR-0015).
+    """
+    preview = load_settings("preview_6gb")
+    full = load_settings("low_vram_6gb")
+
+    assert preview.preview is True
+    assert full.preview is False
+    assert preview.splat.max_iterations < full.splat.max_iterations
+    assert preview.vram_limit_gb == full.vram_limit_gb
+    ignore: dict[str, Any] = {"profile": True, "preview": True, "splat": {"max_iterations"}}
+    assert preview.model_dump(exclude=ignore) == full.model_dump(exclude=ignore)
+
+
+def test_shipped_profiles_name_the_preview_profile() -> None:
+    """Given the shipped profiles,
+    When the server looks up its preview profile,
+    Then every profile names one that exists and is marked as preview.
+    """
+    for name in available_profiles():
+        preview = load_settings(name).server.preview_profile
+        assert preview is not None and preview in available_profiles()
+        assert load_settings(preview).preview is True
+
+
+def test_extends_merges_nested_sections(tmp_path: Path) -> None:
+    """Given a profile that extends another one and overrides a single nested value,
+    When it is loaded,
+    Then the value is overridden and its sibling values come from the base profile.
+    """
+    write_profile(tmp_path, "base", VALID_PROFILE)
+    write_profile(tmp_path, "child", "extends: base\nsplat:\n  max_iterations: 500\n")
+
+    settings = load_settings("child", profiles_dir=tmp_path)
+
+    assert settings.profile == "child"
+    assert settings.splat.max_iterations == 500
+    assert settings.splat.max_gaussians == 10000
+    assert settings.vram_limit_gb == pytest.approx(3.0)
+
+
+def test_extends_with_environment_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Given an extending profile and an environment override,
+    When it is loaded,
+    Then the environment still wins over both profile files.
+    """
+    write_profile(tmp_path, "base", VALID_PROFILE)
+    write_profile(tmp_path, "child", "extends: base\nsplat:\n  max_iterations: 500\n")
+    monkeypatch.setenv("DRONESCAN_SPLAT__MAX_ITERATIONS", "700")
+
+    assert load_settings("child", profiles_dir=tmp_path).splat.max_iterations == 700
+
+
+def test_extends_unknown_base_is_explained(tmp_path: Path) -> None:
+    """Given a profile that extends a missing profile,
+    When it is loaded,
+    Then a ProfileError names the missing base and a remedy.
+    """
+    write_profile(tmp_path, "child", "extends: nowhere\n")
+
+    with pytest.raises(ProfileError, match=r"(?s)nowhere.*Abhilfe"):
+        load_settings("child", profiles_dir=tmp_path)
+
+
+def test_extends_cycle_is_rejected(tmp_path: Path) -> None:
+    """Given two profiles that extend each other,
+    When one is loaded,
+    Then a ProfileError reports the cycle instead of recursing forever.
+    """
+    write_profile(tmp_path, "a", "extends: b\n")
+    write_profile(tmp_path, "b", "extends: a\n")
+
+    with pytest.raises(ProfileError, match="Zyklus"):
+        load_settings("a", profiles_dir=tmp_path)
