@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Pointer gestures for the walk mode (KAN-43): one finger (or mouse drag) = look around,
-// two fingers = move. Dragging two fingers up moves forward, sideways strafes, spreading
-// them (pinch) moves forward as well. Pure logic, the DOM wiring lives in controls.ts.
+// two fingers = move. Two fingers drag the room like in the orbit (KAN-94): dragging down
+// pulls the room closer (walk forward), dragging left walks right; spreading them moves
+// forward as well. Pure logic, the DOM wiring lives in controls.ts.
 
 export interface PointerSample {
   readonly id: number;
@@ -70,8 +71,9 @@ export class GestureTracker {
     return {
       lookX: 0,
       lookY: 0,
-      forward: -(afterMid.y - beforeMid.y) + (afterDist - beforeDist),
-      strafe: afterMid.x - beforeMid.x,
+      // the walker moves against the fingers, so the room follows them
+      forward: afterMid.y - beforeMid.y + (afterDist - beforeDist),
+      strafe: beforeMid.x - afterMid.x,
     };
   }
 }
