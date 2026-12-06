@@ -38,6 +38,8 @@ export function orbitRotateSpeed(width: number, height: number): number {
  * OrbitControls `dampingFactor` for a frame of `dt` seconds. OrbitControls releases this share
  * of the remaining momentum per frame, so a fixed factor makes the glide last a fixed number of
  * *frames*: seconds at few fps. Scaled to the frame time it lasts as long as at 60 fps.
+ * (OrbitControls also updates on pointer moves with the last factor; that only spreads the
+ * same turn differently over the frames.)
  */
 export function orbitDamping(dt: number): number {
   return 1 - (1 - ORBIT_DAMPING) ** (Math.max(dt, 0) * ORBIT_DAMPING_FPS);

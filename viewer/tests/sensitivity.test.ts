@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   InputSmoother,
   MOUSE_DRAG_DISTANCE,
-  lookRadiansPerPixel,
   ORBIT_DAMPING,
+  lookRadiansPerPixel,
   moveUnitsPerPixel,
   orbitDamping,
   orbitRotateSpeed,
@@ -124,7 +124,7 @@ describe("orbit glide", () => {
     /** Given 5, 30 and 120 fps, When the same time passes, Then the glide has come equally far. */
     expect(glided(5, 1)).toBeCloseTo(glided(60, 1), 9);
     expect(glided(30, 1)).toBeCloseTo(glided(120, 1), 9);
-    expect(glided(5, 2)).toBeGreaterThan(0.99); // over after about 2 s even on a slow device
+    expect(glided(2, 2)).toBeGreaterThan(0.99); // over after about 2 s even at 2 fps
   });
 
   it("does not glide in a frame without time", () => {

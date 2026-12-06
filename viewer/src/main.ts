@@ -26,8 +26,6 @@ registerServiceWorker(window, import.meta.env.PROD); // installable PWA (KAN-54)
 /** Upper bound of splat centres used for the floor map (stride sampling above). */
 const FLOOR_SAMPLES = 300_000;
 const FOV_DEGREES = 65;
-/** Longest frame time used for movement, in s (no jumps after a stalled tab). */
-const MAX_FRAME_SECONDS = 0.1;
 /** Camera counts as moving above this step (share of the room height) or turn (as OrbitControls). */
 const MOVE_EPSILON = 1e-4;
 const TURN_EPSILON = 1e-6;
@@ -218,7 +216,7 @@ function start(): void {
   const clock = new THREE.Clock();
   renderer.setAnimationLoop((time) => {
     const dt = clock.getDelta();
-    controls.update(Math.min(dt, MAX_FRAME_SECONDS));
+    controls.update(dt);
     if (bench) runBench(time);
     // adaptive resolution: only while the camera moves (KAN-87)
     if (adaptive) {

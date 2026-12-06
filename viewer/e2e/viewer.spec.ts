@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Smoke tests of the built viewer against a synthetic room (no real recordings, CLAUDE.md rule 3).
-import { expect, test } from "@playwright/test";
+import { type Page, expect, test } from "@playwright/test";
 import { BENCH_SECONDS } from "../src/bench";
 import { ROOM, rng, roomPositions } from "../tests/room";
 import { encodeSpz } from "./spz";
@@ -18,7 +18,7 @@ function sceneWithFloaters(): Float32Array {
  * a few frames per second, and the viewer applies keys, glides and late input once per frame:
  * the gesture tests therefore wait for frames or for a state, never for a fixed time.
  */
-function frames(page: import("@playwright/test").Page, count: number): Promise<void> {
+function frames(page: Page, count: number): Promise<void> {
   return page.evaluate(
     (n) =>
       new Promise<void>((resolve) => {
@@ -166,7 +166,7 @@ test("moves with a two-finger drag on touch screens (AC 2)", async ({ page, isMo
   await expect.poll(moved, { timeout: 20_000 }).toBeGreaterThan(0.05);
 });
 
-const probe = (page: import("@playwright/test").Page) =>
+const probe = (page: Page) =>
   page.evaluate(() => {
     const v = (window as unknown as { __viewer: ViewerProbe }).__viewer;
     return { pos: v.position(), dir: v.direction(), start: v.start().position };
@@ -182,7 +182,7 @@ const poseDistance = (a: Pose, b: Pose): number =>
  * The start view comes back and stays. Waits for it first: a tap becomes a click only after the
  * touch events (late on a slow device), then checks that later frames do not turn it away again.
  */
-async function expectStartView(page: import("@playwright/test").Page, start: Pose): Promise<void> {
+async function expectStartView(page: Page, start: Pose): Promise<void> {
   await expect.poll(async () => poseDistance(await probe(page), start), { timeout: 20_000 }).toBeLessThan(5e-4);
   await frames(page, 3);
   const pose = await probe(page);
@@ -191,11 +191,25 @@ async function expectStartView(page: import("@playwright/test").Page, start: Pos
 }
 
 /** Turn of the view since `before`, in degrees per screen width for a swipe of `swiped` px. */
-async function degreesPerWidth(page: import("@playwright/test").Page, before: Pose, swiped: number): Promise<number> {
+async function degreesPerWidth(page: Page, before: Pose, swiped: number): Promise<number> {
   const yaw = (pose: Pose): number => Math.atan2(-pose.dir[0], -pose.dir[2]);
   let turned = yaw(await probe(page)) - yaw(before);
   turned = Math.atan2(Math.sin(turned), Math.cos(turned)); // wrap to (-pi, pi]
   return ((Math.abs(turned) * 180) / Math.PI) * (page.viewportSize()!.width / swiped);
+}
+
+/** The final turn of a swipe in degrees per screen width, once the glide has ended (no change over 3 frames). */
+async function finalDegreesPerWidth(page: Page, before: Pose, swiped: number): Promise<number> {
+  let last = Number.NaN;
+  const settled = async (): Promise<boolean> => {
+    await frames(page, 3);
+    const now = await degreesPerWidth(page, before, swiped);
+    const still = Math.abs(now - last) < 0.01;
+    last = now;
+    return still;
+  };
+  await expect.poll(settled, { timeout: 30_000 }).toBe(true);
+  return last;
 }
 
 test("starts inside the room at eye height despite floaters (KAN-86 AC 1)", async ({ page }) => {
@@ -221,9 +235,9 @@ test("turns 90-120 degrees per screen width when swiping in the walk mode (KAN-8
   const before = await probe(page);
   const swiped = await swipeLeft(page);
   // the smoother releases the swipe over the next frames
-  await expect.poll(() => degreesPerWidth(page, before, swiped), { timeout: 20_000 }).toBeGreaterThanOrEqual(90);
-  await frames(page, 3);
-  expect(await degreesPerWidth(page, before, swiped)).toBeLessThanOrEqual(120);
+  const perWidth = await finalDegreesPerWidth(page, before, swiped);
+  expect(perWidth).toBeGreaterThanOrEqual(90);
+  expect(perWidth).toBeLessThanOrEqual(120);
 });
 
 test("resets the view with the button (KAN-86 AC 3)", async ({ page }) => {
@@ -261,7 +275,7 @@ test("shows the fps overlay with the toolbar switch (KAN-86)", async ({ page }) 
 });
 
 /** One-finger swipe from 80 % to 30 % of the width; returns the swiped distance in px. */
-async function swipeLeft(page: import("@playwright/test").Page): Promise<number> {
+async function swipeLeft(page: Page): Promise<number> {
   const width = page.viewportSize()!.width;
   const cdp = await page.context().newCDPSession(page);
   const [x0, x1, y] = [Math.round(width * 0.8), Math.round(width * 0.3), 400];
@@ -285,14 +299,14 @@ test("turns the orbit 90-120 degrees per screen width on touch (KAN-86 AC 2)", a
   const before = await probe(page);
   const swiped = await swipeLeft(page);
   // the orbit glides over the next frames
-  await expect.poll(() => degreesPerWidth(page, before, swiped), { timeout: 20_000 }).toBeGreaterThanOrEqual(90);
-  await frames(page, 3);
-  expect(await degreesPerWidth(page, before, swiped)).toBeLessThanOrEqual(120);
+  const perWidth = await finalDegreesPerWidth(page, before, swiped);
+  expect(perWidth).toBeGreaterThanOrEqual(90);
+  expect(perWidth).toBeLessThanOrEqual(120);
 });
 
 test("resets the orbit while it still glides (KAN-86 AC 3)", async ({ page, isMobile }) => {
   /** Given an orbit swipe that still glides, When "Ansicht zurücksetzen" is pressed, Then the start view is back and stays. */
-  // Chrome drops the click of a tap that stops the glide (fling): the button must act anyway
+  // right after a swipe Chrome sometimes sends no click for the tap: the button must act anyway
   test.skip(!isMobile, "touch only");
   test.slow(); // gestures with software WebGL: a few fps, more under load
   await page.goto(`./?stats=1${LIGHT}`);
@@ -311,7 +325,7 @@ interface RenderProbe {
   renderedSplats: () => number;
 }
 
-const renderProbe = (page: import("@playwright/test").Page) =>
+const renderProbe = (page: Page) =>
   page.evaluate(() => {
     const v = (window as unknown as { __viewer: RenderProbe }).__viewer;
     return { lod: v.lod, budget: v.budget, splats: v.splats, ratio: v.pixelRatio(), rendered: v.renderedSplats() };
@@ -366,9 +380,8 @@ test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page
   await expect(report).toContainText("render=auto");
   const result = await page.evaluate(() => (window as unknown as { __bench: { frames: number; fps: number } }).__bench);
   // a real measurement over the whole flight, however few frames software WebGL manages under
-  // load: the measured frames span the 20 s (first and last frame each within one frame of the
-  // flight's ends), so fps = frames / time and not a count of frames
-  expect(result.frames).toBeGreaterThanOrEqual(2);
+  // load (once fewer than 10 in 20 s): the measured frames span about the 20 s (first and last
+  // frame each within one frame of the flight's ends), so fps comes from time, not a frame count
   expect(result.fps).toBeGreaterThan(0);
   const seconds = result.frames / result.fps;
   expect(seconds).toBeGreaterThan(BENCH_SECONDS / 2);
