@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Smoke tests of the built viewer against a synthetic room (no real recordings, CLAUDE.md rule 3).
 import { expect, test } from "@playwright/test";
+import { BENCH_SECONDS } from "../src/bench";
 import { ROOM, rng, roomPositions } from "../tests/room";
 import { encodeSpz } from "./spz";
 
@@ -364,8 +365,14 @@ test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page
   await expect(report).toContainText(/Messfahrt \(20 s\): fps [\d.,]+ · min [\d.,–]+ · p95 [\d.]+ ms/);
   await expect(report).toContainText("render=auto");
   const result = await page.evaluate(() => (window as unknown as { __bench: { frames: number; fps: number } }).__bench);
-  expect(result.frames).toBeGreaterThan(10);
+  // a real measurement over the whole flight, however few frames software WebGL manages under
+  // load: the measured frames span the 20 s (first and last frame each within one frame of the
+  // flight's ends), so fps = frames / time and not a count of frames
+  expect(result.frames).toBeGreaterThanOrEqual(2);
   expect(result.fps).toBeGreaterThan(0);
+  const seconds = result.frames / result.fps;
+  expect(seconds).toBeGreaterThan(BENCH_SECONDS / 2);
+  expect(seconds).toBeLessThan(BENCH_SECONDS * 1.5);
   // controls are unlocked again: the start view is back
   const { pos, start } = await probe(page);
   expect(pos[0]).toBeCloseTo(start.x, 3);
