@@ -401,6 +401,18 @@ codes:
     cause: Für diese Stufe liegt (noch) kein Ergebnis vor.
     hints:
       - "Abhilfe: zuerst einen Job mit dieser Stufe starten und abwarten, bis er fertig ist."
+  - id: server.model_not_found
+    exit_code: 10
+    scope: server
+    cause: Für diesen Scan gibt es (noch) kein fertig berechnetes Modell oder diese Version nicht mehr.
+    hints:
+      - "Abhilfe: in „Alle Scans“ die Begehung neu öffnen oder den Scan verarbeiten und abwarten, bis er fertig ist."
+  - id: server.publish_failed
+    exit_code: 1
+    scope: server
+    cause: Das neue Modell wurde berechnet, konnte aber nicht für die Begehung bereitgestellt werden. Der vorige Stand bleibt begehbar.
+    hints:
+      - "Abhilfe: freien Speicherplatz und Schreibrechte im Workspace prüfen, dann die Verarbeitung erneut starten (die Stufen werden aus dem Cache übersprungen)."
   - id: server.job_conflict
     exit_code: 1
     scope: server

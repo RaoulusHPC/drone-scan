@@ -56,6 +56,8 @@ describe("URL parameters", () => {
       mode: "orbit",
       stats: false,
       foreignUrl: false,
+      asOf: null,
+      state: "",
     });
   });
 

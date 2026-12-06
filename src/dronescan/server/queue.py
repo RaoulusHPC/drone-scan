@@ -47,6 +47,7 @@ from dronescan.common.config import ProfileError, ServerSettings, load_settings
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
 from dronescan.server.eta import estimate_stages, remaining_s
 from dronescan.server.procs import process_start_ticks, stop_stage_group
+from dronescan.server.published import publish
 from dronescan.server.scans import move_to_trash, remove_flight
 from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStatus, new_job_id
 from dronescan.server.uploads import PartialUpload, add_pending, pending_uploads
@@ -396,6 +397,12 @@ class JobQueue:
                 job.warnings.extend(manifest.warnings)
             self._stage_event(job, index, manifest, "skipped" if skipped else "ok")
         job.current_stage = None
+        try:
+            publish(scan_dir)  # switch the walkthrough to the new model only now (KAN-91)
+        except OSError:
+            failed = "server.publish_failed"
+            self._finish(job, "failed", catalog.cause(failed), failed, catalog.hints(failed))
+            return
         self._finish(job, "succeeded")
 
     def _run_stage(

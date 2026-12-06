@@ -67,6 +67,36 @@ test("lists the scans with name, date, status, size and notes (AC 1)", async ({ 
   await expect(page.locator("#scans-total")).toHaveText("2 Scans · 2,24 GB belegt");
 });
 
+test("offers the last model while the scan is recomputed (KAN-91 AC 1, 3)", async ({ page }) => {
+  /** Given a running scan with a published model, a ready one and a running one without a model,
+   *  When the overview opens, Then the first offers "Letzten Stand öffnen" with its date and a note,
+   *  the ready one opens its published version and the last one offers no walkthrough. */
+  const model = { version: "v20261204T204000000000Z-0123abcd", finished: "2026-12-04T20:40:00Z" };
+  await serve(page, [
+    { id: "haus", name: "Haus", created: "2026-12-04T09:00:00Z", flights: 2, notes: "", status: "running", size_bytes: 9_000_000, model },
+    { id: "buero", name: "Büro", created: "2026-12-03T09:00:00Z", flights: 1, notes: "", status: "ready", size_bytes: 9_000_000, model },
+    { id: "neu", name: "Neu", created: "2026-12-02T09:00:00Z", flights: 1, notes: "", status: "running", size_bytes: 9_000_000, model: null },
+  ]);
+  await page.goto("./scans.html");
+
+  const house = page.locator('li[data-scan="haus"]');
+  await expect(house.locator(".badge")).toHaveText("Wird verarbeitet");
+  await expect(house.locator(".model-note")).toHaveText(/^Stand vom .*2026, \d\d:\d\d · Ein neues Modell wird berechnet\.$/);
+  const last = house.getByRole("link", { name: "Letzten Stand öffnen" });
+  await expect(last).toHaveAttribute("href", /scene=%2Fapi%2Fscans%2Fhaus%2Fmodel%2Fv20261204T204000000000Z-0123abcd%2Fscene.spz/);
+  await expect(last).toHaveAttribute("href", /asof=2026-12-04T20%3A40%3A00Z&state=running/);
+  await expect(house.getByRole("link", { name: "Fortschritt ansehen" })).toBeVisible();
+
+  const office = page.locator('li[data-scan="buero"]');
+  await expect(office.getByRole("link", { name: "Begehung öffnen" })).toHaveAttribute("href", /%2Fmodel%2Fv20261204T204000000000Z-0123abcd%2Fscene.spz&quality=[^&]*quality.json$/);
+  await expect(office.locator(".model-note")).toBeHidden();
+  await expect(office.getByRole("link", { name: "Letzten Stand öffnen" })).toHaveCount(0);
+
+  const fresh = page.locator('li[data-scan="neu"]');
+  await expect(fresh.getByRole("link", { name: /Begehung öffnen|Letzten Stand öffnen/ })).toHaveCount(0);
+  await expect(fresh.locator(".model-note")).toBeHidden();
+});
+
 test("renames a scan and edits its notes (AC 1)", async ({ page }) => {
   /** Given a scan, When name and notes are changed and saved, Then the card shows both and only PATCH was sent. */
   const log = await serve(page, fixtures());

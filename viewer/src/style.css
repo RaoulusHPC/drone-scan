@@ -101,6 +101,14 @@ body {
   color: var(--accent);
 }
 
+#model-asof {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--yellow);
+  text-shadow: 0 1px 2px #000;
+}
+
 #help {
   margin: 0;
   font-size: 0.85rem;

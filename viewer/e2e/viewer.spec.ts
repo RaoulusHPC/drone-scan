@@ -40,6 +40,20 @@ test("loads the scene, shows the ampel and switches to the walk mode", async ({ 
   await expect(page.locator("#mode-button")).toHaveText("Orbit");
 });
 
+test("marks an older model with its date and the reason (KAN-91 AC 1)", async ({ page }) => {
+  /** Given the link to the last model of a scan that is being recomputed, When it opens,
+   *  Then the scene loads and the toolbar says "Stand vom …" and that a new model is computed. */
+  await page.goto("./?asof=2026-12-04T20%3A40%3A00Z&state=running");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  await expect(page.locator("#model-asof")).toHaveText(/^Stand vom .*2026, \d\d:\d\d · Ein neues Modell wird berechnet\.$/);
+});
+
+test("shows no date for the current model", async ({ page }) => {
+  await page.goto("./");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  await expect(page.locator("#model-asof")).toBeHidden();
+});
+
 test("shows the fps overlay with ?stats=1", async ({ page }) => {
   await page.goto("./?stats=1");
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });

@@ -16,6 +16,10 @@ export interface ViewerParams {
   readonly stats: boolean;
   /** true if `scene` or `quality` pointed to another host and was ignored. */
   readonly foreignUrl: boolean;
+  /** Date of an older model (KAN-91, `asof`, ISO time) and the scan state that explains why;
+   *  null for the current model. */
+  readonly asOf: string | null;
+  readonly state: string;
 }
 
 /** `url` resolved against `base` if it stays on the same origin, otherwise null. */
@@ -38,6 +42,7 @@ export function parseParams(search: string, base: string): ViewerParams {
   const scene = rawScene ? sameOrigin(rawScene, base) : null;
   const quality = rawQuality ? sameOrigin(rawQuality, base) : null;
   const flag = q.get("stats");
+  const asOf = q.get("asof");
   return {
     scene: scene ?? DEFAULT_SCENE,
     quality: quality ?? DEFAULT_QUALITY,
@@ -45,5 +50,7 @@ export function parseParams(search: string, base: string): ViewerParams {
     foreignUrl: (Boolean(rawScene) && !scene) || (Boolean(rawQuality) && !quality),
     mode: q.get("mode") === "walk" ? "walk" : "orbit",
     stats: flag !== null && flag !== "0" && flag !== "false",
+    asOf: asOf && !Number.isNaN(Date.parse(asOf)) ? asOf : null,
+    state: q.get("state") ?? "",
   };
 }
