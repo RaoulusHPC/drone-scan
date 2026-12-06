@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 import {
   InputSmoother,
   MOUSE_DRAG_DISTANCE,
+  ORBIT_DAMPING,
   lookRadiansPerPixel,
   moveUnitsPerPixel,
+  orbitDamping,
   orbitRotateSpeed,
 } from "../src/sensitivity";
 
@@ -103,5 +105,30 @@ describe("InputSmoother (AC 2)", () => {
     s.clear();
     expect(s.idle).toBe(true);
     expect(s.take(0.016)).toEqual({ yaw: 0, pitch: 0, forward: 0, strafe: 0 });
+  });
+});
+
+describe("orbit glide", () => {
+  /** Share of a swipe's momentum that OrbitControls has applied after `seconds` at `fps`. */
+  const glided = (fps: number, seconds: number): number => {
+    let rest = 1;
+    for (let i = 0; i < fps * seconds; i++) rest *= 1 - orbitDamping(1 / fps);
+    return 1 - rest;
+  };
+
+  it("keeps the three.js default at 60 fps", () => {
+    expect(orbitDamping(1 / 60)).toBeCloseTo(ORBIT_DAMPING, 9);
+  });
+
+  it("does not depend on the frame rate", () => {
+    /** Given 5, 30 and 120 fps, When the same time passes, Then the glide has come equally far. */
+    expect(glided(5, 1)).toBeCloseTo(glided(60, 1), 9);
+    expect(glided(30, 1)).toBeCloseTo(glided(120, 1), 9);
+    expect(glided(2, 2)).toBeGreaterThan(0.99); // over after about 2 s even at 2 fps
+  });
+
+  it("does not glide in a frame without time", () => {
+    expect(orbitDamping(0)).toBe(0);
+    expect(orbitDamping(-1)).toBe(0);
   });
 });
