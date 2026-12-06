@@ -247,7 +247,8 @@ codes:
       Ein Referenzraum der Benchmark-Suite konnte nicht gemessen werden: Clip fehlt, die
       Raumliste ist ungültig oder eine Stufe endete mit Fehler.
     hints:
-      - "Abhilfe: die Meldung nennt Raum-Id und Stufe; Clip-Pfad in der Raumliste bzw. das Log der Stufe im Bench-Ordner prüfen."
+      - "Abhilfe: Raum-Id und Stufe stehen im Bericht (report.md, mit den Hinweisen der Stufe); den Clip-Pfad in der Raumliste prüfen."
+      - "Abhilfe: den Raum mit `make bench ROOMS=<id> KEEP=1` erneut messen und das Log der Stufe im Scan unter workspace/bench/<lauf>/rooms/<id>/ lesen."
   - id: capture.scan_invalid
     exit_code: 10
     scope: capture

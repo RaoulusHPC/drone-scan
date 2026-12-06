@@ -2,11 +2,21 @@
 # Benchmark suite (KAN-27, `make bench`): quality thresholds and the released reference rooms.
 # Private recordings belong in the gitignored data/bench/rooms.local.yaml (same `rooms:` schema);
 # reports name them only by id and category. Raise `version` whenever a threshold changes.
-version: 1
+version: 2
 profile: low_vram_6gb
-# A compute process with at least this much VRAM makes the GPU busy (bench.gpu_busy). Smaller
-# ones are desktop processes on the display GPU (browser, system monitor: 30-200 MiB measured).
+display_gpu_index: 0 # GTX 1060, also drives the desktop
+# On the display GPU a compute process with at least this much VRAM makes it busy (bench.gpu_busy);
+# smaller ones are desktop processes (browser, system monitor: 30-200 MiB measured). Every other
+# GPU must be completely free (RTX 2070 SUPER: reserved for another project).
 gpu_busy_min_mib: 400
+gpu_lock_timeout_s: 14400 # the GPU lock is machine-wide (KAN-80): wait for jobs on the other GPU
+# Q-1 estimate for the target hardware: runtime x (FP32 TFLOPS of the measuring GPU / target).
+# Spec-sheet values, not measured; replace by a measured factor once an RTX 2060 is available.
+target_gpu: RTX 2060
+gpu_fp32_tflops:
+  GTX 1060: 4.4
+  RTX 2060: 6.5
+  RTX 2070 SUPER: 9.1
 quality: # docs/architektur.md, section 10
   q1_max_minutes_60m2: 60 # Q-1: 60 m² apartment in <= 60 min (target hardware RTX 2060)
   q1_reference_m2: 60

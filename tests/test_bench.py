@@ -95,6 +95,7 @@ METRICS: dict[str, tuple[dict[str, Any], float | None]] = {
             "ssim": 0.86,
             "gaussians": 120000,
             "iterations": 15000,
+            "peak_vram_source": "process",
             "curve": [
                 {"step": 5000, "psnr_db": 23.9, "ssim": 0.84, "gaussians": 9e4, "seconds": 9}
             ],
@@ -116,8 +117,12 @@ def write_manifests(scan: Path, failing: str | None = None) -> None:
         (scan / stage / MANIFEST_NAME).write_text(m.model_dump_json())
 
 
+def config() -> bench.BenchConfig:
+    return load_config(ROOT / CONFIG_DEFAULT, None)
+
+
 def quality() -> bench.Quality:
-    return load_config(ROOT / CONFIG_DEFAULT, None).quality
+    return config().quality
 
 
 # ---------- room list ----------
@@ -188,12 +193,22 @@ def test_busy_gpu_is_refused_with_its_catalog_code() -> None:
     run = smi("00000000:02:00.0, 1028\n00000000:01:00.0, 159\n")
 
     with pytest.raises(BenchError) as caught:
-        require_free_gpu(1, 400, run)
+        require_free_gpu(1, config(), run)
 
     assert caught.value.code == "bench.gpu_busy"
     assert str(caught.value) == error_catalog.cause("bench.gpu_busy")
     # GPU 0 drives the display: a browser with 159 MiB does not make it busy
-    assert require_free_gpu(0, 400, run) == "NVIDIA GeForce GTX 1060 6GB"
+    assert require_free_gpu(0, config(), run) == "NVIDIA GeForce GTX 1060 6GB"
+
+
+def test_any_process_makes_a_non_display_gpu_busy() -> None:
+    """Given an idle CUDA context (150 MiB) of the other project on the RTX 2070 SUPER
+    When the bench checks GPU 1
+    Then it is busy: only the display GPU ignores small desktop processes (review KAN-27)."""
+    with pytest.raises(BenchError) as caught:
+        require_free_gpu(1, config(), smi("00000000:02:00.0, 150\n"))
+
+    assert caught.value.code == "bench.gpu_busy"
 
 
 def test_missing_nvidia_smi_or_gpu_is_gpu_unavailable() -> None:
@@ -201,9 +216,9 @@ def test_missing_nvidia_smi_or_gpu_is_gpu_unavailable() -> None:
         raise FileNotFoundError("nvidia-smi")
 
     with pytest.raises(BenchError) as no_smi:
-        require_free_gpu(0, 400, broken)
+        require_free_gpu(0, config(), broken)
     with pytest.raises(BenchError) as no_gpu:
-        require_free_gpu(5, 400, smi())
+        require_free_gpu(5, config(), smi())
 
     assert no_smi.value.code == no_gpu.value.code == "common.gpu_unavailable"
 
@@ -258,7 +273,8 @@ def test_scale_and_search_are_read_once_their_stages_write_them(tmp_path: Path) 
 
 
 def test_quality_goals_and_the_q1_projection() -> None:
-    """Given a 30 m² room measured in 35 min, 2.6 GiB peak, 85 % registered, 1.6 M Gaussians
+    """Given a 30 m² room measured in 35 min on a GPU as fast as the target (factor 1),
+    2.6 GiB peak, 85 % registered, 1.6 M Gaussians
     When judged
     Then Q-1 projects 70 min for 60 m² (missed), Q-2 ok, Q-3 and Q-7 missed, Q-4..6 n/a."""
     result = RoomResult(
@@ -269,10 +285,13 @@ def test_quality_goals_and_the_q1_projection() -> None:
         total_seconds=35 * 60,
         registration_ratio=0.85,
         gaussians_out=1_600_000,
-        stages={"recon": bench.StageMeasure(status="ok", peak_vram_mib=2600.0)},
+        stages={
+            "sfm": bench.StageMeasure(status="ok", peak_vram_mib=900.0),
+            "recon": bench.StageMeasure(status="ok", peak_vram_mib=2600.0),
+        },
     )
 
-    verdicts = judge(result, quality())
+    verdicts = judge(result, quality(), gpu_factor=1.0)
 
     assert verdicts["Q-1"] == ("verfehlt", "70 min")
     assert verdicts["Q-2"] == ("ok", "2600 MiB")
@@ -284,8 +303,54 @@ def test_q1_is_not_projected_without_area_or_for_a_failed_room() -> None:
     no_area = RoomResult(id="kurz", category="sample", ok=True, total_seconds=100.0)
     failed = RoomResult(id="w", category="wohnung", area_m2=60.0, total_seconds=100.0)
 
-    assert judge(no_area, quality())["Q-1"][0] == "n/a"
-    assert judge(failed, quality())["Q-1"][0] == "n/a"
+    assert judge(no_area, quality(), 1.0)["Q-1"][0] == "n/a"
+    assert judge(failed, quality(), 1.0)["Q-1"][0] == "n/a"
+
+
+def test_q1_is_estimated_for_the_target_gpu_from_the_fp32_ratio() -> None:
+    """Given a 60 m² apartment measured in 40 min on the GTX 1060 (4.4 TFLOPS)
+    When judged for the RTX 2060 (6.5 TFLOPS)
+    Then Q-1 estimates 27 min (AC PO KAN-41: projection with note); an unknown GPU gives n/a."""
+    flat = RoomResult(id="w", category="wohnung", area_m2=60.0, ok=True, total_seconds=2400.0)
+    factor = bench.target_factor("NVIDIA GeForce GTX 1060 6GB", config())
+
+    assert factor is not None and round(factor, 3) == round(4.4 / 6.5, 3)
+    assert judge(flat, quality(), factor)["Q-1"] == ("ok", "27 min")
+    assert bench.target_factor("Unknown GPU", config()) is None
+    assert judge(flat, quality(), None)["Q-1"][0] == "n/a"
+
+
+def test_allocator_fallback_peak_does_not_count_for_q2(tmp_path: Path) -> None:
+    """Given a recon manifest whose peak comes from the allocator (nvidia-smi missed the
+    process, CUDA context missing: too low)
+    When collected and judged
+    Then Q-2 is n/a instead of a wrong ok (review KAN-27)."""
+    write_manifests(tmp_path)
+    recon = json.loads((tmp_path / "recon" / MANIFEST_NAME).read_text())
+    recon["metrics"]["peak_vram_source"] = "allocator"
+    (tmp_path / "recon" / MANIFEST_NAME).write_text(json.dumps(recon))
+
+    result = collect(tmp_path, RoomResult(id="kurz", category="sample", ok=True), {})
+
+    assert bench.peak_vram(result) is None
+    assert judge(result, quality())["Q-2"] == ("n/a", "n/a")
+
+
+def test_gpu_lock_wait_is_not_counted_as_runtime(tmp_path: Path) -> None:
+    """Given sfm waited 540 s for the machine-wide GPU lock (job on the other GPU)
+    When the room is collected with 594 s wall time for sfm
+    Then sfm counts 54 s and the wait is kept separately."""
+    write_manifests(tmp_path)
+    sfm = json.loads((tmp_path / "sfm" / MANIFEST_NAME).read_text())
+    sfm["metrics"]["gpu_lock_wait_s"] = 540.0
+    (tmp_path / "sfm" / MANIFEST_NAME).write_text(json.dumps(sfm))
+
+    result = collect(
+        tmp_path, RoomResult(id="kurz", category="sample"), {"ingest": 4.0, "sfm": 594.0}
+    )
+
+    assert result.stages["sfm"].seconds == 54.0 and result.stages["sfm"].lock_wait_s == 540.0
+    assert result.total_seconds == 58.0
 
 
 # ---------- report (AC 2) ----------
@@ -446,6 +511,7 @@ def test_bench_run_writes_csv_and_report_and_passes_the_overrides(
     env = stages[2][1]
     assert env["DRONESCAN_SPLAT__EVAL_AT"] == "[3000, 5000]"
     assert env["DRONESCAN_SPLAT__MAX_ITERATIONS"] == "6000"
+    assert env["DRONESCAN_GPU__LOCK_TIMEOUT_S"] == "14400"  # wait for jobs on the other GPU
     run = BenchRun.model_validate_json((run_dir / "bench.json").read_text())
     assert run.gpu_name == "RTX 2070 SUPER" and run.rooms[0].ok
     assert (run_dir / "manifests" / "kurz" / "sfm.json").is_file()

@@ -13,9 +13,13 @@ previous run of the same profile on the same GPU.
 * Metrics of stages that do not exist yet (AprilTag scale KAN-37, search EP-07) are ``n/a``;
   they are read from the manifests as soon as the stages write them.
 * GPU: the device of ``DRONESCAN_GPU_DEVICE`` (``make bench GPU=1``: RTX 2070 SUPER). Before
-  every room ``nvidia-smi`` must show no compute process of at least ``gpu_busy_min_mib`` on
-  it, else ``bench.gpu_busy``. Smaller ones are desktop processes of the display GPU (browser,
-  system monitor) and are ignored.
+  every room ``nvidia-smi`` must show no compute process on it, else ``bench.gpu_busy``. On the
+  display GPU only processes from ``gpu_busy_min_mib`` on count: smaller ones are desktop
+  processes (browser, system monitor). The GPU lock (KAN-80) is machine-wide, so a stage may
+  wait for a job on the other GPU: the bench waits up to ``gpu_lock_timeout_s`` and subtracts
+  the wait (``gpu_lock_wait_s`` in the manifest) from the stage runtime.
+* Q-1 on the target hardware is estimated from the FP32 throughput of the measuring GPU
+  (``gpu_fp32_tflops``); the report marks it as an estimate.
 * Training curve: ``--eval-at`` sets ``splat.eval_at``, so one training run yields the held-out
   PSNR/SSIM at several iteration counts.
 """
@@ -50,6 +54,7 @@ STAGES = ("ingest", "sfm", "recon", "compress")
 SEARCH_STAGE = "search"  # EP-07: read when it exists
 MIB = 1024 * 1024
 NA = "n/a"
+LFS_POINTER_MAX_BYTES = 1024  # a Git LFS pointer instead of the clip is a few hundred bytes
 
 Category = Literal[
     "sample", "hell_texturiert", "weisse_waende", "spiegel", "keller", "treppenhaus", "wohnung"
@@ -104,8 +109,17 @@ class BenchConfig(BaseModel):
 
     version: int
     profile: str
+    display_gpu_index: int = Field(ge=0, description="GPU that also drives the desktop.")
     gpu_busy_min_mib: int = Field(
-        gt=0, description="A compute process with this much VRAM makes the GPU busy."
+        gt=0,
+        description="On the display GPU a compute process with this much VRAM makes it busy.",
+    )
+    gpu_lock_timeout_s: int = Field(
+        gt=0, description="Stages wait this long for the machine-wide GPU lock (KAN-80)."
+    )
+    target_gpu: str = Field(description="Target hardware of Q-1 (key of gpu_fp32_tflops).")
+    gpu_fp32_tflops: dict[str, float] = Field(
+        description="FP32 throughput per GPU model (spec sheets): Q-1 estimate for target_gpu."
     )
     quality: Quality
     rooms: list[Room]
@@ -177,10 +191,21 @@ def gpu_info(index: int, run: Runner = _run) -> tuple[str, list[int]]:
     return name, used
 
 
-def require_free_gpu(index: int, busy_min_mib: int, run: Runner = _run) -> str:
-    """The GPU's name; ``bench.gpu_busy`` if a compute process uses ``busy_min_mib`` or more."""
+def target_factor(gpu_name: str, config: BenchConfig) -> float | None:
+    """Runtime factor from the measuring GPU to the target GPU (FP32 throughput ratio)."""
+    target = config.gpu_fp32_tflops.get(config.target_gpu)
+    for model, tflops in config.gpu_fp32_tflops.items():
+        if model.lower() in gpu_name.lower() and target:
+            return tflops / target
+    return None
+
+
+def require_free_gpu(index: int, config: BenchConfig, run: Runner = _run) -> str:
+    """The GPU's name; ``bench.gpu_busy`` if a compute process uses it. On the display GPU
+    only processes from ``gpu_busy_min_mib`` on count (desktop processes are smaller)."""
     name, used = gpu_info(index, run)
-    busy = [mib for mib in used if mib >= busy_min_mib]
+    threshold = config.gpu_busy_min_mib if index == config.display_gpu_index else 0
+    busy = [mib for mib in used if mib >= threshold]
     if busy:
         log.warning("bench_gpu_busy", gpu=index, processes=len(busy), vram_mib=sum(busy))
         raise BenchError(catalog.cause("bench.gpu_busy"), "bench.gpu_busy")
@@ -192,9 +217,11 @@ def require_free_gpu(index: int, busy_min_mib: int, run: Runner = _run) -> str:
 # --- results -------------------------------------------------------------------------------
 class StageMeasure(BaseModel):
     status: str
-    seconds: float | None = None
-    peak_vram_mib: float | None = None
+    seconds: float | None = None  # without the wait for the GPU lock
+    lock_wait_s: float | None = None
+    peak_vram_mib: float | None = None  # process total incl. CUDA context; None: not measured
     error_code: str | None = None
+    hints: list[str] = []
 
 
 class RoomResult(BaseModel):
@@ -229,6 +256,8 @@ class BenchRun(BaseModel):
     commit: str
     gpu_index: int
     gpu_name: str
+    gpu_factor: float | None = None  # runtime on target_gpu = runtime x factor (estimate)
+    config_version: int = 0
     profile: str
     vram_limit_gb: float | None
     eval_at: list[int] = []
@@ -241,6 +270,18 @@ def _number(metrics: dict[str, Any], key: str) -> float | None:
     return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
 
+def _integer(metrics: dict[str, Any], key: str) -> int | None:
+    value = _number(metrics, key)
+    return None if value is None else int(value)
+
+
+def _process_peak(stage: str, manifest: Manifest) -> float | None:
+    """Peak incl. CUDA context; recon's allocator fallback leaves it out and is too low."""
+    if stage == "recon" and manifest.metrics.get("peak_vram_source") != "process":
+        return None
+    return manifest.peak_vram_mb
+
+
 def collect(scan: Path, result: RoomResult, seconds: dict[str, float]) -> RoomResult:
     """Fill ``result`` from the stage manifests of ``scan`` (wall time per stage measured)."""
     manifests: dict[str, Manifest] = {}
@@ -248,46 +289,63 @@ def collect(scan: Path, result: RoomResult, seconds: dict[str, float]) -> RoomRe
         manifest = load_manifest(scan / stage / MANIFEST_NAME)
         if manifest is not None:
             manifests[stage] = manifest
+            wait = _number(manifest.metrics, "gpu_lock_wait_s")
+            wall = seconds.get(stage)
             result.stages[stage] = StageMeasure(
                 status=manifest.status,
-                seconds=seconds.get(stage),
-                peak_vram_mib=manifest.peak_vram_mb,
+                seconds=None if wall is None else round(max(wall - (wait or 0.0), 0.0), 1),
+                lock_wait_s=wait,
+                peak_vram_mib=_process_peak(stage, manifest),
                 error_code=manifest.error_code,
+                hints=list(manifest.hints),
             )
     if (sfm := manifests.get("sfm")) is not None:
         m = sfm.metrics
-        result.keyframes = int(m["keyframes"]) if "keyframes" in m else None
-        result.registered = int(m["registered_images"]) if "registered_images" in m else None
+        result.keyframes = _integer(m, "keyframes")
+        result.registered = _integer(m, "registered_images")
         result.registration_ratio = _number(m, "registration_ratio")
         result.reproj_error_px = _number(m, "mean_reprojection_error_px")
-        result.points = int(m["points"]) if "points" in m else None
+        result.points = _integer(m, "points")
         result.scale_error_pct = _number(m, "scale_error_pct")  # AprilTag stage (KAN-37)
     if (recon := manifests.get("recon")) is not None:
         m = recon.metrics
         result.psnr_db, result.ssim = _number(m, "psnr_db"), _number(m, "ssim")
-        result.iterations = int(m["iterations"]) if "iterations" in m else None
-        result.gaussians_trained = int(m["gaussians"]) if "gaussians" in m else None
+        result.iterations = _integer(m, "iterations")
+        result.gaussians_trained = _integer(m, "gaussians")
         result.curve = list(m.get("curve", []))
     if (compress := manifests.get("compress")) is not None:
         m = compress.metrics
-        result.gaussians_out = int(m["gaussians_out"]) if "gaussians_out" in m else None
+        result.gaussians_out = _integer(m, "gaussians_out")
         spz = _number(m, "spz_bytes")
         result.spz_mib = round(spz / MIB, 2) if spz is not None else None
     if (search := manifests.get(SEARCH_STAGE)) is not None:  # EP-07
         result.search_top3_ratio = _number(search.metrics, "top3_ratio")
         result.search_seconds = _number(search.metrics, "query_seconds")
-    measured = [s for s in seconds.values() if s is not None]
+    measured = [m.seconds for m in result.stages.values() if m.seconds is not None]
     result.total_seconds = round(sum(measured), 1) if measured else None
     return result
 
 
+GPU_STAGES = ("sfm", "recon")  # their peaks must be measured for Q-2
+
+
 def peak_vram(result: RoomResult) -> float | None:
-    peaks = [s.peak_vram_mib for s in result.stages.values() if s.peak_vram_mib is not None]
-    return max(peaks) if peaks else None
+    """Highest process peak; None if a GPU stage that ran has no process measurement."""
+    ran = [result.stages[s] for s in GPU_STAGES if s in result.stages]
+    if not ran or any(m.peak_vram_mib is None for m in ran):
+        return None
+    peaks = [m.peak_vram_mib for m in result.stages.values() if m.peak_vram_mib is not None]
+    return max(peaks)
 
 
-def judge(result: RoomResult, quality: Quality) -> dict[str, tuple[Verdict, str]]:
-    """Verdict and measured value per quality goal; ``n/a`` when it cannot be measured yet."""
+def judge(
+    result: RoomResult, quality: Quality, gpu_factor: float | None = None
+) -> dict[str, tuple[Verdict, str]]:
+    """Verdict and measured value per quality goal; ``n/a`` when it cannot be measured yet.
+
+    Q-1 is the runtime projected linearly to the reference area and, with ``gpu_factor``, from
+    the measuring GPU to the target GPU (an estimate; without the factor: n/a).
+    """
 
     def check(value: float | None, ok: Callable[[float], bool], text: str) -> tuple[Verdict, str]:
         if value is None:
@@ -295,8 +353,9 @@ def judge(result: RoomResult, quality: Quality) -> dict[str, tuple[Verdict, str]
         return ("ok" if ok(value) else "verfehlt"), text.format(value)
 
     projected = None
-    if result.area_m2 and result.total_seconds is not None and result.ok:
-        projected = result.total_seconds * quality.q1_reference_m2 / result.area_m2 / 60
+    if result.area_m2 and result.total_seconds is not None and result.ok and gpu_factor:
+        scaled = result.total_seconds * quality.q1_reference_m2 / result.area_m2
+        projected = scaled * gpu_factor / 60
     return {
         "Q-1": check(projected, lambda v: v <= quality.q1_max_minutes_60m2, "{:.0f} min"),
         "Q-2": check(peak_vram(result), lambda v: v <= quality.q2_max_peak_vram_mib, "{:.0f} MiB"),
@@ -423,9 +482,11 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
         else "- Kein früherer Lauf mit gleichem Profil und gleicher GPU: kein Vergleich."
     )
     lines += [
-        "- Q-1 rechnet die Gesamtlaufzeit linear auf "
-        f"{quality.q1_reference_m2:.0f} m² hoch. Gemessen auf der GPU oben, nicht auf der "
-        "Zielhardware RTX 2060.",
+        "- Q-1 ist eine **Schätzung**: Gesamtlaufzeit linear auf "
+        f"{quality.q1_reference_m2:.0f} m² hochgerechnet und mit dem Verhältnis der FP32-Leistung "
+        f"(Faktor {_fmt(run.gpu_factor, 2)}) von der GPU oben auf die Zielhardware übertragen; "
+        "gemessen wurde nicht auf der Zielhardware RTX 2060. Ohne Fläche oder bekannte GPU: n/a.",
+        "- Laufzeiten ohne Wartezeit auf die GPU-Sperre (anderer GPU-Job auf dem Rechner).",
         "- Q-4 (Maßstab, KAN-37), Q-5/Q-6 (Suche, EP-07): n/a, bis die Stufen existieren. "
         "Q-7 prüft hier nur die Gaussian-Grenze; die Bildrate misst der Viewer.",
         "",
@@ -435,9 +496,12 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
         "| PSNR dB | SSIM | Gaussians | SPZ MiB |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
+    failures: list[str] = []
     for r in run.rooms:
         b = before.get(r.id)
         status = "ok" if r.ok else f"Fehler in {r.failed_stage} ({r.error_code or '?'})"
+        if not r.ok and r.failed_stage in r.stages:
+            failures.extend(f"{r.id}: {hint}" for hint in r.stages[r.failed_stage].hints)
         registered = (
             f"{r.registered}/{r.keyframes}" if r.registered is not None and r.keyframes else NA
         )
@@ -452,6 +516,9 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
             _fmt(r.spz_mib, 1),
         ]
         lines.append(f"| {r.id} | {r.category} | {status} | " + " | ".join(cells) + " |")
+    if failures:
+        lines += ["", "## Hinweise der fehlgeschlagenen Stufen", ""]
+        lines += [f"- {hint}" for hint in failures]
     lines += [
         "",
         "## Qualitätsziele",
@@ -461,7 +528,7 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
     lines.append("|---|" + "---|" * 7)
     marks = {"ok": "✅", "verfehlt": "❌", "n/a": "–"}
     for r in run.rooms:
-        verdicts = judge(r, quality)
+        verdicts = judge(r, quality, run.gpu_factor)
         cells = [f"{marks[v]} {text}".strip() for v, text in verdicts.values()]
         lines.append(f"| {r.id} | " + " | ".join(cells) + " |")
     lines += ["", "## Laufzeit je Stufe (s)", "", "| Raum | " + " | ".join(STAGES) + " |"]
@@ -488,7 +555,8 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
 
 
 def find_previous(out: Path, run: BenchRun) -> BenchRun | None:
-    """The newest earlier run with the same profile on the same GPU (name)."""
+    """The newest earlier comparable run: same profile, GPU (name), iteration override and
+    config version (eval_at only measures, so it may differ)."""
     candidates: list[BenchRun] = []
     for path in out.glob("*/bench.json"):
         try:
@@ -498,7 +566,8 @@ def find_previous(out: Path, run: BenchRun) -> BenchRun | None:
         if (
             other.run_id != run.run_id
             and other.started < run.started
-            and (other.profile, other.gpu_name) == (run.profile, run.gpu_name)
+            and (other.profile, other.gpu_name, other.iterations, other.config_version)
+            == (run.profile, run.gpu_name, run.iterations, run.config_version)
         ):
             candidates.append(other)
     return max(candidates, key=lambda r: r.started, default=None)
@@ -510,8 +579,11 @@ def _cli(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[st
     return _run([sys.executable, "-c", code, *args], env)
 
 
-def stage_environment(room: Room, eval_at: list[int], iterations: int | None) -> dict[str, str]:
+def stage_environment(
+    room: Room, eval_at: list[int], iterations: int | None, lock_timeout_s: int
+) -> dict[str, str]:
     env = {f"DRONESCAN_SPLAT__{k.upper()}": str(v) for k, v in room.overrides.items()}
+    env["DRONESCAN_GPU__LOCK_TIMEOUT_S"] = str(lock_timeout_s)
     if iterations is not None:
         env["DRONESCAN_SPLAT__MAX_ITERATIONS"] = str(iterations)
     if eval_at:
@@ -530,7 +602,7 @@ def run_room(
     """Create a scan for ``room`` below ``work``, run all stages, collect the metrics."""
     result = RoomResult(id=room.id, category=room.category, area_m2=room.area_m2)
     clip = Path(room.clip) if Path(room.clip).is_absolute() else root / room.clip
-    if not clip.is_file() or clip.stat().st_size < 1024:  # missing or an LFS pointer
+    if not clip.is_file() or clip.stat().st_size <= LFS_POINTER_MAX_BYTES:
         result.failed_stage, result.error_code = "clip", "bench.room_failed"
         log.error("bench_clip_missing", room=room.id)
         return result
@@ -553,6 +625,7 @@ def run_room(
             manifest = load_manifest(scan / stage / MANIFEST_NAME)
             result.failed_stage = stage
             result.error_code = (manifest.error_code if manifest else None) or "bench.room_failed"
+            log.error("bench_stage_failed", room=room.id, stage=stage, error_code=result.error_code)
             return result
     collect(scan, result, seconds)
     result.ok = True
@@ -560,12 +633,16 @@ def run_room(
 
 
 def keep_manifests(scan: Path, target: Path) -> None:
-    """Copy the (small) manifests of a room for later analysis; the scan itself goes."""
+    """Keep the (small) manifests of a room for later analysis; the scan itself goes.
+
+    Without ``inputs``: their keys are file names inside the scan.
+    """
     target.mkdir(parents=True, exist_ok=True)
     for stage in (*STAGES, SEARCH_STAGE):
-        source = scan / stage / MANIFEST_NAME
-        if source.is_file():
-            shutil.copyfile(source, target / f"{stage}.json")
+        manifest = load_manifest(scan / stage / MANIFEST_NAME)
+        if manifest is not None:
+            kept = manifest.model_copy(update={"inputs": {}})
+            (target / f"{stage}.json").write_text(kept.model_dump_json(indent=2), "utf-8")
 
 
 def git_commit(root: Path) -> str:
@@ -611,7 +688,7 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
                 f"Unbekannte Raum-Ids: {', '.join(sorted(wanted - {r.id for r in rooms}))}.",
                 "bench.room_failed",
             )
-        gpu_name = require_free_gpu(gpu_index, config.gpu_busy_min_mib, smi)
+        gpu_name = require_free_gpu(gpu_index, config, smi)
     except BenchError as exc:
         print(f"Benchmark abgebrochen ({exc.code}): {exc}", file=sys.stderr)
         for hint in catalog.hints(exc.code):
@@ -624,6 +701,8 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
         commit=git_commit(root),
         gpu_index=gpu_index,
         gpu_name=gpu_name,
+        gpu_factor=target_factor(gpu_name, config),
+        config_version=config.version,
         profile=args.profile or config.profile,
         vram_limit_gb=float(limit) if limit else None,
         eval_at=_ints(args.eval_at),
@@ -631,19 +710,24 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
     )
     out: Path = args.out or root / OUT_DEFAULT
     run_dir = out / run.run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    suffix = 1
+    while run_dir.exists():  # two runs in the same second
+        suffix += 1
+        run.run_id = f"{started.strftime('%Y%m%d-%H%M%S')}-{suffix}"
+        run_dir = out / run.run_id
+    run_dir.mkdir(parents=True)
     busy = False
     for room in rooms:
         try:
             # before every room: the GPU may have been taken meanwhile
-            require_free_gpu(gpu_index, config.gpu_busy_min_mib, smi)
+            require_free_gpu(gpu_index, config, smi)
         except BenchError as exc:
             print(f"Benchmark abgebrochen ({exc.code}) vor Raum {room.id}: {exc}", file=sys.stderr)
             busy = True
             break
         log.info("bench_room_started", room=room.id, category=room.category)
         work = run_dir / "rooms" / room.id
-        env = stage_environment(room, run.eval_at, run.iterations)
+        env = stage_environment(room, run.eval_at, run.iterations, config.gpu_lock_timeout_s)
         result = run_room(root, room, work, run.profile, env, cli)
         keep_manifests(work / "ws" / room.id, run_dir / "manifests" / room.id)
         if not args.keep:

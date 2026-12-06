@@ -75,11 +75,11 @@ smoke: ## Pipeline on data/samples/kurz.mp4 (poses + mini splat), GTX 1060
 	CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$(GPU_DEVICES) DRONESCAN_GPU_DEVICE=$(GPU_DEVICES) \
 		DRONESCAN_VRAM_LIMIT_GB=$(VRAM_LIMIT_GB) $(UV) run python -m dronescan.common.smoke
 
-bench: ## Benchmarks on reference rooms (KAN-27): GPU=1 uses the RTX 2070 SUPER (PO approval), ROOMS=a,b, EVAL_AT=3000,5000, ITERATIONS=n
+bench: ## Benchmarks on reference rooms (KAN-27): GPU=1 uses the RTX 2070 SUPER (PO approval), ROOMS=a,b, EVAL_AT=3000,5000, ITERATIONS=n, KEEP=1 keeps the scans
 	@mkdir -p workspace/bench
 	CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$(GPU) DRONESCAN_GPU_DEVICE=$(GPU) \
 		DRONESCAN_VRAM_LIMIT_GB=$(VRAM_LIMIT_GB) $(UV) run python -m dronescan.common.bench \
-		$(if $(ROOMS),--rooms $(ROOMS)) $(if $(EVAL_AT),--eval-at $(EVAL_AT)) $(if $(ITERATIONS),--iterations $(ITERATIONS))
+		$(if $(ROOMS),--rooms $(ROOMS)) $(if $(EVAL_AT),--eval-at $(EVAL_AT)) $(if $(ITERATIONS),--iterations $(ITERATIONS)) $(if $(KEEP),--keep)
 
 # Viewer (KAN-43): pnpm runs locally if installed, otherwise in the official Node image (tools/pnpm.sh).
 # Images are pinned by digest and only pulled, never pushed (PM condition KAN-43).

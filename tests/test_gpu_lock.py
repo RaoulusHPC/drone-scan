@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -491,6 +492,34 @@ def test_changed_inputs_after_waiting_are_rehashed(
     assert not thread.is_alive()
     manifest = read_probe_manifest(scan)
     assert manifest.inputs["in.txt"] == hashlib.sha256(b"changed while waiting").hexdigest()
+
+
+def test_lock_wait_is_recorded_in_the_manifest(
+    probe_setup: tuple[Path, Settings], lock_file: Path, waiting_seen: threading.Event
+) -> None:
+    """Given a stage that had to wait for the GPU lock and one that did not
+    When their manifests are written
+    Then only the first records gpu_lock_wait_s (KAN-27: `make bench` subtracts the wait from
+    the runtime between started and finished)."""
+    scan, settings = probe_setup
+    assert (
+        "gpu_lock_wait_s"
+        not in run_stage(GpuProbeStage(lock_file), scan, settings).manifest.metrics
+    )
+    patient = replace_timeout(settings, GENEROUS_S)
+    with holder_process(lock_file) as holder:
+        thread = threading.Thread(
+            target=lambda: run_stage(GpuProbeStage(lock_file), scan, patient, force=True)
+        )
+        thread.start()
+        assert waiting_seen.wait(GENEROUS_S)
+        time.sleep(0.3)
+        assert holder.stdin is not None
+        holder.stdin.close()
+        thread.join(GENEROUS_S)
+    assert not thread.is_alive()
+    waited = read_probe_manifest(scan).metrics["gpu_lock_wait_s"]
+    assert waited >= 0.3
 
 
 class GatedStage(Stage):
