@@ -72,6 +72,22 @@ def test_match_stats_count_features_pairs_and_links_between_flights(tmp_path: Pa
     assert stats.flight_links == {("f01", "f02"): 1}
 
 
+def test_database_path_may_contain_uri_characters(tmp_path: Path) -> None:
+    """Given a workspace path with %, ? and #, Then the database is still read."""
+    folder = tmp_path / "50% ?#"
+    folder.mkdir()
+    conn = sqlite3.connect(folder / "database.db")
+    conn.execute("CREATE TABLE images (image_id INTEGER PRIMARY KEY, name TEXT, camera_id INT)")
+    conn.execute("CREATE TABLE keypoints (image_id INTEGER PRIMARY KEY, rows INT, cols INT, data)")
+    conn.execute("CREATE TABLE two_view_geometries (pair_id INTEGER PRIMARY KEY, rows INT)")
+    conn.commit()
+    conn.close()
+
+    stats = read_match_stats(folder / "database.db", 15)
+
+    assert stats is not None and stats.matched_pairs == 0
+
+
 def test_unreadable_database_gives_no_diagnosis(tmp_path: Path) -> None:
     """Given a file that is no SQLite database, Then there is no diagnosis (and no crash)."""
     broken = tmp_path / "database.db"
@@ -185,9 +201,10 @@ def test_no_model_names_features_and_pairs(scan: Path, docker: FakeDocker) -> No
     assert result.manifest.error_code == "sfm.no_model"
     error = result.manifest.error or ""
     assert "10 Einzelbildern" in error
-    assert "im Median 120 Bildmerkmale je Bild, 1 Bildpaare" in error
+    assert "im Median 120 Bildmerkmale je Bild, 1 Bildpaar mit" in error
+    assert "Kein Flug ist verortet (f01: 0 von 10)" in error
     assert result.manifest.hints[0].startswith("Im Median nur 120 Bildmerkmale je Bild")
-    assert result.manifest.hints[1].startswith("Nur 1 Bildpaare mit genug Übereinstimmungen")
+    assert result.manifest.hints[1].startswith("Nur 1 Bildpaar mit genug Übereinstimmungen")
     assert result.manifest.metrics["features_median"] == 120
     assert result.manifest.metrics["matched_pairs"] == 1
 

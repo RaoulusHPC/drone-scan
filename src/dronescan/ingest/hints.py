@@ -45,8 +45,13 @@ def format_time(seconds: float) -> str:
     return f"{whole // 60}:{whole % 60:02d}"
 
 
+def _range(start: float, end: float) -> str:
+    first, last = format_time(start), format_time(end)
+    return first if first == last else f"{first}–{last}"
+
+
 def format_ranges(ranges: Sequence[tuple[float, float]], limit: int) -> str:
     """``0:12–0:18, 1:05–1:07`` (the first ``limit`` passages, then ``und N weitere``)."""
-    shown = [f"{format_time(start)}–{format_time(end)}" for start, end in ranges[:limit]]
+    shown = [_range(start, end) for start, end in ranges[:limit]]
     rest = len(ranges) - limit
     return ", ".join(shown) + (f" und {rest} weitere" if rest > 0 else "")

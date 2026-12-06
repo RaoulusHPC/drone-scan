@@ -229,6 +229,7 @@ def test_passages_and_times_are_formatted_for_people() -> None:
     assert merge_passages([(1, 2), (2.5, 3), (9, 10)], 1.0) == [(1, 3), (9, 10)]
     assert format_ranges([(12, 18), (65, 67)], 3) == "0:12–0:18, 1:05–1:07"
     assert format_ranges([(1, 2), (5, 6), (9, 10)], 2) == "0:01–0:02, 0:05–0:06 und 1 weitere"
+    assert format_ranges([(12.1, 12.6)], 3) == "0:12"  # shorter than a second
     assert "30 °/s" in turn_hint(30) and "12 Sekunden" in turn_hint(30)
 
 

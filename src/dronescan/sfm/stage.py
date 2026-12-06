@@ -70,6 +70,7 @@ from dronescan.sfm.diagnosis import (
     MatchStats,
     flight_groups,
     join_flights,
+    pairs_text,
     read_match_stats,
     unregistered_passages,
 )
@@ -111,7 +112,7 @@ FLIGHT_HINT = (
     "erneut aufnehmen und mit einem bereits erfassten Bereich beginnen."
 )
 DISCONNECTED_HINT = (
-    "Flug {flights} {verb} keinen gemeinsamen Bereich mit Flug {others}: den Türbereich "
+    "Flug {flights} {verb} keinen gemeinsamen Bereich mit {others}: den Türbereich "
     "zwischen den Flügen doppelt aufnehmen (der nächste Flug beginnt, wo der vorige endete) "
     "oder dort einen AprilTag anbringen, der in beiden Flügen zu sehen ist."
 )
@@ -124,7 +125,7 @@ LOW_FEATURES_HINT = (
     "aufhängen."
 )
 FEW_PAIRS_HINT = (
-    "Nur {pairs} Bildpaare mit genug Übereinstimmungen bei {images} Einzelbildern: "
+    "Nur {pairs} mit genug Übereinstimmungen bei {images} Einzelbildern: "
     "aufeinanderfolgende Bilder überlappen kaum. Langsamer drehen und bewegen."
 )
 PASSAGE_HINT = (
@@ -299,9 +300,11 @@ class _Reconstruction:
         self._ctx.metrics["model_sizes"] = [model.images for model in models]
         if not models:
             self._ctx.metrics.update(registered_images=0, registration_ratio=0.0)
+            keyframes = Counter(_flight(image) for image in self._images)
+            per_flight = ", ".join(f"{f}: 0 von {n}" for f, n in keyframes.items())
             raise QualityError(
                 f"Aus den {len(self._images)} Einzelbildern entstand kein 3D-Modell"
-                f"{self._match_summary()}.",
+                f"{self._match_summary()}. Kein Flug ist verortet ({per_flight}).",
                 self._cause_hints() + QUALITY_HINTS,
                 code="sfm.no_model",
             )
@@ -346,7 +349,7 @@ class _Reconstruction:
             return ""
         return (
             f" (im Median {stats.features_median:.0f} Bildmerkmale je Bild, "
-            f"{stats.matched_pairs} Bildpaare mit genug Übereinstimmungen)"
+            f"{pairs_text(stats.matched_pairs)} mit genug Übereinstimmungen)"
         )
 
     def _cause_hints(self) -> list[str]:
@@ -362,7 +365,11 @@ class _Reconstruction:
                 )
             )
         if stats.matched_pairs < len(self._images) - 1:  # fewer than a connected chain needs
-            hints.append(FEW_PAIRS_HINT.format(pairs=stats.matched_pairs, images=len(self._images)))
+            hints.append(
+                FEW_PAIRS_HINT.format(
+                    pairs=pairs_text(stats.matched_pairs), images=len(self._images)
+                )
+            )
         return hints
 
     def _record(self, step: str, result: StepResult) -> None:
@@ -604,7 +611,7 @@ def _disconnected(template: str, group: list[str], main: list[str]) -> str:
     many = len(group) > 1
     return template.format(
         flights=join_flights(group),
-        others=join_flights(main),
+        others=f"{'den Flügen' if len(main) > 1 else 'Flug'} {join_flights(main)}",
         verb="haben" if many else "hat",
         fehlt="fehlen" if many else "fehlt",
     )

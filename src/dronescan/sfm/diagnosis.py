@@ -43,7 +43,7 @@ def flight_of(image: str) -> str:
 def read_match_stats(database: Path, min_matches: int) -> MatchStats | None:
     """None if the database cannot be read (the diagnosis is optional, never fatal)."""
     try:
-        with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as conn:
             names = dict(conn.execute("SELECT image_id, name FROM images"))
             features = [rows for (rows,) in conn.execute("SELECT rows FROM keypoints")]
             pairs = conn.execute(
@@ -121,6 +121,10 @@ def unregistered_passages(
             run.append(time)
     close()
     return passages
+
+
+def pairs_text(count: int) -> str:
+    return f"{count} Bildpaar" if count == 1 else f"{count} Bildpaare"
 
 
 def join_flights(flights: Sequence[str]) -> str:
