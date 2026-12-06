@@ -15,9 +15,9 @@ previous run of the same profile on the same GPU.
 * GPU: the device of ``DRONESCAN_GPU_DEVICE`` (``make bench GPU=1``: RTX 2070 SUPER). Before
   every room ``nvidia-smi`` must show no compute process on it, else ``bench.gpu_busy``. On the
   display GPU only processes from ``gpu_busy_min_mib`` on count: smaller ones are desktop
-  processes (browser, system monitor). The GPU lock (KAN-80) is machine-wide, so a stage may
-  wait for a job on the other GPU: the bench waits up to ``gpu_lock_timeout_s`` and subtracts
-  the wait (``gpu_lock_wait_s`` in the manifest) from the stage runtime.
+  processes (browser, system monitor). The GPU lock is per card (KAN-92), so a stage only waits
+  for a job on the same GPU: the bench waits up to ``gpu_lock_timeout_s`` and subtracts the
+  wait (``gpu_lock_wait_s`` in the manifest) from the stage runtime.
 * Q-1 on the target hardware is estimated from the FP32 throughput of the measuring GPU
   (``gpu_fp32_tflops``); the report marks it as an estimate.
 * Training curve: ``--eval-at`` sets ``splat.eval_at``, so one training run yields the held-out

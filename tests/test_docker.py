@@ -243,6 +243,23 @@ def test_worker_service_builds_the_runtime_stage() -> None:
     assert re.search(r"^FROM \S+ AS runtime$", WORKER.read_text(encoding="utf-8"), re.MULTILINE)
 
 
+@pytest.mark.parametrize("name", ["worker", "colmap", "worker-test"])
+def test_gpu_services_lock_the_card_they_reserve(name: str) -> None:
+    """Given a GPU service (KAN-92: one GPU lock per card)
+    When it takes the GPU lock inside the container
+    Then it uses the mounted host lock directory (not a fixed machine-wide lock file) and card
+    index 0, the only card the container sees: nvidia-smi reports its real UUID there, so the
+    container locks the same file as host stages on DRONESCAN_GPU_DEVICE.
+    """
+    service = compose()["services"][name]
+    environment = service["environment"]
+    mount_source, mount_target = service["volumes"][-1].rsplit(":", 1)
+    assert "DRONESCAN_GPU_LOCK_DIR" in mount_source
+    assert environment["DRONESCAN_GPU_LOCK_DIR"] == mount_target == "/run/drone-scan-gpu"
+    assert environment["DRONESCAN_GPU_DEVICE"] == "0"
+    assert "DRONESCAN_GPU__LOCK_FILE" not in environment
+
+
 def test_worker_test_service_runs_torch_gpu_tests_offline_on_the_source() -> None:
     """Given the worker-test service (make test-gpu, KAN-41),
     When it runs,
@@ -258,9 +275,7 @@ def test_worker_test_service_runs_torch_gpu_tests_offline_on_the_source() -> Non
     assert service["deploy"] == worker["deploy"] and service["runtime"] == "nvidia"
     environment = service["environment"]
     assert environment["DRONESCAN_VRAM_LIMIT_GB"] == "${DRONESCAN_VRAM_LIMIT_GB:-5.0}"
-    assert (
-        environment["DRONESCAN_GPU__LOCK_FILE"] == worker["environment"]["DRONESCAN_GPU__LOCK_FILE"]
-    )
+    assert environment["DRONESCAN_GPU_LOCK_DIR"] == worker["environment"]["DRONESCAN_GPU_LOCK_DIR"]
     assert environment["PYTHONPATH"].split(":")[0] == "/repo/src"
     assert environment["DRONESCAN_TEST_REQUIRE_GPU"] == "1"
     assert ".:/repo:ro" in service["volumes"]

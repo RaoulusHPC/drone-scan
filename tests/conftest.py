@@ -16,6 +16,7 @@ import pytest
 # import (tests/test_cli.py checks that it took effect).
 os.environ["_TYPER_FORCE_DISABLE_TERMINAL"] = "1"
 
+from dronescan.common import gpu_lock as gpu_lock_module  # noqa: E402
 from dronescan.common.config import load_settings  # noqa: E402
 from dronescan.common.gpu_lock import stage_gpu_lock  # noqa: E402
 
@@ -75,7 +76,7 @@ def isolate_dronescan_env(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
 
 @pytest.fixture(scope="session")
 def gpu_session_lock() -> Iterator[None]:
-    """Hold the real machine-wide GPU lock while GPU tests run (CLAUDE.md rule 2).
+    """Hold the real GPU lock of the tested card while GPU tests run (CLAUDE.md rule 2).
 
     The stages under test lock a file in their temporary state directory, so they cannot
     deadlock with it.
@@ -91,10 +92,19 @@ def isolate_state_dir(
     """Point XDG_STATE_HOME at a temp dir: tests must never touch the real GPU lock (KAN-80).
 
     Exception: the session as a whole holds the real lock while it runs `gpu` tests.
+    Other tests see one fake card per index instead of calling nvidia-smi (KAN-92), so the
+    lock path does not depend on the GPUs of the machine.
     """
     if request.node.get_closest_marker("gpu"):
         request.getfixturevalue("gpu_session_lock")  # before the path is redirected
+    else:
+        monkeypatch.setattr(gpu_lock_module, "card_uuid", fake_card_uuid)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+
+
+def fake_card_uuid(index: int) -> str:
+    """Stand-in for `dronescan.common.gpu_lock.card_uuid` in CPU tests: card ``index``."""
+    return f"GPU-00000000-0000-0000-0000-{index:012d}"
 
 
 class NetworkBlockedError(OSError):

@@ -41,6 +41,8 @@ export class ViewerControls {
   /** Touch walk input not applied yet (released frame by frame in `update`). */
   private readonly smoother = new InputSmoother();
   private frame: SceneFrame | null = null;
+  /** While locked (measurement flight, KAN-87) no input moves the camera. */
+  private locked = false;
   private readonly abort = new AbortController();
 
   constructor(
@@ -67,6 +69,17 @@ export class ViewerControls {
     return this._mode;
   }
 
+  /** Locks out all input (someone else drives the camera); unlocking returns to the start view. */
+  setLocked(locked: boolean): void {
+    if (locked === this.locked) return;
+    this.locked = locked;
+    this.orbit.enabled = !locked && this._mode === "orbit";
+    this.gestures.clear();
+    this.smoother.clear();
+    this.keys.clear();
+    if (!locked) this.resetView();
+  }
+
   /** Frames the loaded scene and shows its start view (inside the room at eye height). */
   setScene(frame: SceneFrame): void {
     this.frame = frame;
@@ -87,6 +100,10 @@ export class ViewerControls {
     this.gestures.clear();
     this.smoother.clear();
     this.keys.clear();
+    // end a gesture in progress: OrbitControls would otherwise keep following a finger that is
+    // still down (or whose late move events arrive on a slow device) and turn the view away again
+    this.orbit.disconnect();
+    this.orbit.connect(this.dom);
     if (this._mode === "walk") {
       this.walker = placeWalker(position.x, position.z, yaw, position.y, frame.floor);
       this.applyWalker();
@@ -114,7 +131,7 @@ export class ViewerControls {
       this.orbit.enabled = false;
       this.placeWalkerAtCamera();
     } else {
-      this.orbit.enabled = true;
+      this.orbit.enabled = !this.locked;
       const { fx, fz } = horizontalAxes(this.walker.yaw);
       const d = (frame?.unit ?? 1) * ORBIT_TARGET_AHEAD;
       this.orbit.target.set(this.camera.position.x + fx * d, this.camera.position.y, this.camera.position.z + fz * d);
@@ -124,6 +141,7 @@ export class ViewerControls {
   }
 
   update(dt: number): void {
+    if (this.locked) return;
     const move = keyMove(this.keys);
     const step = (this.frame?.unit ?? 1) * KEY_SPEED * dt;
     if (this._mode === "walk") {
@@ -167,7 +185,7 @@ export class ViewerControls {
   }
 
   private onKey(e: KeyboardEvent, down: boolean): void {
-    if (e.target instanceof HTMLInputElement) return;
+    if (this.locked || e.target instanceof HTMLInputElement) return;
     if (down && !e.repeat && e.code === "KeyM") {
       this.setMode(this._mode === "orbit" ? "walk" : "orbit");
       return;
@@ -186,6 +204,7 @@ export class ViewerControls {
   }
 
   private onPointerDown(e: PointerEvent): void {
+    if (this.locked) return;
     if (this._mode !== "walk") {
       // OrbitControls reads these on every move; its own pointerdown listener ran first
       const touch = e.pointerType === "touch";
@@ -199,7 +218,7 @@ export class ViewerControls {
   }
 
   private onPointerMove(e: PointerEvent): void {
-    if (this._mode !== "walk") return;
+    if (this.locked || this._mode !== "walk") return;
     const d = this.gestures.move({ id: e.pointerId, x: e.clientX, y: e.clientY });
     if (!d.lookX && !d.lookY && !d.forward && !d.strafe) return;
     const touch = e.pointerType === "touch";
@@ -213,7 +232,7 @@ export class ViewerControls {
   }
 
   private onWheel(e: WheelEvent): void {
-    if (this._mode !== "walk") return;
+    if (this.locked || this._mode !== "walk") return;
     e.preventDefault();
     const distance = -e.deltaY * WHEEL_STEP * (this.frame?.unit ?? 1);
     this.walker = walk(this.walker, distance, 0, this.frame?.floor ?? null);

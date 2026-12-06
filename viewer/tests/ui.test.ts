@@ -56,6 +56,10 @@ describe("URL parameters", () => {
       mode: "orbit",
       stats: false,
       foreignUrl: false,
+      render: "auto",
+      budget: null,
+      dpr: null,
+      bench: false,
       asOf: null,
       state: "",
     });
@@ -66,6 +70,20 @@ describe("URL parameters", () => {
     expect(p).toMatchObject({ scene: "a/b.spz", quality: "m.json", sceneGiven: true, mode: "walk", stats: true });
     expect(parseParams("?stats=0", BASE).stats).toBe(false);
     expect(parseParams("?stats", BASE).stats).toBe(true);
+  });
+
+  it("reads the performance switches (KAN-87)", () => {
+    /** Given render, budget, dpr and bench in the URL, When parsed, Then valid values are taken and invalid ones fall back. */
+    expect(parseParams("?render=max&budget=300000&dpr=1.5&bench=1", BASE)).toMatchObject({
+      render: "max",
+      budget: 300_000,
+      dpr: 1.5,
+      bench: true,
+    });
+    expect(parseParams("?render=fast&budget=abc&dpr=9", BASE)).toMatchObject({ render: "auto", budget: null, dpr: 3 });
+    expect(parseParams("?budget=10&dpr=0.1", BASE)).toMatchObject({ budget: 10_000, dpr: 0.5 });
+    // the bench shows its numbers, so it switches the fps overlay on as well
+    expect(parseParams("?bench=1", BASE).stats).toBe(true);
   });
 });
 
