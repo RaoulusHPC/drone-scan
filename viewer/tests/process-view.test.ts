@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Processing page helpers (KAN-53, US-038): progress from SSE events, remaining time, next step
-// after exit 20/30.
+// Processing page helpers (KAN-53, US-038): progress from SSE events, remaining time (KAN-93),
+// next step after exit 20/30.
 import { describe, expect, it } from "vitest";
 import {
   type Job,
@@ -11,6 +11,7 @@ import {
   nextStep,
   processHref,
   remainingAt,
+  remainingLine,
   remainingText,
   stageLabel,
 } from "../src/process-view";
@@ -88,6 +89,43 @@ describe("steps", () => {
 });
 
 describe("remaining time", () => {
+  const at = "2026-12-06T10:00:00Z";
+  const t0 = Date.parse(at);
+
+  it("replaces the estimate by every newer one of the running stage (KAN-93)", () => {
+    const first = applyEvent(initialProgress(job()), stageEvent(2, "running", { at, remaining_s: 600 }));
+    const later = "2026-12-06T10:20:00Z";
+    const update = applyEvent(first, stageEvent(2, "running", { at: later, remaining_s: 900, stage_percent: 40 }));
+    expect(update.remaining).toEqual({ seconds: 900, at: Date.parse(later) });
+    expect(remainingLine(update, Date.parse(later) + 60_000)).toBe("noch ca. 14 min");
+  });
+
+  it("never says 'gleich fertig' when the estimate ran out: unknown, step and its duration", () => {
+    // Given an estimate of 10 min for a stage started at t0, When 25 min have passed
+    const running = applyEvent(
+      initialProgress(job()),
+      stageEvent(2, "running", { at, remaining_s: 600, stage_started: at }),
+    );
+    // Then the page admits it does not know and says what runs since when
+    expect(remainingLine(running, t0 + 25 * 60_000)).toBe(
+      "Restzeit unbekannt · 3D-Modell trainieren läuft seit 25 min",
+    );
+  });
+
+  it("shows 'unknown' when the server cannot estimate (null remaining time)", () => {
+    const started = "2026-12-06T09:00:00Z";
+    const unknown = applyEvent(
+      initialProgress(job()),
+      stageEvent(1, "running", { at, remaining_s: null, stage_started: started }),
+    );
+    expect(unknown.unknown).toBe(true);
+    expect(remainingLine(unknown, t0)).toBe("Restzeit unbekannt · Kamerapositionen berechnen läuft seit 1 h 00 min");
+  });
+
+  it("estimates while no event has arrived yet", () => {
+    expect(remainingLine(initialProgress(job({ status: "running" })), t0)).toBe("Restzeit wird geschätzt …");
+  });
+
   it("counts down from the event time on the server clock", () => {
     const at = Date.parse("2026-12-05T10:00:00Z");
     expect(remainingAt({ seconds: 600, at }, at + 120_000)).toBe(480);
@@ -97,7 +135,7 @@ describe("remaining time", () => {
 
   it("is coarse and never negative", () => {
     expect(remainingText(null)).toBe("Restzeit wird geschätzt …");
-    expect(remainingText(-30)).toMatch(/^gleich fertig/);
+    expect(remainingText(-30)).toBe("Restzeit unbekannt");
     expect(remainingText(30)).toBe("noch weniger als 1 min");
     expect(remainingText(61)).toBe("noch ca. 2 min");
     expect(remainingText(3 * 3600 + 5 * 60)).toBe("noch ca. 3 h 05 min");

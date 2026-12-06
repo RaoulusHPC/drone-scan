@@ -33,9 +33,10 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Literal
 
@@ -43,9 +44,11 @@ import structlog
 
 from dronescan.capture.scan import SCAN_FILE, scan_lock
 from dronescan.common import error_catalog as catalog
-from dronescan.common.config import ProfileError, ServerSettings, load_settings
+from dronescan.common.config import ProfileError, ServerSettings, Settings, load_settings
+from dronescan.common.gpu import gpu_name
+from dronescan.common.progress import progress_file, read_progress, started_marker
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
-from dronescan.server.eta import estimate_stages, remaining_s
+from dronescan.server.eta import StageTracker, estimate_stages
 from dronescan.server.procs import process_start_ticks, stop_stage_group
 from dronescan.server.published import publish
 from dronescan.server.scans import move_to_trash, remove_flight
@@ -92,12 +95,15 @@ class JobQueue:
         settings: ServerSettings,
         command: StageCommand = stage_command,
         stage_marker: str = "dronescan",
+        gpu: Callable[[int], str | None] | None = None,
     ) -> None:
         self.store = store
         self.workspace = workspace
         self.settings = settings
         self.command = command
         self.stage_marker = stage_marker  # command-line text of a verifiable stage process
+        self.gpu = gpu  # GPU model name per nvidia-smi index (remaining time, KAN-93)
+        self._gpus: dict[int, str | None] = {}  # worker thread only
         self._lock = threading.Lock()  # guards the fields below and every job state change
         self._imports_done = threading.Condition(self._lock)
         self._importing: Counter[str] = Counter()  # running flight imports per scan
@@ -367,8 +373,14 @@ class JobQueue:
         while job.stages_done < len(job.stages):
             index = job.stages_done
             stage = job.current_stage = job.stages[index]
-            self._stage_event(job, index, None, "running", remaining_s(self._estimates(job), index))
-            code, manifest, skipped = self._run_stage(job, stage, scan_dir, log_path)
+            tracker = self._tracker(job, index)
+            started = datetime.now(UTC)
+            remaining = tracker.remaining(None, tracker.started)
+            tracker.sent(remaining, tracker.started)
+            self._stage_event(job, index, None, "running", remaining, started=started)
+            code, manifest, skipped = self._run_stage(
+                job, index, scan_dir, log_path, tracker, started
+            )
             with self._lock:
                 stopping, cancelled = self._stopping, job.id in self._cancelled
                 self._cancelled.discard(job.id)
@@ -406,11 +418,22 @@ class JobQueue:
         self._finish(job, "succeeded")
 
     def _run_stage(
-        self, job: Job, stage: str, scan_dir: Path, log_path: Path
+        self,
+        job: Job,
+        index: int,
+        scan_dir: Path,
+        log_path: Path,
+        tracker: StageTracker,
+        started: datetime,
     ) -> tuple[int, Manifest | None, bool]:
         """Run one stage process; returns exit code, its manifest and whether it was cached."""
+        stage = job.stages[index]
         manifest_path = scan_dir / stage / MANIFEST_NAME
         before = load_manifest(manifest_path)
+        progress = progress_file(scan_dir / stage)
+        with contextlib.suppress(OSError):  # left over from an interrupted run
+            for old in (progress, started_marker(scan_dir / stage)):
+                old.unlink(missing_ok=True)
         command = self.command(stage, scan_dir, job.profile, job.force)
         with log_path.open("ab") as output:
             proc = subprocess.Popen(
@@ -428,11 +451,14 @@ class JobQueue:
             if interrupt:  # cancelled between claiming the job and starting the process
                 self._signal(proc, signal.SIGINT)
             try:
-                code = proc.wait()
+                code = self._wait(proc, job, index, progress, tracker, started)
             finally:
                 with self._lock:
                     self._running = None
                 job.stage_pgid = job.stage_started = None
+                with contextlib.suppress(OSError):
+                    for done in (progress, started_marker(scan_dir / stage)):
+                        done.unlink(missing_ok=True)
         manifest = load_manifest(manifest_path)
         skipped = (
             code == 0
@@ -441,6 +467,43 @@ class JobQueue:
             and before.finished == manifest.finished
         )
         return code, manifest, skipped
+
+    def _wait(
+        self,
+        proc: subprocess.Popen[bytes],
+        job: Job,
+        index: int,
+        progress: Path,
+        tracker: StageTracker,
+        started: datetime,
+    ) -> int:
+        """Wait for the stage; meanwhile send updated remaining times from its progress file.
+
+        Runs without ``self._lock``: reading the file must not block cancel or uploads. Only
+        ``proc.wait`` ends the loop: a failing update must not lose track of the stage process.
+        """
+        marker = started_marker(progress.parent.parent)
+        waiting = True  # a GPU stage may wait for the GPU lock first (marker ends that)
+        while True:
+            try:
+                return proc.wait(self.settings.progress_poll_s)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                state = read_progress(progress)
+                now = time.monotonic()
+                if waiting and marker.exists():
+                    since = max(0.0, time.time() - marker.stat().st_mtime)
+                    waiting, started = False, datetime.now(UTC) - timedelta(seconds=since)
+                    tracker.restart(now - since)
+                remaining = tracker.remaining(state, now)
+                if tracker.due(remaining, now):
+                    tracker.sent(remaining, now)
+                    fraction = tracker.fraction(state)
+                    percent = None if fraction is None else round(100 * fraction, 1)
+                    self._stage_event(job, index, None, "running", remaining, percent, started)
+            except Exception as exc:  # only the type: messages may contain paths
+                log.warning("progress_update_failed", job_id=job.id, error_type=type(exc).__name__)
 
     def _signal(self, proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
         """Send ``sig`` to the stage's process group; escalate to SIGKILL after the grace time."""
@@ -459,18 +522,24 @@ class JobQueue:
 
         threading.Thread(target=kill_late, name="stage-kill", daemon=True).start()
 
-    def _estimates(self, job: Job) -> list[float | None]:
-        """Seconds per stage of ``job`` (KAN-53); start values from the job's profile."""
-        models = self.settings.eta
-        if job.profile is not None:
-            with contextlib.suppress(ProfileError, ValueError):
-                models = load_settings(job.profile).server.eta
-        try:
-            return estimate_stages(
-                self.workspace, job.scan_id, job.stages, job.profile or "", models
-            )
-        except OSError:  # workspace not readable: progress without a remaining time
-            return [None] * len(job.stages)
+    def _tracker(self, job: Job, index: int) -> StageTracker:
+        """Remaining time of ``job`` from stage ``index`` on (KAN-53, KAN-93), with the
+        settings of the job's profile (None: the default profile, as the stage process)."""
+        estimates: list[float | None] = [None] * len(job.stages)
+        settings: Settings | None = None
+        with contextlib.suppress(ProfileError, ValueError):
+            settings = load_settings(job.profile)
+        if settings is not None:
+            device = settings.gpu_device
+            if device not in self._gpus:
+                self._gpus[device] = (self.gpu or gpu_name)(device)
+            with contextlib.suppress(OSError):  # workspace not readable: no remaining time
+                estimates = estimate_stages(
+                    self.workspace, job.scan_id, job.stages, settings, self._gpus[device]
+                )
+        server = settings.server if settings is not None else self.settings
+        model = server.eta.get(job.stages[index]) if settings is not None else None
+        return StageTracker.for_stage(estimates, index, model, server, time.monotonic())
 
     def _retry_profile(self, job: Job) -> str | None:
         if job.oom_retried:
@@ -517,6 +586,8 @@ class JobQueue:
         manifest: Manifest | None,
         status: StageStatus | None,
         remaining: float | None = None,
+        percent: float | None = None,
+        started: datetime | None = None,
     ) -> None:
         """Save ``job`` with a stage event; ``status`` None: the manifest's status."""
         event = JobEvent(
@@ -529,6 +600,8 @@ class JobQueue:
             stage_count=len(job.stages),
             percent=job.progress,
             remaining_s=remaining,
+            stage_percent=percent,
+            stage_started=started,
         )
         if manifest is not None:
             event.warnings, event.hints = list(manifest.warnings), list(manifest.hints)

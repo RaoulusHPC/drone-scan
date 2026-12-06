@@ -19,8 +19,7 @@ import {
   clockOffset,
   initialProgress,
   nextStep,
-  remainingAt,
-  remainingText,
+  remainingLine,
   stepText,
   stepTone,
 } from "./process-view";
@@ -201,7 +200,7 @@ function renderRemaining(): void {
     ui.remaining.textContent = "Wartet, bis die Grafikkarte frei ist …";
     return;
   }
-  ui.remaining.textContent = remainingText(remainingAt(progress.remaining, Date.now() + offsetMs));
+  ui.remaining.textContent = remainingLine(progress, Date.now() + offsetMs);
 }
 
 function renderProgress(): void {

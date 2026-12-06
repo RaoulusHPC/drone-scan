@@ -13,12 +13,14 @@ their VRAM must be bounded by profile parameters (e.g. ``sfm.max_image_edge_px``
 from __future__ import annotations
 
 import importlib
+import subprocess
 from types import ModuleType
 
 from dronescan.common.config import Settings
 
 GIB = 1024**3
 MIN_FP16_CAPABILITY = (7, 0)  # sm_70 (Volta) and newer; Pascal (sm_61) stays fp32, ADR-0010
+_SMI_TIMEOUT_S = 10
 
 
 class GpuUnavailableError(RuntimeError):
@@ -79,3 +81,28 @@ def use_fp16(settings: Settings, compute_capability: tuple[int, int]) -> bool:
     Pass the capability of the same device that `apply_vram_limit` used.
     """
     return settings.gpu.allow_fp16 and compute_capability >= MIN_FP16_CAPABILITY
+
+
+def gpu_name(index: int) -> str | None:
+    """Model name of GPU ``index`` (nvidia-smi order), e.g. "NVIDIA GeForce GTX 1060 6GB".
+
+    Without nvidia-smi or GPU: None. Local only, no network; used for the remaining-time
+    estimate (KAN-93), which must not depend on PyTorch.
+    """
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_SMI_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        number, _, name = line.partition(",")
+        if number.strip() == str(index) and name.strip():
+            return name.strip()
+    return None

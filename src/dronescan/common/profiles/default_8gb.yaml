@@ -67,6 +67,7 @@ splat: # stage recon (KAN-41); unmeasured on an 8 GB card: estimate ~4.5-5 GiB t
   oom_retry_image_edge_px: 960
   timeout_s: 21600
   eval_at: [] # quality curve: held-out PSNR/SSIM at these iterations (make bench, KAN-27)
+  progress_every: 100 # progress file for the remaining time (KAN-93)
 compress: # stage compress (KAN-42): SPZ for phones, CPU only
   max_gaussians: 1500000 # Q-7: <= 1.5 M Gaussians for >= 30 fps on mid-range Android
   min_opacity: 0.005 # ~1 LSB of the 8-bit alpha: hardly visible
@@ -90,11 +91,36 @@ server: # `drone-scan serve` (KAN-52): REST API + job queue; LAN only with --lan
   lan_session_days: 30 # a paired phone stays paired this long
   lan_pair_failures_per_min: 5 # then /pair answers 429
   oom_retry_profile: low_vram_6gb # exit 30: the queue retries the stage once with it
-  # Remaining-time start estimate per stage (KAN-53): fixed_s + per_video_s * video seconds.
-  # Spike 01 (GTX 1060, 86 s clip) scaled to 30 000 iterations; earlier runs with this profile
-  # correct the values (median ratio).
+  # Remaining time (KAN-53, KAN-93): start estimate per stage on the GTX 1060, then
+  # extrapolated from the progress file of the running stage.
+  eta_min_fraction: 0.03 # before: start estimate only (too few samples)
+  eta_blend_until: 0.25 # start estimate and extrapolation blended up to 25 % progress
+  progress_poll_s: 5
+  progress_event_s: 60 # at most one new remaining time per minute ...
+  progress_event_change: 0.1 # ... unless it changed by more than 10 %
+  # Runtime factor per stage relative to the GTX 1060 (stages not listed: 1; CPU parts such as
+  # the COLMAP mapper do not get faster with the GPU).
+  eta_gpu:
+    # recon measured in make bench (KAN-27, kurz.mp4): 721 s vs. ~2700 s on the GTX 1060.
+    # sfm provisional: extraction/matching (~45 % of sfm) x FP32 ratio 4.4/9.1, mapper on the CPU.
+    RTX 2070 SUPER: { recon: 0.27, sfm: 0.77 }
+    # RTX 2060 provisional, unmeasured: the RTX 2070 SUPER values x FP32 ratio 9.1/6.5.
+    RTX 2060: { recon: 0.38, sfm: 0.82 }
+  # Spike 01 (GTX 1060, 86 s clip) scaled to 30 000 iterations and 2.5 M Gaussians (not
+  # measured; the curve below is the one of the 15 000-iteration run).
+  # Earlier runs with this profile and GPU correct the values (median ratio).
   eta:
     ingest: { fixed_s: 5, per_video_s: 0.5 }
-    sfm: { fixed_s: 30, per_video_s: 8.5 }
-    recon: { fixed_s: 6700, per_video_s: 0.4 }
-    compress: { fixed_s: 30, per_video_s: 0 }
+    sfm:
+      fixed_s: 30
+      per_keyframe_s: 3.6 # mapper
+      per_pair_s: 0.042 # matching
+      phases: { extract: 0.02, match: 0.43, map: 0.55 }
+    recon:
+      fixed_s: 60
+      per_iteration_s: 0.22
+      phases: { train: 1 }
+      # Training slows down while MCMC grows the Gaussians up to the cap (spike-01 6.2: 0.10 s
+      # per iteration at the start, 0.25 s from iteration 8000 of 15 000 on): (progress, time).
+      curve: [[0, 0.02], [0.033, 0.037], [0.2, 0.128], [0.367, 0.245], [0.467, 0.337], [0.533, 0.415], [1, 1]]
+    compress: { fixed_s: 30 }

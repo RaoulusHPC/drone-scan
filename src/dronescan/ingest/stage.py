@@ -131,6 +131,7 @@ class IngestStage(Stage):
             log.info("flight_ingested", flight=flight.id, **summary.counts)
 
         scan_quality = aggregate_scan_quality(qualities)
+        ctx.metrics["keyframes"] = total  # remaining time of the later stages (KAN-93)
         ctx.metrics["quality"] = scan_quality.model_dump(mode="json")
         for quality in qualities:
             if quality.overall is not TrafficLight.GREEN:

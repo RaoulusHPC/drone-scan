@@ -34,6 +34,7 @@ from dronescan.common.gpu_lock import (
     gpu_lock,
     lock_path,
 )
+from dronescan.common.progress import started_marker
 from dronescan.common.stage import ExitCode, Manifest, Stage, StageContext, StageResult, run_stage
 from tests.conftest import fake_card_uuid
 
@@ -518,6 +519,8 @@ def test_lock_wait_is_recorded_in_the_manifest(
         "gpu_lock_wait_s"
         not in run_stage(GpuProbeStage(lock_file), scan, settings).manifest.metrics
     )
+    marker = started_marker(scan / GpuProbeStage.name)
+    assert not marker.exists()  # no wait: the stage started with its process
     patient = replace_timeout(settings, GENEROUS_S)
     with holder_process(lock_file) as holder:
         thread = threading.Thread(
@@ -532,6 +535,7 @@ def test_lock_wait_is_recorded_in_the_manifest(
     assert not thread.is_alive()
     waited = read_probe_manifest(scan).metrics["gpu_lock_wait_s"]
     assert waited >= 0.3
+    assert marker.exists()  # remaining time (KAN-93): the computation started after the wait
 
 
 class GatedStage(Stage):

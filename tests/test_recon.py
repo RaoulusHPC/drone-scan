@@ -25,6 +25,7 @@ from typer.testing import CliRunner
 
 from dronescan.cli import app
 from dronescan.common.config import Settings, load_settings
+from dronescan.common.progress import StageProgress, progress_file, read_progress
 from dronescan.common.stage import (
     GPU_OOM_HINT,
     RAM_OOM_HINT,
@@ -371,7 +372,9 @@ def test_trainer_container_is_offline_unprivileged_and_on_gpu_0(
     assert call[call.index("--gpus") + 1] == "device=0"
     assert call[call.index("--pull") + 1] == "never"
     assert call[call.index(WORKER_IMAGE) + 1 : call.index(WORKER_IMAGE) + 3] == ["sh", "-c"]
-    assert call[-8:-6] == ["--scene", "/recon/undistorted/sparse"]
+    assert call[-10:-8] == ["--scene", "/recon/undistorted/sparse"]
+    assert call[-2:] == ["--progress", "/progress/progress.json"]  # remaining time (KAN-93)
+    assert any(arg.endswith("target=/progress") for arg in call)
 
 
 @pytest.mark.usefixtures("block_network")
@@ -886,6 +889,10 @@ def test_profile_values_stay_within_5_5_gib_per_process(tmp_path: Path) -> None:
     assert metrics["peak_vram_source"] == "process"
     assert result.manifest.peak_vram_mb is not None
     assert result.manifest.peak_vram_mb <= MAX_PROCESS_MIB
+    # the trainer reports its iterations for the remaining time (KAN-93)
+    assert read_progress(progress_file(scan / "recon")) == StageProgress(
+        phase="train", done=300, total=300
+    )
     print(f"\nprofile peak: {result.manifest.peak_vram_mb:.0f} MiB, {metrics}")
 
 
