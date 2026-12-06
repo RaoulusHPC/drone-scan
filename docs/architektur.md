@@ -403,7 +403,7 @@ Propellerschutz ist Pflicht. Not-Aus liegt auf einem Schalter der Fernsteuerung.
 | 0011 | Projektlizenz **AGPL-3.0-or-later** für den eigenen Code (Copyleft auch bei Netznutzung); fremde Abhängigkeiten weiter nach ADR-0007 | angenommen |
 | 0012 | **Non-commercial/research-only erlaubt** (Non-Profit, Images nur lokal), NVIDIA-Laufzeit erlaubt; Gate markiert NC; Neuprüfung vor jeder Weitergabe oder kommerziellen Nutzung | angenommen |
 | 0013 | LAN-Zugriff nur mit `serve --lan`: TLS über eigene **namensbeschränkte lokale CA**, Kopplung per Einmal-Token/QR → HttpOnly-Sitzungs-Cookie | angenommen |
-| 0014 | **GPU-Lock pro Grafikkarte** (`gpu-<uuid>.lock`, Karte aus `DRONESCAN_GPU_DEVICE` über nvidia-smi): GPU-Jobs laufen nie parallel auf derselben Karte | vorgeschlagen |
+| 0014 | **GPU-Lock pro Grafikkarte** (`gpu-<uuid>.lock`, Karte aus `DRONESCAN_GPU_DEVICE` über nvidia-smi): GPU-Jobs laufen nie parallel auf derselben Karte | angenommen |
 
 ---
 

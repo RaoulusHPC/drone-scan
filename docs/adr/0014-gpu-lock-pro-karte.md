@@ -1,6 +1,6 @@
 # ADR-0014: GPU-Lock pro Grafikkarte statt rechnerweit
 
-- **Status:** vorgeschlagen
+- **Status:** angenommen (PO, 2026-12-06)
 - **Datum:** 2026-12-06
 - **Jira:** KAN-92
 
