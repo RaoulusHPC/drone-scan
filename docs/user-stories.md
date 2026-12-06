@@ -353,7 +353,7 @@ Als **Betrachtende (Interessent)** möchte ich dass die Begehung auf meinem Andr
 **Akzeptanzkriterien**
 
 - [ ] Export als komprimierte Szene (z. B. SPZ) mit Begrenzung auf ≤ 1,5 M Gaussians (Pruning).
-- [ ] ≥ 30 fps auf einem Mittelklasse-Android-Gerät (Q-7), gemessen und dokumentiert.
+- [ ] ≥ 30 fps und min ≥ 24 fps auf einem Mittelklasse-Android-Gerät (Q-7, KAN-87), gemessen und dokumentiert.
 
 ### US-028 / KAN-43: PWA-Viewer: Begehung mit Touch-Navigation
 
