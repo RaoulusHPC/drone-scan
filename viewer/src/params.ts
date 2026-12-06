@@ -19,6 +19,10 @@ export interface ViewerParams {
   readonly stats: boolean;
   /** true if `scene` or `quality` pointed to another host and was ignored. */
   readonly foreignUrl: boolean;
+  /** Date of an older model (KAN-91, `asof`, ISO time) and the scan state that explains why;
+   *  null for the current model. */
+  readonly asOf: string | null;
+  readonly state: string;
   readonly render: RenderQuality;
   /** Splat budget (Spark LoD) overriding the default; null = default of the render quality. */
   readonly budget: number | null;
@@ -63,6 +67,7 @@ export function parseParams(search: string, base: string): ViewerParams {
   const quality = rawQuality ? sameOrigin(rawQuality, base) : null;
   const bench = flagOn(q.get("bench"));
   const budget = clampedNumber(q.get("budget"), BUDGET_RANGE);
+  const asOf = q.get("asof");
   return {
     scene: scene ?? DEFAULT_SCENE,
     quality: quality ?? DEFAULT_QUALITY,
@@ -74,5 +79,7 @@ export function parseParams(search: string, base: string): ViewerParams {
     budget: budget === null ? null : Math.round(budget),
     dpr: clampedNumber(q.get("dpr"), DPR_RANGE),
     bench,
+    asOf: asOf && !Number.isNaN(Date.parse(asOf)) ? asOf : null,
+    state: q.get("state") ?? "",
   };
 }

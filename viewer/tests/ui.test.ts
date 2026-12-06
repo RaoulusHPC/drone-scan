@@ -60,6 +60,8 @@ describe("URL parameters", () => {
       budget: null,
       dpr: null,
       bench: false,
+      asOf: null,
+      state: "",
     });
   });
 

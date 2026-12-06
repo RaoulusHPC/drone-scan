@@ -24,6 +24,7 @@ import {
   stepText,
   stepTone,
 } from "./process-view";
+import { type ModelState, type PublishedModel, isOlderModel, modelHref, olderModelText } from "./model-view";
 import { registerServiceWorker } from "./pwa";
 import { renderQuality } from "./quality-panel";
 import {
@@ -87,6 +88,9 @@ const ui = {
   replaceChoice: el<HTMLParagraphElement>("replace-choice"),
   replaceSelect: el<HTMLSelectElement>("replace-select"),
   uploadLink: el<HTMLAnchorElement>("upload-link"),
+  lastModel: el<HTMLElement>("last-model"),
+  lastModelText: el<HTMLParagraphElement>("last-model-text"),
+  lastModelLink: el<HTMLAnchorElement>("last-model-link"),
 };
 
 // source code notice (KAN-74, AGPL-3.0 section 13), as on the other pages
@@ -102,6 +106,26 @@ let job: Job | null = null;
 let offsetMs = 0; // server clock minus phone clock
 let qualityLoaded = false;
 let wakeLock: WakeLockSentinel | null = null;
+let model: PublishedModel | null = null; // last successfully computed model (KAN-91)
+
+/** The older model stays open while a job waits or runs, failed or videos are newer. */
+function showLastModel(state: ModelState): void {
+  const older = isOlderModel(model, state) ? model : null;
+  ui.lastModel.hidden = !older;
+  if (!older) return;
+  ui.lastModelText.textContent = olderModelText(older.finished, state);
+  ui.lastModelLink.href = modelHref(scanId, older, state);
+}
+
+/** Model after a job ended; null if the server has none (or is gone). */
+async function fetchModel(): Promise<PublishedModel | null> {
+  try {
+    const response = await fetch(`/api/scans/${encodeURIComponent(scanId)}/model`);
+    return response.ok ? ((await response.json()) as PublishedModel) : null;
+  } catch {
+    return null;
+  }
+}
 
 function list(items: readonly string[]): HTMLLIElement[] {
   return items.map((text) => Object.assign(document.createElement("li"), { textContent: text }));
@@ -214,6 +238,7 @@ function onEvent(message: MessageEvent<string>): void {
   if (event.type === "stage" && event.stage === "ingest" && event.stage_status === "running") qualityLoaded = false;
   progress = applyEvent(progress, event);
   renderProgress();
+  if (event.status === "queued" || event.status === "running") showLastModel(event.status);
   if (event.type === "job" && FINAL.has(event.status)) {
     // A resumed job replays its earlier final event first: only a final job ends the page.
     const streamed = source;
@@ -237,6 +262,7 @@ function follow(current: Job): void {
   qualityLoaded = false;
   ui.startPanel.hidden = true;
   ui.resultPanel.hidden = true;
+  showLastModel(current.status === "queued" ? "queued" : "running");
   if (progress.steps[0]?.status === "pending" || progress.steps[0]?.status === "running") ui.quality.hidden = true;
   document.body.dataset["state"] = "running";
   renderProgress();
@@ -272,14 +298,20 @@ function showNext(step: NextStep, finished: Job): void {
   ui.resultCause.hidden = !ui.resultCause.textContent;
   ui.resultHints.replaceChildren(...list(finished.hints));
   ui.resultLink.hidden = ui.resultButton.hidden = true;
+  showLastModel(finished.status === "succeeded" ? "ready" : finished.status);
   // exit 20 (recording insufficient): the bad video can be removed instead of only adding another
   ui.replaceButton.hidden = !(finished.status === "failed" && finished.exit_code === 20);
   if (step.action === "walkthrough" || step.action === "upload") {
-    Object.assign(ui.resultLink, {
-      hidden: false,
-      textContent: step.label,
-      href: step.action === "walkthrough" ? walkthroughHref(finished.scan_id) : uploadHref(finished.scan_id),
-    });
+    Object.assign(ui.resultLink, { hidden: step.action === "walkthrough", textContent: step.label, href: uploadHref(finished.scan_id) });
+    if (step.action === "walkthrough") {
+      // the new model is published before the job reports success: open that copy (the stage
+      // results only on a server without published models)
+      void fetchModel().then((fresh) => {
+        model = fresh ?? model;
+        const href = fresh ? modelHref(finished.scan_id, fresh) : walkthroughHref(finished.scan_id);
+        Object.assign(ui.resultLink, { hidden: false, href });
+      });
+    }
   } else if (step.action === "retry" || step.action === "resume") {
     Object.assign(ui.resultButton, { hidden: false, disabled: false, textContent: step.label });
   }
@@ -408,7 +440,8 @@ function showStart(scan: ScanSummary): void {
       ? "Die Begehung ist fertig. Verarbeiten ist nur nötig, wenn neue Videos dazugekommen sind."
       : "Aus den Videos entsteht ein 3D-Modell für die Begehung. Die Verarbeitung läuft auf dem Laptop; diese Seite kann offen bleiben oder später wieder geöffnet werden.";
   ui.startWalkthrough.hidden = scan.status !== "ready";
-  ui.startWalkthrough.href = walkthroughHref(scan.id);
+  ui.startWalkthrough.href = scan.model ? modelHref(scan.id, scan.model) : walkthroughHref(scan.id);
+  showLastModel(scan.status);
 }
 
 async function load(): Promise<void> {
@@ -424,6 +457,8 @@ async function load(): Promise<void> {
     const scan = scans.find((s) => s.id === scanId);
     if (!scan) throw new UploadError("Diesen Scan gibt es nicht (mehr). Abhilfe: in „Alle Scans“ einen Scan auswählen.", null, [], false);
     ui.scanName.textContent = scan.name;
+    model = scan.model ?? null;
+    showLastModel(scan.status);
     const jobs = (await (await request(`/api/jobs?scan_id=${encodeURIComponent(scanId)}`)).json()) as Job[];
     const latest = jobs[0];
     if (latest && !FINAL.has(latest.status)) {

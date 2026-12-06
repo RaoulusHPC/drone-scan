@@ -30,6 +30,7 @@ from dronescan.capture.scan import (
     write_scan,
 )
 from dronescan.common.stage import MANIFEST_NAME, load_manifest
+from dronescan.server.published import MODEL_DIR
 from dronescan.server.store import Job
 
 ScanStatus = Literal[
@@ -114,7 +115,8 @@ def remove_flight(scan_dir: Path, flight_id: str) -> list[Path]:
 
     Under the scan lock (waits for a running upload into the same scan): (1) the manifests of
     the stages that depend on the flights are renamed away, so the next job recomputes them and
-    the scan is no longer ``ready``; (2) the flight leaves ``scan.yaml`` atomically; (3) its video
+    the scan is no longer ``ready``, and the published model (KAN-91) that still shows the flight;
+    (2) the flight leaves ``scan.yaml`` atomically; (3) its video
     and its ``ingest/<id>`` results are renamed. A crash after (2) leaves unlisted directories
     that ``purge_orphan_flights`` removes at server start; before (2) the flight is still whole.
     Raises ``ScanError`` (scan gone or unreadable) or ``FlightNotFoundError``.
@@ -128,6 +130,8 @@ def remove_flight(scan_dir: Path, flight_id: str) -> list[Path]:
             manifest = scan_dir / stage / MANIFEST_NAME
             if manifest.exists():
                 trash.append(_into_trash(scan_dir, manifest))
+        if (scan_dir / MODEL_DIR).exists():  # the flight may have been removed for privacy
+            trash.append(_into_trash(scan_dir, scan_dir / MODEL_DIR))
         meta.flights = [flight for flight in meta.flights if flight.id != flight_id]
         write_scan(scan_dir, meta)
         for path in (scan_dir / "flights" / flight_id, scan_dir / "ingest" / flight_id):

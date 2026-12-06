@@ -26,6 +26,7 @@ import {
   uploadHref,
   walkthroughHref,
 } from "./scans-view";
+import { isOlderModel, modelHref, olderModelText } from "./model-view";
 import { processHref } from "./process-view";
 import { UploadError, apiError } from "./upload-client";
 
@@ -113,22 +114,28 @@ function card(scan: ScanSummary): HTMLLIElement {
     textContent: `Angelegt ${formatDate(scan.created)} · ${flightsText(scan.flights)} · ${formatSize(scan.size_bytes)}`,
   });
   const notes = node("p", { className: "notes-preview", textContent: scan.notes, hidden: !scan.notes });
+  const older = isOlderModel(scan.model, scan.status) ? scan.model : null;
+  const modelLine = node("p", { className: "model-note", textContent: older ? olderModelText(older.finished, scan.status) : "", hidden: !older });
 
   const actions = node("div", { className: "actions" });
   if (scan.status === "ready") {
-    actions.append(node("a", { className: "button primary", href: walkthroughHref(scan.id), textContent: "Begehung öffnen" }));
+    const href = scan.model ? modelHref(scan.id, scan.model) : walkthroughHref(scan.id);
+    actions.append(node("a", { className: "button primary", href, textContent: "Begehung öffnen" }));
   }
   if (scan.status === "queued" || scan.status === "running") {
     actions.append(node("a", { className: "button primary", href: processHref(scan.id), textContent: "Fortschritt ansehen" }));
   } else if (scan.status !== "empty" && scan.status !== "ready") {
     actions.append(node("a", { className: "button primary", href: processHref(scan.id), textContent: "Verarbeiten" }));
   }
+  if (older) {
+    actions.append(node("a", { className: "button last-model", href: modelHref(scan.id, older, scan.status), textContent: "Letzten Stand öffnen" }));
+  }
   actions.append(node("a", { className: "button", href: uploadHref(scan.id), textContent: "Video hochladen" }));
   const remove = node("button", { type: "button", className: "button danger delete-button", textContent: "Löschen" });
   remove.addEventListener("click", () => confirmDelete(scan));
   actions.append(remove);
 
-  item.append(node("header", {}, node("h2", { textContent: scan.name }), badge), meta, notes, actions, editor(scan), flightsPanel(scan));
+  item.append(node("header", {}, node("h2", { textContent: scan.name }), badge), meta, notes, modelLine, actions, editor(scan), flightsPanel(scan));
   return item;
 }
 

@@ -98,6 +98,12 @@
   color: var(--muted);
 }
 
+.model-note {
+  margin: 0.4rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
 .notes-preview {
   margin: 0.4rem 0 0;
   white-space: pre-wrap;
