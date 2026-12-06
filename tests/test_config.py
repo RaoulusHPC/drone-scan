@@ -14,6 +14,7 @@ from dronescan.common.config import (
     ProfileError,
     Settings,
     available_profiles,
+    is_preview_profile,
     load_settings,
 )
 
@@ -375,15 +376,52 @@ def test_preview_profile_differs_from_low_vram_only_in_iterations() -> None:
     assert preview.model_dump(exclude=ignore) == full.model_dump(exclude=ignore)
 
 
-def test_shipped_profiles_name_the_preview_profile() -> None:
-    """Given the shipped profiles,
-    When the server looks up its preview profile,
-    Then every profile names one that exists and is marked as preview.
+@pytest.mark.parametrize("name", ["low_vram_6gb", "default_8gb"])
+def test_preview_of_a_full_profile_reuses_ingest_and_sfm(name: str) -> None:
+    """Given a shipped full profile and the preview profile it names,
+    When the cache keys of ingest and sfm are built with both,
+    Then they are equal: a full run after a preview takes ingest and sfm from the cache, and
+    the preview has the VRAM limit of its full profile; only recon trains fewer iterations.
     """
-    for name in available_profiles():
-        preview = load_settings(name).server.preview_profile
-        assert preview is not None and preview in available_profiles()
-        assert load_settings(preview).preview is True
+    from dronescan.ingest.stage import IngestStage
+    from dronescan.sfm.stage import SfmStage
+
+    full = load_settings(name)
+    preview_name = full.server.preview_profile
+    assert preview_name is not None and preview_name in available_profiles()
+    preview = load_settings(preview_name)
+
+    assert (full.preview, preview.preview) == (False, True)
+    assert preview.server.preview_profile == preview_name
+    for stage in (IngestStage(), SfmStage()):
+        assert stage.params(preview) == stage.params(full)
+    assert preview.vram_limit_gb == full.vram_limit_gb
+    assert preview.splat.max_iterations < full.splat.max_iterations
+
+
+def test_preview_flag_is_not_taken_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Given DRONESCAN_PREVIEW=true,
+    When a full profile is loaded,
+    Then it stays a full profile: only the profile decides what is a preview.
+    """
+    monkeypatch.setenv("DRONESCAN_PREVIEW", "true")
+
+    assert load_settings("low_vram_6gb").preview is False
+    assert is_preview_profile("low_vram_6gb") is False
+    assert is_preview_profile("preview_6gb") is True
+    assert is_preview_profile("gibt_es_nicht") is False
+
+
+def test_extends_with_an_empty_section_is_explained(tmp_path: Path) -> None:
+    """Given an extending profile with an empty section ('splat:' and nothing below),
+    When it is loaded,
+    Then a ProfileError names the section instead of dropping the inherited values.
+    """
+    write_profile(tmp_path, "base", VALID_PROFILE)
+    write_profile(tmp_path, "child", "extends: base\nsplat:\n")
+
+    with pytest.raises(ProfileError, match=r"(?s)splat.*Abhilfe"):
+        load_settings("child", profiles_dir=tmp_path)
 
 
 def test_extends_merges_nested_sections(tmp_path: Path) -> None:

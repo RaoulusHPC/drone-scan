@@ -35,7 +35,7 @@ import structlog
 from pydantic import BaseModel, Field, ValidationError
 
 from dronescan.capture.scan import SCAN_FILE
-from dronescan.common.config import ProfileError, load_settings
+from dronescan.common.config import is_preview_profile
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 
 MODEL_DIR = "model"
@@ -93,11 +93,7 @@ def _is_preview(scan_dir: Path, compress: Manifest) -> bool:
     A profile that no longer loads counts as full quality."""
     recon = load_manifest(scan_dir / "recon" / MANIFEST_NAME)
     usable = recon is not None and recon.status == "ok" and recon.finished <= compress.finished
-    profile = recon.profile if recon is not None and usable else compress.profile
-    try:
-        return load_settings(profile).preview
-    except (ProfileError, ValidationError):
-        return False
+    return is_preview_profile(recon.profile if recon is not None and usable else compress.profile)
 
 
 def is_published(scan_dir: Path) -> bool:

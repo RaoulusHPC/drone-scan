@@ -26,7 +26,7 @@ import {
   uploadHref,
   walkthroughHref,
 } from "./scans-view";
-import { PREVIEW_BADGE, isOlderModel, modelHref, olderModelText } from "./model-view";
+import { isOlderModel, modelBadge, modelHref, olderModelText } from "./model-view";
 import { processHref } from "./process-view";
 import { UploadError, apiError } from "./upload-client";
 
@@ -136,9 +136,10 @@ function card(scan: ScanSummary): HTMLLIElement {
   actions.append(remove);
 
   const header = node("header", {}, node("h2", { textContent: scan.name }), badge);
-  if (scan.model?.preview) {
+  const previewText = modelBadge(scan.model);
+  if (previewText) {
     // the model in the walkthrough is a quick preview (KAN-100)
-    const preview = node("span", { className: "badge preview-badge", textContent: PREVIEW_BADGE });
+    const preview = node("span", { className: "badge preview-badge", textContent: previewText });
     preview.dataset["tone"] = "idle";
     header.append(preview);
   }

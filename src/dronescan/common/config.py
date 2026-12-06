@@ -473,15 +473,18 @@ class ServerSettings(_Section):
 
 
 class _EnvWithoutProfile(EnvSettingsSource):
-    """Env source that ignores ``DRONESCAN_PROFILE``.
+    """Env source that ignores ``DRONESCAN_PROFILE`` and ``DRONESCAN_PREVIEW``.
 
     The profile name only *selects* the YAML file (see `load_settings`); it must
-    not override the name of the profile that was actually loaded.
+    not override the name of the profile that was actually loaded. Whether results are a
+    preview belongs to the profile as well (KAN-100): an environment variable must not mark
+    a full run as preview.
     """
 
     def __call__(self) -> dict[str, Any]:
         data = super().__call__()
         data.pop("profile", None)
+        data.pop("preview", None)
         return data
 
 
@@ -576,6 +579,12 @@ def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """``base`` with ``override`` applied; nested mappings merge, everything else replaces."""
     merged = dict(base)
     for key, value in override.items():
+        if value is None and isinstance(merged.get(key), dict):
+            raise ProfileError(
+                f"Abschnitt '{key}' ist leer und würde den geerbten Abschnitt löschen. "
+                f"Abhilfe: unter '{key}:' die geänderten Werte eingerückt angeben oder die "
+                "Zeile entfernen."
+            )
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = _merge(merged[key], value)
         else:
@@ -601,7 +610,8 @@ def _resolve_profile(name: str, profiles_dir: Path, chain: tuple[str, ...] = ())
             f"Abhilfe: z. B. 'extends: {DEFAULT_PROFILE}' angeben."
         )
     try:
-        return _merge(_resolve_profile(base, profiles_dir, (*chain, name)), data)
+        merged = _resolve_profile(base, profiles_dir, (*chain, name))
+        return _merge(merged, data)
     except ProfileError as exc:
         if chain or "Zyklus" in str(exc):
             raise
@@ -614,6 +624,15 @@ def load_settings(profile: str | None = None, profiles_dir: Path | None = None) 
     data = _resolve_profile(name, profiles_dir or _builtin_profiles_dir())
     data["profile"] = name
     return Settings(**data)
+
+
+def is_preview_profile(profile: str, profiles_dir: Path | None = None) -> bool:
+    """Whether results of ``profile`` are a quick preview (KAN-100). A profile that does not
+    load counts as full quality (its stages fail with the profile error anyway)."""
+    try:
+        return load_settings(profile, profiles_dir).preview
+    except (ProfileError, ValidationError):
+        return False
 
 
 def describe_validation_error(exc: ValidationError, profile: str | None = None) -> str:

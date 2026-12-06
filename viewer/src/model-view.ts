@@ -65,3 +65,8 @@ export function viewerNote(asOf: string | null, state: string, preview: boolean,
   if (asOf) return `${preview ? `${PREVIEW_BADGE} · ` : ""}${olderModelText(asOf, state, timeZone)}`;
   return preview ? PREVIEW_TEXT : null;
 }
+
+/** Badge text next to the scan status in the overview; null for a full model or none. */
+export function modelBadge(model: PublishedModel | null | undefined): string | null {
+  return model?.preview ? PREVIEW_BADGE : null;
+}

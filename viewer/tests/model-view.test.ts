@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Last model stays walkable during a recomputation (KAN-91): links and "Stand vom" notes.
 import { describe, expect, it } from "vitest";
-import { PREVIEW_TEXT, asOfText, isOlderModel, modelHref, modelNote, olderModelText, viewerNote } from "../src/model-view";
+import { PREVIEW_BADGE, PREVIEW_TEXT, asOfText, isOlderModel, modelBadge, modelHref, modelNote, olderModelText, viewerNote } from "../src/model-view";
 import { parseParams } from "../src/params";
 
 const MODEL = { version: "v20261204T204000000000Z-0123abcd", finished: "2026-12-04T20:40:00Z" };
@@ -76,6 +76,14 @@ describe("preview model (KAN-100)", () => {
     expect(viewerNote(params.asOf, params.state, params.preview, "Europe/Berlin")).toBe(
       "Vorschau · Stand vom 04.12.2026, 21:40 · Ein neues Modell wird berechnet.",
     );
+  });
+
+  it("puts a badge next to the scan status in the overview only for a preview", () => {
+    expect(modelBadge(PREVIEW)).toBe(PREVIEW_BADGE);
+    expect(PREVIEW_BADGE).toBe("Vorschau");
+    expect(modelBadge(MODEL)).toBeNull();
+    expect(modelBadge({ ...MODEL, preview: false })).toBeNull();
+    expect(modelBadge(null)).toBeNull();
   });
 
   it("shows nothing for a full model and treats a missing flag as full", () => {

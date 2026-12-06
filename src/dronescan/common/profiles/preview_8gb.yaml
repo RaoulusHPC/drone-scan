@@ -1,0 +1,7 @@
+# Quick preview on 8 GB cards (KAN-100, ADR-0015): every value of default_8gb, but half the
+# training iterations, as preview_6gb against low_vram_6gb. Same ingest and sfm values as the
+# full profile, so a later full run reuses them from the cache. Unmeasured, like default_8gb.
+extends: default_8gb
+preview: true
+splat:
+  max_iterations: 15000
