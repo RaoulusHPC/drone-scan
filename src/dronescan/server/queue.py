@@ -5,7 +5,7 @@
   process group. The server process never touches the GPU: allocator limit, VRAM peak and
   structlog stay per stage process, and a crash of a stage cannot take the server down.
 * GPU concurrency 1: the queue has exactly one worker thread, and the stage runner takes the
-  machine-wide GPU lock (KAN-80) as before. That lock stays the only GPU serialisation, so
+  GPU lock of its card (KAN-80, KAN-92) as before. That lock stays the only GPU serialisation, so
   CLI runs next to the server are covered as well.
 * Cancel: a queued job ends at once; a running stage gets SIGINT (the runner writes its
   manifest and releases the GPU lock, COLMAP/worker containers end via their watchdog) and

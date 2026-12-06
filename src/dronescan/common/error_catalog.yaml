@@ -89,14 +89,21 @@ codes:
   - id: common.gpu_lock_unusable
     exit_code: 1
     scope: common
-    cause: Die GPU-Sperrdatei ist nicht nutzbar (Verzeichnis nicht beschreibbar).
+    cause: >-
+      Die GPU-Sperre ist nicht nutzbar: Verzeichnis nicht beschreibbar, oder die Grafikkarte aus
+      DRONESCAN_GPU_DEVICE ist mit nvidia-smi nicht ermittelbar.
     hints:
-      - "Abhilfe: Verzeichnis prüfen oder DRONESCAN_GPU_LOCK_DIR setzen; die Meldung nennt Details."
+      - >-
+        Abhilfe: Verzeichnis prüfen oder DRONESCAN_GPU_LOCK_DIR setzen bzw. NVIDIA-Treiber prüfen
+        und DRONESCAN_GPU_DEVICE auf einen Index aus `nvidia-smi -L` setzen; die Meldung nennt
+        Details.
     exceptions: [GpuLockError]
   - id: common.gpu_busy
     exit_code: 1
     scope: common
-    cause: Eine andere GPU-Stufe hält die GPU-Sperre länger als gpu.lock_timeout_s (Profil, 1800 s). Ein vorhandenes Manifest wird dabei nicht verändert.
+    cause: >-
+      Eine andere GPU-Stufe hält die GPU-Sperre derselben Grafikkarte länger als
+      gpu.lock_timeout_s (Profil, 1800 s). Ein vorhandenes Manifest wird dabei nicht verändert.
     hints:
       - >-
         Abhilfe: warten, bis die andere Stufe fertig ist (`docker ps`, `nvidia-smi`), und neu

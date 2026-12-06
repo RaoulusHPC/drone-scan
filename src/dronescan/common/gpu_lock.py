@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Machine-wide GPU lock: GPU stages never run in parallel (CLAUDE.md rule 2, KAN-80).
+"""GPU lock per card: GPU stages never run in parallel on the same card (CLAUDE.md rule 2,
+KAN-80, KAN-92, ADR-0014).
 
-The lock is an ``flock(2)`` on ``gpu.lock`` in the per-user state directory
+The lock is an ``flock(2)`` on ``gpu-<uuid>.lock`` in the per-user state directory
 (``$DRONESCAN_GPU_LOCK_DIR``, else ``$XDG_STATE_HOME/drone-scan``, else
-``~/.local/state/drone-scan``). That is one file per machine and user, independent of
-worktrees and of where a scan lives. Containers mount the same host directory
-(compose.yaml) and point ``DRONESCAN_GPU__LOCK_FILE`` at the mounted path. Properties:
+``~/.local/state/drone-scan``). That is one file per physical card and user, independent of
+worktrees and of where a scan lives; jobs on different cards run in parallel. The card is
+``settings.gpu_device`` (nvidia-smi index, ``DRONESCAN_GPU_DEVICE``) and is resolved to its
+GPU UUID with ``nvidia-smi``, which counts in PCI bus order and ignores
+``CUDA_VISIBLE_DEVICES``; the UUID stays the same when cards are added or moved. Inside a
+container ``nvidia-smi`` shows only the assigned card, at index 0, with its real UUID, so
+containers mount the same host directory (compose.yaml, ``DRONESCAN_GPU_LOCK_DIR``) and use
+``DRONESCAN_GPU_DEVICE=0``. Without ``nvidia-smi`` (machine without NVIDIA tools, CI) the
+machine-wide ``gpu.lock`` of KAN-80 is used. ``DRONESCAN_GPU__LOCK_FILE`` overrides the
+path for all cards (tests). Properties:
 
 * The kernel releases the lock when the holding process dies (even SIGKILL or OOM
   kill), so there is no stale-lock deadlock and no PID file.
@@ -26,6 +34,8 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
+import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
@@ -37,7 +47,11 @@ from dronescan.common.config import Settings
 
 LOCK_DIR_ENV_VAR = "DRONESCAN_GPU_LOCK_DIR"
 STATE_HOME_ENV_VAR = "XDG_STATE_HOME"
-LOCK_FILE_NAME = "gpu.lock"
+LOCK_FILE_NAME = "gpu.lock"  # machine-wide lock, only without nvidia-smi
+NVIDIA_SMI = "nvidia-smi"
+_QUERY = [NVIDIA_SMI, "--query-gpu=index,uuid", "--format=csv,noheader"]
+_QUERY_TIMEOUT_S = 10  # a hanging nvidia-smi must not block the stage forever
+_UUID_PREFIX = "GPU-"
 STATE_SUBDIR = "drone-scan"
 _LOCK_FILE_MODE = 0o666  # reduced by umask; containers may run as another uid than the host user
 _LOCK_DIR_MODE = 0o755
@@ -76,10 +90,53 @@ def _lock_dir() -> Path:
         ) from exc
 
 
+def _card_unknown(index: int, detail: str) -> GpuLockError:
+    return GpuLockError(
+        f"Die Grafikkarte {index} für die GPU-Sperre ist nicht ermittelbar ({detail}).",
+        "NVIDIA-Treiber prüfen ('nvidia-smi' muss die Karten auflisten) und "
+        "DRONESCAN_GPU_DEVICE auf einen Index aus 'nvidia-smi -L' setzen.",
+    )
+
+
+def card_uuid(index: int) -> str | None:
+    """GPU UUID of nvidia-smi card ``index`` (PCI bus order); None without nvidia-smi."""
+    # nvidia-smi ignores CUDA_VISIBLE_DEVICES; dropped anyway so the index stays the physical one
+    env = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+    try:
+        result = subprocess.run(
+            _QUERY, capture_output=True, text=True, timeout=_QUERY_TIMEOUT_S, env=env, check=False
+        )
+    except FileNotFoundError:
+        return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise _card_unknown(index, type(exc).__name__) from exc
+    if result.returncode != 0:
+        raise _card_unknown(index, f"nvidia-smi endete mit Code {result.returncode}")
+    for line in result.stdout.splitlines():
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) == 2 and fields[0] == str(index) and fields[1]:
+            return fields[1]
+    raise _card_unknown(index, "Index nicht in der Liste von nvidia-smi")
+
+
+def card_lock_name(uuid: str) -> str:
+    """File name of the lock of the card with GPU UUID ``uuid``."""
+    bare = uuid.removeprefix(_UUID_PREFIX)
+    return f"gpu-{re.sub(r'[^A-Za-z0-9-]', '_', bare).lower()}.lock"
+
+
 def lock_path(settings: Settings) -> Path:
-    """``settings.gpu.lock_file`` or the default ``gpu.lock`` in the per-user state directory."""
+    """``settings.gpu.lock_file``, else the lock of card ``settings.gpu_device`` in the per-user
+    state directory (``gpu.lock`` for the whole machine without nvidia-smi)."""
     configured = settings.gpu.lock_file
-    return configured if configured is not None else _lock_dir() / LOCK_FILE_NAME
+    if configured is not None:
+        return configured
+    directory = _lock_dir()
+    uuid = card_uuid(settings.gpu_device)
+    if uuid is None:
+        log.info("gpu_lock_machine_wide", reason="nvidia-smi missing")
+        return directory / LOCK_FILE_NAME
+    return directory / card_lock_name(uuid)
 
 
 def _cannot_use(path: Path, exc: OSError) -> GpuLockError:
@@ -124,19 +181,19 @@ def gpu_lock(path: Path, timeout_s: float, poll_s: float) -> Iterator[bool]:
             except OSError as exc:  # e.g. ENOLCK: the lock itself does not work
                 raise _cannot_use(path, exc) from exc
             if not waited:
-                log.info("gpu_lock_waiting", timeout_s=timeout_s)
+                log.info("gpu_lock_waiting", lock=path.name, timeout_s=timeout_s)
                 waited = True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise GpuBusyError(
-                    "Eine andere GPU-Stufe läuft noch und belegt die GPU "
+                    "Eine andere GPU-Stufe läuft noch und belegt dieselbe Grafikkarte "
                     f"(Wartezeit von {timeout_s:g} s überschritten).",
                     "Warten, bis der andere Lauf fertig ist (z. B. 'docker ps' bzw. 'nvidia-smi'), "
                     "und die Stufe erneut starten, oder die Wartezeit mit "
                     "DRONESCAN_GPU__LOCK_TIMEOUT_S erhöhen.",
                 )
             _sleep(min(poll_s, remaining))
-        log.info("gpu_lock_acquired", waited=waited)
+        log.info("gpu_lock_acquired", lock=path.name, waited=waited)
         try:
             yield waited
         finally:
@@ -148,5 +205,5 @@ def gpu_lock(path: Path, timeout_s: float, poll_s: float) -> Iterator[bool]:
 
 
 def stage_gpu_lock(settings: Settings) -> AbstractContextManager[bool]:
-    """`gpu_lock` configured from ``settings``."""
+    """`gpu_lock` on the card of ``settings.gpu_device``, configured from ``settings``."""
     return gpu_lock(lock_path(settings), settings.gpu.lock_timeout_s, settings.gpu.lock_poll_s)

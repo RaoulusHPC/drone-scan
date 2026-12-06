@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""GPU lock (KAN-80): GPU stages never run in parallel, crashes release the lock.
+"""GPU lock (KAN-80, KAN-92): GPU stages never run in parallel on the same card, jobs on
+different cards do, crashes release the lock.
 
 No test relies on timing races: other holders are separate processes that report
 via a pipe when they hold the lock, and waits use generous timeouts.
@@ -25,8 +26,16 @@ import pytest
 
 from dronescan.common import gpu_lock as gpu_lock_module
 from dronescan.common.config import Settings, load_settings
-from dronescan.common.gpu_lock import GpuBusyError, GpuLockError, gpu_lock, lock_path
+from dronescan.common.gpu_lock import (
+    GpuBusyError,
+    GpuLockError,
+    card_lock_name,
+    card_uuid,
+    gpu_lock,
+    lock_path,
+)
 from dronescan.common.stage import ExitCode, Manifest, Stage, StageContext, StageResult, run_stage
+from tests.conftest import fake_card_uuid
 
 GENEROUS_S = 60.0
 POLL_S = 0.01
@@ -232,16 +241,19 @@ def test_read_only_lock_file_of_other_uid_still_locks(lock_file: Path) -> None:
         assert not can_lock(lock_file)
 
 
-def test_default_lock_is_one_file_per_machine(tmp_path: Path) -> None:
-    """Given XDG_STATE_HOME, then the default lock is gpu.lock below drone-scan there,
-    independent of any scan or worktree location."""
-    assert lock_path(load_settings()) == tmp_path / "xdg-state" / "drone-scan" / "gpu.lock"
+CARD0 = card_lock_name(fake_card_uuid(0))
+
+
+def test_default_lock_is_one_file_per_card(tmp_path: Path) -> None:
+    """Given XDG_STATE_HOME, then the default lock is the file of card 0 below drone-scan
+    there, independent of any scan or worktree location."""
+    assert lock_path(load_settings()) == tmp_path / "xdg-state" / "drone-scan" / CARD0
 
 
 def test_lock_dir_env_overrides_state_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Given DRONESCAN_GPU_LOCK_DIR (also used by compose.yaml), then it wins."""
     monkeypatch.setenv("DRONESCAN_GPU_LOCK_DIR", str(tmp_path / "locks"))
-    assert lock_path(load_settings()) == tmp_path / "locks" / "gpu.lock"
+    assert lock_path(load_settings()) == tmp_path / "locks" / CARD0
 
 
 def test_default_falls_back_to_home_local_state(
@@ -250,7 +262,7 @@ def test_default_falls_back_to_home_local_state(
     """Given no XDG_STATE_HOME (or a relative one), then ~/.local/state/drone-scan is used."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_STATE_HOME")
-    expected = tmp_path / ".local" / "state" / "drone-scan" / "gpu.lock"
+    expected = tmp_path / ".local" / "state" / "drone-scan" / CARD0
     assert lock_path(load_settings()) == expected
     monkeypatch.setenv("XDG_STATE_HOME", "relative/dir")
     assert lock_path(load_settings()) == expected
@@ -549,9 +561,16 @@ def child_main() -> None:
 
 
 @contextmanager
-def gated_child(scan: Path, lock_file: Path) -> Iterator[subprocess.Popen[str]]:
-    """A separate process running run_stage(GatedStage) that holds the GPU lock inside run()."""
-    env = {**os.environ, "TEST_GATE": "1", "DRONESCAN_GPU__LOCK_FILE": str(lock_file)}
+def gated_child(
+    scan: Path, lock_file: Path | None, extra_env: dict[str, str] | None = None
+) -> Iterator[subprocess.Popen[str]]:
+    """A separate process running run_stage(GatedStage) that holds the GPU lock inside run().
+
+    Without ``lock_file`` the child resolves the lock of its card like a real run.
+    """
+    env = {**os.environ, "TEST_GATE": "1", **(extra_env or {})}
+    if lock_file is not None:
+        env["DRONESCAN_GPU__LOCK_FILE"] = str(lock_file)
     command = [sys.executable, "-c", "from tests.test_gpu_lock import child_main; child_main()"]
     proc = subprocess.Popen(
         [*command, str(scan)],
@@ -681,3 +700,139 @@ def test_stage_with_vram_limit_still_needs_torch(
     result = run_stage(TorchGpuStage(lock_file), scan, settings)
     assert result.exit_code is ExitCode.ERROR
     assert can_lock(lock_file)
+
+
+# --- one lock per card (KAN-92) ----------------------------------------------------------
+
+_FAKE_NVIDIA_SMI = """#!/bin/sh
+# Two cards in PCI bus order. Like CUDA (not like the real nvidia-smi), it would honour
+# CUDA_VISIBLE_DEVICES and renumber the visible card as 0: the lock must not depend on that.
+[ -n "$FAKE_SMI_RC" ] && exit "$FAKE_SMI_RC"
+case "$CUDA_VISIBLE_DEVICES" in
+  1) echo "0, {uuid1}" ;;
+  *) echo "0, {uuid0}"; echo "1, {uuid1}" ;;
+esac
+"""
+
+
+@pytest.fixture
+def two_cards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fake nvidia-smi with two cards on PATH (also for child processes); the real card
+    resolution instead of the conftest stand-in."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "nvidia-smi"
+    script.write_text(
+        _FAKE_NVIDIA_SMI.format(uuid0=fake_card_uuid(0), uuid1=fake_card_uuid(1)), encoding="utf-8"
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(gpu_lock_module, "card_uuid", card_uuid)
+
+
+def on_card(index: int, timeout_s: float = GENEROUS_S) -> Settings:
+    base = load_settings()
+    gpu_cfg = base.gpu.model_copy(update={"lock_timeout_s": timeout_s, "lock_poll_s": POLL_S})
+    return base.model_copy(update={"gpu": gpu_cfg, "gpu_device": index})
+
+
+@pytest.mark.usefixtures("two_cards")
+def test_card_index_resolves_to_its_uuid_lock(tmp_path: Path) -> None:
+    """Given two cards, when the lock path of each index is resolved, then each card has its
+    own lock file named after its GPU UUID (stable when cards are added or moved)."""
+    directory = tmp_path / "xdg-state" / "drone-scan"
+    assert lock_path(on_card(0)) == directory / card_lock_name(fake_card_uuid(0))
+    assert lock_path(on_card(1)) == directory / card_lock_name(fake_card_uuid(1))
+    assert lock_path(on_card(0)) != lock_path(on_card(1))
+
+
+@pytest.mark.usefixtures("two_cards")
+def test_cuda_visible_devices_does_not_change_the_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Given CUDA_VISIBLE_DEVICES=1 (renumbers the visible card for CUDA)
+    When the lock of DRONESCAN_GPU_DEVICE=0 is resolved
+    Then it is still the lock of physical card 0 (nvidia-smi index, PCI bus order)."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    assert lock_path(on_card(0)).name == card_lock_name(fake_card_uuid(0))
+
+
+def test_lock_name_keeps_only_safe_characters() -> None:
+    """Given a GPU UUID, then the lock name drops the GPU- prefix and any path characters."""
+    assert card_lock_name("GPU-2A93f16d-03c7") == "gpu-2a93f16d-03c7.lock"
+    assert card_lock_name("GPU-../x") == "gpu-___x.lock"
+
+
+@pytest.mark.usefixtures("two_cards")
+@pytest.mark.parametrize("index", [0, 1])
+def test_jobs_on_the_same_card_never_run_in_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: int
+) -> None:
+    """Given a stage process holds the lock of card ``index``
+    When another stage on the same card tries without waiting
+    Then it fails with common.gpu_busy and does not run (CLAUDE.md rule 2)."""
+    first = make_scan(tmp_path / "scan-a", "a")
+    second = make_scan(tmp_path / "scan-b", "b")
+    GatedStage.runs.clear()
+    monkeypatch.delenv("TEST_GATE", raising=False)
+    with gated_child(first, None, {"DRONESCAN_GPU_DEVICE": str(index)}):
+        result = run_stage(GatedStage(), second, on_card(index, timeout_s=0))
+    assert result.exit_code is ExitCode.ERROR
+    assert result.manifest.error_code == "common.gpu_busy"
+    assert GatedStage.runs == []
+
+
+@pytest.mark.usefixtures("two_cards")
+def test_jobs_on_different_cards_run_in_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given two mocked cards and a stage process that holds card 0 inside run()
+    When a stage on card 1 starts meanwhile, without any waiting allowed
+    Then it runs at once, while the first one still holds its card, and records no wait."""
+    first = make_scan(tmp_path / "scan-a", "a")
+    second = make_scan(tmp_path / "scan-b", "b")
+    GatedStage.runs.clear()
+    monkeypatch.delenv("TEST_GATE", raising=False)
+    with gated_child(first, None, {"DRONESCAN_GPU_DEVICE": "0"}) as child:
+        result = run_stage(GatedStage(), second, on_card(1, timeout_s=0))
+        assert child.poll() is None  # card 0 is still busy
+        assert not can_lock(lock_path(on_card(0)))
+        assert child.stdin is not None
+        child.stdin.close()
+        assert child.wait(GENEROUS_S) == 0
+    assert result.exit_code is ExitCode.OK
+    assert "gpu_lock_wait_s" not in result.manifest.metrics
+    assert GatedStage.runs == ["scan-b"]
+
+
+def test_without_nvidia_smi_the_machine_wide_lock_is_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given a machine without nvidia-smi (no NVIDIA tools, CI)
+    Then every card index uses the machine-wide gpu.lock of KAN-80, as before."""
+    monkeypatch.setattr(gpu_lock_module, "card_uuid", card_uuid)
+    monkeypatch.setattr(gpu_lock_module, "_QUERY", ["nvidia-smi-does-not-exist", "-L"])
+    expected = tmp_path / "xdg-state" / "drone-scan" / "gpu.lock"
+    assert lock_path(on_card(0)) == expected
+    assert lock_path(on_card(1)) == expected
+
+
+@pytest.mark.usefixtures("two_cards")
+@pytest.mark.parametrize(
+    ("index", "env", "detail"),
+    [(2, {}, "Index nicht"), (0, {"FAKE_SMI_RC": "9"}, "Code 9")],
+)
+def test_unknown_card_fails_without_silent_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: int, env: dict[str, str], detail: str
+) -> None:
+    """Given nvidia-smi exists but fails or does not know the card
+    When a GPU stage starts
+    Then it fails with common.gpu_lock_unusable and a remedy, instead of locking anything."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(GpuLockError) as info:
+        lock_path(on_card(index))
+    assert detail in info.value.cause
+    assert "DRONESCAN_GPU_DEVICE" in info.value.remedy
+    scan = make_scan(tmp_path / "scan")
+    result = run_stage(GatedStage(), scan, on_card(index))
+    assert result.exit_code is ExitCode.ERROR
+    assert result.manifest.error_code == "common.gpu_lock_unusable"
