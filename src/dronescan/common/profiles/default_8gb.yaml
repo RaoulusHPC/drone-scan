@@ -32,7 +32,7 @@ ingest: # start values from spike-01 (section 7)
   exposure_bright_warn: 190
   exposure_bright_bad: 230
   # Texture and turning (KAN-99), calibrated 2026-12-06 on kurz.mp4 and the private bench
-  # rooms (numbers only): weak-texture time 0 % / 0 % / 20 %, too-fast pairs 0 % / 5 % / 21 %
+  # rooms (numbers only): weak-texture frames 0 % / 0 % / 17 %, too-fast pairs 0 % / 3 % / 14 %
   # (kurz, privat-1, privat-2; privat-2 fails sfm).
   texture_cell_px: 24
   texture_min_response: 25

@@ -305,8 +305,12 @@ def test_several_flights_with_risky_criteria_get_the_doorway_hint() -> None:
     green = Criterion(light=TrafficLight.GREEN, value=0.0)
     weak = Criterion(light=TrafficLight.YELLOW, value=0.2, hints=[HINT_LOW_TEXTURE])
     base = {"sharpness": green, "exposure": green, "motion": green, "coverage": green}
-    good = FlightQuality(flight_id="f01", overall=TrafficLight.GREEN, texture=green, **base)
-    bad = FlightQuality(flight_id="f02", overall=TrafficLight.YELLOW, texture=weak, **base)
+    good = FlightQuality.model_validate(
+        {"flight_id": "f01", "overall": TrafficLight.GREEN, "texture": green, **base}
+    )
+    bad = FlightQuality.model_validate(
+        {"flight_id": "f02", "overall": TrafficLight.YELLOW, "texture": weak, **base}
+    )
 
     assert HINT_DOORWAYS_TWICE in aggregate_scan_quality([good, bad]).hints
     assert HINT_DOORWAYS_TWICE not in aggregate_scan_quality([bad]).hints
