@@ -6,6 +6,7 @@ import {
   type Job,
   type JobEvent,
   applyEvent,
+  canAcceptQuality,
   clockOffset,
   initialProgress,
   nextStep,
@@ -170,6 +171,14 @@ describe("next step", () => {
   it("asks for a video after exit 10 and offers a retry after other errors", () => {
     expect(nextStep(job({ status: "failed", exit_code: 10 })).action).toBe("upload");
     expect(nextStep(job({ status: "failed", exit_code: 1 })).action).toBe("retry");
+  });
+
+  it("offers 'Trotzdem verarbeiten' only after a red ampel stopped ingest (KAN-99)", () => {
+    /** Given finished jobs, Then only the one stopped by ingest.quality_red may be processed anyway. */
+    expect(canAcceptQuality(job({ status: "failed", exit_code: 20, error_code: "ingest.quality_red" }))).toBe(true);
+    expect(canAcceptQuality(job({ status: "failed", exit_code: 20, error_code: "sfm.no_model" }))).toBe(false);
+    expect(canAcceptQuality(job({ status: "failed", exit_code: 20, error_code: "ingest.too_few_frames" }))).toBe(false);
+    expect(canAcceptQuality(job({ status: "succeeded" }))).toBe(false);
   });
 
   it("resumes cancelled and interrupted jobs; nothing while the job runs", () => {

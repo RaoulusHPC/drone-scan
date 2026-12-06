@@ -61,6 +61,8 @@ PIPELINE: tuple[StageName, ...] = ("ingest", "sfm", "recon", "compress")
 """Stage commands in pipeline order (search index follows with EP-07)."""
 
 StageCommand = Callable[[str, Path, str | None, bool], list[str]]
+ACCEPT_QUALITY_STAGES = ("ingest",)
+"""Stages with ``--accept-quality`` (KAN-99): a job with ``accept_quality`` passes it on."""
 
 log = structlog.get_logger(__name__)
 
@@ -177,17 +179,31 @@ class JobQueue:
             (j for j in self.store.jobs(scan_id) if j.status in ("queued", "running")), None
         )
 
-    def submit(self, scan_id: str, stages: list[str], profile: str | None, force: bool) -> Job:
+    def submit(
+        self,
+        scan_id: str,
+        stages: list[str],
+        profile: str | None,
+        force: bool,
+        accept_quality: bool = False,
+    ) -> Job:
         with self._lock:
             self._wait_for_imports(scan_id)
             if not (self.workspace / scan_id / SCAN_FILE).is_file():  # deleted meanwhile
                 raise JobStateError("server.scan_not_found")
             if any(j.status in ("queued", "running") for j in self.store.jobs(scan_id)):
                 raise JobStateError("server.job_conflict")
-            job = Job(id=new_job_id(), scan_id=scan_id, stages=stages, profile=profile, force=force)
+            job = Job(
+                id=new_job_id(),
+                scan_id=scan_id,
+                stages=stages,
+                profile=profile,
+                force=force,
+                accept_quality=accept_quality,
+            )
             self.store.add(job, _job_event(job))
         self._wake.set()
-        log.info("job_queued", job_id=job.id, stages=stages)
+        log.info("job_queued", job_id=job.id, stages=stages, accept_quality=accept_quality)
         return job
 
     def delete_scan(self, scan_id: str) -> Path:
@@ -435,6 +451,8 @@ class JobQueue:
             for old in (progress, started_marker(scan_dir / stage)):
                 old.unlink(missing_ok=True)
         command = self.command(stage, scan_dir, job.profile, job.force)
+        if job.accept_quality and stage in ACCEPT_QUALITY_STAGES:
+            command = [*command, "--accept-quality"]
         with log_path.open("ab") as output:
             proc = subprocess.Popen(
                 command,

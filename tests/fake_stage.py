@@ -8,7 +8,8 @@ comes from ``<scan_dir>/fake.json``: ``{"<stage>": {"exit": 0, "sleep": 0.0, "wa
 exists. ``"snapshot": true`` copies ``scan.yaml`` to ``<stage>.scan-start``/``.scan-end`` at
 the start and end of the stage (the flight list the job saw). Every run appends
 ``<stage> <profile> <force>`` to ``<scan_dir>/calls.log``; a second stage process running at
-the same time is recorded in ``<scan_dir>/../overlap.log``. ``"progress": [phase, done, total]``
+the same time is recorded in ``<scan_dir>/../overlap.log``. Further arguments (e.g.
+``--accept-quality``) are appended to that line. ``"progress": [phase, done, total]``
 writes the progress file ``<stage>/progress/progress.json`` at the start (KAN-93);
 ``"started_after": s`` writes the GPU-lock marker ``<stage>/progress/started`` after s seconds.
 """
@@ -42,7 +43,7 @@ def main() -> int:
     if spec.get("ignore_sigint"):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     with (scan_dir / "calls.log").open("a") as handle:  # tests wait for this line
-        handle.write(f"{stage} {profile} {force}\n")
+        handle.write(" ".join([stage, profile, force, *sys.argv[5:]]) + "\n")
     started = datetime.now(UTC)
     if "progress" in spec:
         phase, done, total = spec["progress"]
