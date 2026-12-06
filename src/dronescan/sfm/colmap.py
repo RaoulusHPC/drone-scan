@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +26,7 @@ import structlog
 
 COLMAP_IMAGE = "drone-scan/colmap:4.2.1"  # same tag as in compose.yaml (checked by a test)
 _SAMPLE_INTERVAL_S = 0.25
+_FOLLOW_INTERVAL_S = 1.0  # progress lines of a running command (KAN-93)
 _DOCKER_FAILED = 125  # `docker run` itself failed, the command never started
 _TOOL_TIMEOUT_S = 10  # a hanging helper must not block the stage while it holds the GPU lock
 _KILLED = 137  # SIGKILL, usually the kernel's out-of-memory killer
@@ -149,6 +150,57 @@ class _VramSampler:
             self._thread.join()
 
 
+class _LogFollower:
+    """Hands each new complete line of a command's log to ``on_line`` while it runs."""
+
+    def __init__(self, path: Path, on_line: Callable[[str], None] | None) -> None:
+        self._path = path
+        self._on_line = on_line
+        self._offset = 0
+        self._rest = b""
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _read(self) -> None:
+        if self._on_line is None:
+            return
+        try:
+            with self._path.open("rb") as handle:
+                handle.seek(self._offset)
+                data = handle.read()
+        except OSError:
+            return
+        self._offset += len(data)
+        *lines, self._rest = (self._rest + data).split(b"\n")
+        for line in lines:
+            try:
+                self._on_line(line.decode("utf-8", errors="replace"))
+            except Exception as exc:  # progress is only a display: never fail the step
+                log.warning("colmap_progress_failed", error_type=type(exc).__name__)
+                self._on_line = None
+                return
+
+    def _run(self) -> None:
+        while not self._stop.wait(_FOLLOW_INTERVAL_S):
+            self._read()
+
+    def __enter__(self) -> Self:
+        if self._on_line is not None:
+            self._thread.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+            self._read()
+
+
 def image_id() -> str:
     """Id of the local COLMAP image or ``missing`` (also if docker does not respond)."""
     if shutil.which("docker") is None:
@@ -180,8 +232,12 @@ class Colmap:
         *,
         gpu: bool = False,
         timeout_s: float | None = None,
+        on_line: Callable[[str], None] | None = None,
     ) -> StepResult:
-        """Run one command; after ``timeout_s`` it is stopped and ColmapTimeoutError is raised."""
+        """Run one command; after ``timeout_s`` it is stopped and ColmapTimeoutError is raised.
+
+        ``on_line`` gets the log lines while the command runs (progress, KAN-93).
+        """
         if shutil.which("docker") is None:
             raise ColmapUnavailableError("Docker ist nicht installiert.")
         if image_id() == "missing":
@@ -199,7 +255,7 @@ class Colmap:
         log_file = self._log_dir / f"{self._steps:02d}_{command}.log"
         started = time.monotonic()
         sampler = _VramSampler(self._gpu_device)
-        with log_file.open("w", encoding="utf-8") as output:
+        with log_file.open("w", encoding="utf-8") as output, _LogFollower(log_file, on_line):
             proc = subprocess.Popen(
                 arguments, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT
             )

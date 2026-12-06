@@ -42,6 +42,9 @@ export interface JobEvent {
   error_code: string | null;
   at?: string;
   remaining_s?: number | null;
+  /** Done percent of the running stage (KAN-93); null: the stage reports no progress. */
+  stage_percent?: number | null;
+  stage_started?: string | null;
 }
 
 export const FINAL: ReadonlySet<JobStatus> = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
@@ -95,6 +98,10 @@ export interface Progress {
   warnings: string[];
   /** Remaining seconds as of ``at`` (ms since epoch, server clock); null: no estimate. */
   remaining: { seconds: number; at: number } | null;
+  /** The server cannot estimate the remaining time (stage without progress ran over). */
+  unknown: boolean;
+  /** The running stage and its start (ms, server clock), for "läuft seit …". */
+  running: { label: string; since: number } | null;
 }
 
 export function initialProgress(job: Job): Progress {
@@ -108,6 +115,8 @@ export function initialProgress(job: Job): Progress {
     })),
     warnings: [...job.warnings],
     remaining: null,
+    unknown: false,
+    running: null,
   };
 }
 
@@ -116,14 +125,24 @@ export function applyEvent(progress: Progress, event: JobEvent): Progress {
   const next: Progress = { ...progress, status: event.status, percent: event.percent, steps: progress.steps.map((s) => ({ ...s })) };
   if (event.type === "job") {
     next.warnings = [...event.warnings];
-    if (FINAL.has(event.status)) next.remaining = null;
+    if (FINAL.has(event.status)) {
+      next.remaining = null;
+      next.unknown = false;
+      next.running = null;
+    }
     return next;
   }
   const step = event.stage_index === null ? undefined : next.steps[event.stage_index];
   if (step && event.stage_status) step.status = event.stage_status;
-  if (event.stage_status === "running" && typeof event.remaining_s === "number" && event.at) {
+  if (event.stage_status === "running" && event.at) {
     const at = Date.parse(event.at);
-    next.remaining = Number.isNaN(at) ? null : { seconds: event.remaining_s, at };
+    if (!Number.isNaN(at)) {
+      const started = event.stage_started ? Date.parse(event.stage_started) : Number.NaN;
+      next.running = { label: stageLabel(event.stage ?? ""), since: Number.isNaN(started) ? at : started };
+      // a new estimate replaces the old one; null from the server means "unknown"
+      next.remaining = typeof event.remaining_s === "number" ? { seconds: event.remaining_s, at } : null;
+      next.unknown = event.remaining_s === null;
+    }
   }
   return next;
 }
@@ -134,15 +153,31 @@ export function remainingAt(remaining: Progress["remaining"], serverNowMs: numbe
   return remaining.seconds - Math.max(0, serverNowMs - remaining.at) / 1000;
 }
 
-/** Coarse German remaining time: the estimate is rough, seconds would pretend precision. */
+/** Coarse German duration ("ca. 5 min"): the estimate is rough, seconds would pretend precision. */
+function duration(seconds: number): string {
+  if (seconds < 60) return "weniger als 1 min";
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} h ${String(minutes % 60).padStart(2, "0")} min`;
+}
+
+/** Coarse German remaining time; a used-up or missing estimate never reads "gleich fertig". */
 export function remainingText(seconds: number | null): string {
   if (seconds === null || !Number.isFinite(seconds)) return "Restzeit wird geschätzt …";
-  if (seconds <= 0) return "gleich fertig (dauert länger als geschätzt)";
-  if (seconds < 60) return "noch weniger als 1 min";
-  const minutes = Math.ceil(seconds / 60);
-  if (minutes < 60) return `noch ca. ${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  return `noch ca. ${hours} h ${String(minutes % 60).padStart(2, "0")} min`;
+  if (seconds <= 0) return "Restzeit unbekannt";
+  return seconds < 60 ? "noch weniger als 1 min" : `noch ca. ${duration(seconds)}`;
+}
+
+/** The remaining-time line at ``serverNowMs`` (KAN-93): the estimate while it lasts, else
+ * "Restzeit unbekannt" with the running step and how long it has been running. */
+export function remainingLine(progress: Progress, serverNowMs: number): string {
+  const seconds = remainingAt(progress.remaining, serverNowMs);
+  if (seconds !== null && seconds > 0) return remainingText(seconds);
+  if (seconds === null && !progress.unknown) return remainingText(null);
+  if (!progress.running) return "Restzeit unbekannt";
+  const since = Math.max(0, serverNowMs - progress.running.since) / 1000;
+  return `Restzeit unbekannt · ${progress.running.label} läuft seit ${duration(since)}`;
 }
 
 /** Server clock minus client clock in ms, from the HTTP ``Date`` header (1 s resolution). */

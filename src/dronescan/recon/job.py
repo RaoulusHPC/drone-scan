@@ -37,6 +37,7 @@ class TrainJob(BaseModel):
     seed: int = 0
     eval_at: list[PositiveInt] = []  # extra held-out evaluations during training (quality curve)
     log_every: PositiveInt = 500
+    progress_every: PositiveInt = 100  # progress file for the remaining time (KAN-93)
 
 
 class Evaluation(BaseModel):

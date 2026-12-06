@@ -25,6 +25,8 @@ from dronescan.capture.scan import SCAN_FILE, FlightMeta, ScanError, load_scan
 from dronescan.common import error_catalog as catalog
 from dronescan.common.camera_models import CameraModel
 from dronescan.common.config import Settings, SfmSettings
+from dronescan.common.gpu import gpu_name
+from dronescan.common.progress import progress_file
 from dronescan.common.stage import (
     GPU_OOM_HINT,
     INPUT_MISSING_HINT,
@@ -58,6 +60,7 @@ from dronescan.sfm.colmap import (
     image_id,
 )
 from dronescan.sfm.model import ModelReport, SparseModel, list_models, read_cameras, read_report
+from dronescan.sfm.progress import EXTRACT, MAP, MATCH, SfmProgress
 
 COLMAP_DIR = "colmap"
 SPARSE_DIR = "sparse/0"
@@ -176,6 +179,7 @@ class SfmStage(Stage):
         work = ctx.out_dir / COLMAP_DIR
         images = _keyframes(ctx.inputs)
         groups = _camera_groups(ctx, load_scan(ctx.scan_dir).flights, images)
+        ctx.metrics["gpu"] = gpu_name(ctx.settings.gpu_device)  # remaining time (KAN-93)
         ctx.metrics["colmap_image_id"] = image_id()
         if ctx.metrics["colmap_image_id"] == "missing":  # before old results are removed
             raise StageError(
@@ -242,6 +246,7 @@ class _Reconstruction:
         self._groups = groups
         self._exhaustive = len(images) <= self._cfg.exhaustive_max_keyframes
         self._seconds: dict[str, float] = {}
+        self._progress = SfmProgress(progress_file(ctx.out_dir), len(images))
 
     def run(self) -> None:
         self._ctx.metrics["keyframes"] = len(self._images)
@@ -289,6 +294,8 @@ class _Reconstruction:
 
     def _extract(self, limits: _Limits) -> None:
         """One call per camera setup (the ImageReader options apply to all listed images)."""
+        self._progress.start(EXTRACT)
+        offset = 0
         for index, group in enumerate(self._groups):
             image_list = _IMAGE_LIST if len(self._groups) == 1 else _group_list(index)
             options: dict[str, str | int | float] = {
@@ -306,8 +313,10 @@ class _Reconstruction:
                 options["ImageReader.camera_params"] = ",".join(
                     f"{value:.17g}" for value in group.setup.params
                 )
-            result = self._colmap.run("feature_extractor", options, gpu=True)
+            on_line = self._progress.extractor(offset)
+            result = self._colmap.run("feature_extractor", options, gpu=True, on_line=on_line)
             self._record("features", result)
+            offset += len(group.images)
 
     def _match(self, limits: _Limits) -> None:
         options: dict[str, str | int | float] = {
@@ -316,14 +325,16 @@ class _Reconstruction:
             "FeatureMatching.gpu_index": 0,
             "FeatureMatching.max_num_matches": limits.num_matches,
         }
+        self._progress.start(MATCH)
+        on_line = self._progress.matcher()
         if self._exhaustive:
-            result = self._colmap.run("exhaustive_matcher", options, gpu=True)
+            result = self._colmap.run("exhaustive_matcher", options, gpu=True, on_line=on_line)
         else:
             options["SequentialMatching.overlap"] = self._cfg.sequential_overlap
             if self._build_vocab_tree():
                 options["SequentialMatching.loop_detection"] = 1
                 options["SequentialMatching.vocab_tree_path"] = f"/sfm/{_VOCAB_TREE}"
-            result = self._colmap.run("sequential_matcher", options, gpu=True)
+            result = self._colmap.run("sequential_matcher", options, gpu=True, on_line=on_line)
             (self._work / _VOCAB_TREE).unlink(missing_ok=True)
         self._record("matching", result)
 
@@ -367,8 +378,11 @@ class _Reconstruction:
             "output_path": f"/sfm/{_MODELS_DIR}",
             "Mapper.ba_use_gpu": 0,
         }
+        self._progress.start(MAP)
         try:
-            self._record("mapper", self._colmap.run("mapper", options))
+            self._record(
+                "mapper", self._colmap.run("mapper", options, on_line=self._progress.mapper())
+            )
         except ColmapUnavailableError:
             raise
         except ColmapError as exc:
