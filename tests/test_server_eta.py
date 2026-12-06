@@ -384,7 +384,9 @@ GOLDEN = Path(__file__).parent / "golden" / "eta_trace_1060.json"
 def test_golden_trace_kurz_mp4_on_the_gtx_1060_within_25_percent() -> None:
     """Given the recorded run of kurz.mp4 on the GTX 1060 with low_vram_6gb (numbers only,
     from make bench), When it is replayed through the shipped profile,
-    Then the shown remaining time is within ±25 % of the true one from 25 % progress on (AC 4).
+    Then the shown remaining time is within ±25 % of the true one from 25 % progress on (AC 4),
+    but at least ±1 min: the page shows whole minutes (PO/PM decision, KAN-93).
+    Source: ``jq '.rooms[] | select(.id == "kurz") | .eta_trace' bench.json`` of that run.
     """
     trace = EtaTrace.model_validate_json(GOLDEN.read_text(encoding="utf-8"))
     assert trace.profile == "low_vram_6gb" and trace.gpu and "1060" in trace.gpu
