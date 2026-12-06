@@ -19,6 +19,7 @@ served under ``/`` in both modes; it is public code without scan data.
 from __future__ import annotations
 
 import mimetypes
+import os
 import re
 import shutil
 import tempfile
@@ -62,6 +63,14 @@ from dronescan.common.config import Settings, available_profiles
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 from dronescan.server import is_loopback
 from dronescan.server.lan import FailureLimiter, LanAccess, LanState, pairing_url, qr_svg
+from dronescan.server.published import (
+    SCENE_FILE,
+    PublishedModel,
+    current_model,
+    is_published,
+    model_file,
+    publish_pending,
+)
 from dronescan.server.queue import (
     PIPELINE,
     JobQueue,
@@ -164,6 +173,9 @@ class ScanSummary(BaseModel):
         description="From the newest job and the compress result; ready: the walkthrough opens."
     )
     size_bytes: int = Field(description="Disk usage of the scan directory.")
+    model: PublishedModel | None = Field(
+        description="Last successfully computed model; stays while a new one is computed."
+    )
 
 
 class ScanUpdate(BaseModel):
@@ -302,6 +314,8 @@ def create_app(
             queue.start()  # holds the workspace lock: no other server uses these uploads
             await run_in_threadpool(purge_trash, workspace)
             await run_in_threadpool(purge_orphan_flights, workspace)
+            # results of CLI runs and scans from before KAN-91 (the queue publishes its jobs)
+            await run_in_threadpool(publish_pending, workspace)
             # uploads that waited for a job when the server stopped (KAN-90)
             await run_in_threadpool(queue.import_pending)
             await run_in_threadpool(purge_stale, workspace, server.upload_stale_h * 3600)
@@ -456,7 +470,16 @@ def create_app(
         )
 
     # --- scans and flights -------------------------------------------------------------
+    def published_model(path: Path, status: ScanStatus) -> PublishedModel | None:
+        """The published model. Never publishes here (no copy or lock in a request): a ready
+        scan whose newer result came from the CLI gets None, so the page opens the stage
+        results as before KAN-91; the next server start or job publishes it."""
+        if status == "ready" and not is_published(path):
+            return None
+        return current_model(path)
+
     def summary(path: Path, meta: ScanMeta, latest_job: Job | None) -> ScanSummary:
+        status = scan_status(path, meta.flights, latest_job)
         try:
             info = load_info(path)
         except ScanError:
@@ -469,8 +492,9 @@ def create_app(
             created=meta.created,
             flights=len(meta.flights),
             notes=info.notes,
-            status=scan_status(path, meta.flights, latest_job),
+            status=status,
             size_bytes=disk_usage(path),
+            model=published_model(path, status),
         )
 
     def latest_job(scan_id: str) -> Job | None:
@@ -890,6 +914,34 @@ def create_app(
             raise ApiError(404, "server.result_not_found")
         media_type = "application/octet-stream" if target.suffix == ".spz" else None
         return FileResponse(target, filename=Path(file_path).name, media_type=media_type)
+
+    # --- published model (KAN-91) -------------------------------------------------------
+    @app.get(f"{API_PREFIX}/scans/{{scan_id}}/model", tags=["results"])
+    def get_model(scan_id: str) -> PublishedModel:
+        """The model the walkthrough opens; it stays while a job recomputes the scan."""
+        path = scan_dir(scan_id)
+        status = scan_status(path, read_scan(scan_id).flights, latest_job(scan_id))
+        model = published_model(path, status)
+        if model is None:
+            raise ApiError(404, "server.model_not_found")
+        return model
+
+    @app.get(
+        f"{API_PREFIX}/scans/{{scan_id}}/model/{{version}}/{{name}}",
+        tags=["results"],
+        response_class=FileResponse,
+    )
+    def get_model_file(scan_id: str, version: str, name: str) -> FileResponse:
+        """``scene.spz`` or ``quality.json`` of one version; a version never changes."""
+        target = model_file(scan_dir(scan_id), version, name)
+        try:
+            stat = os.stat(target) if target is not None else None
+        except OSError:  # version pruned or scan deleted meanwhile
+            stat = None
+        if target is None or stat is None:
+            raise ApiError(404, "server.model_not_found")
+        media_type = "application/octet-stream" if name == SCENE_FILE else "application/json"
+        return FileResponse(target, filename=name, media_type=media_type, stat_result=stat)
 
     # --- jobs --------------------------------------------------------------------------
     @app.post(f"{API_PREFIX}/jobs", status_code=201, tags=["jobs"])

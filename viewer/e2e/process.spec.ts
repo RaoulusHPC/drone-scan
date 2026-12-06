@@ -5,6 +5,7 @@
 // a resumed job replays its earlier events first. Synthetic data only (CLAUDE.md rule 3).
 import { type Page, type Route, expect, test } from "@playwright/test";
 import type { Job, JobEvent } from "../src/process-view";
+import type { PublishedModel } from "../src/model-view";
 import type { ScanSummary } from "../src/scans-view";
 
 const SCAN: ScanSummary = {
@@ -38,6 +39,8 @@ class FakeJobs {
   /** Answer of GET …/events; 200 serves the events, anything else refuses the stream. */
   eventsStatus = 200;
   ingestDone = false;
+  /** Answer of GET /api/scans/{id}/model (KAN-91); null: 404. */
+  model: PublishedModel | null = null;
 
   constructor() {
     this.job = {
@@ -126,6 +129,7 @@ async function serve(page: Page, fake: FakeJobs, onStart: (fake: FakeJobs) => vo
     const url = new URL(route.request().url());
     if (url.pathname === "/api/scans") return json(route, 200, [fake.scan]);
     if (url.pathname === `/api/scans/${SCAN.id}/flights`) return json(route, 200, fake.flights);
+    if (url.pathname === `/api/scans/${SCAN.id}/model` && fake.model) return json(route, 200, fake.model);
     if (url.pathname === `/api/scans/${SCAN.id}/results/ingest` && fake.ingestDone) {
       const quality = { overall: fake.light, flights: { f01: fake.light }, hints: fake.light === "rot" ? HINTS_RED : [] };
       return json(route, 200, { stage: "ingest", status: fake.light === "rot" ? "quality_insufficient" : "ok", metrics: { quality } });
@@ -198,6 +202,40 @@ test("one tap runs the pipeline with remaining time and ends with the walkthroug
   await expect(steps.locator(".badge")).toHaveText(["fertig", "fertig", "fertig", "fertig"]);
   await expect(page.locator("#job-progress")).toHaveJSProperty("value", 100);
   expect(log.filter((l) => l === "POST /api/jobs")).toHaveLength(1);
+});
+
+test("the last model stays open during the recomputation and the new one opens after it (KAN-91)", async ({ page }) => {
+  /** Given a ready scan with a published model and a new video, When the recomputation runs,
+   *  Then the page offers the last model with its date and the note; after success it links the
+   *  new published version and the note disappears. */
+  const old = { version: "v20261204T204000000000Z-0123abcd", finished: "2026-12-04T20:40:00Z" };
+  const fresh = { version: "v20261206T090000000000Z-89abcdef", finished: "2026-12-06T09:00:00Z" };
+  const fake = new FakeJobs();
+  fake.scan = { ...SCAN, flights: 2, status: "uploaded", model: old };
+  let release = () => {};
+  fake.gate = new Promise((resolve) => (release = resolve));
+  await serve(page, fake, (f) => {
+    f.job.status = "running";
+    f.jobEvent();
+    f.run(0, 1);
+    f.stage(1, "running", 1800);
+    f.cut = f.events.length;
+    f.stage(1, "ok");
+    f.run(2, 4);
+    f.end("succeeded", { progress: 100, stages_done: 4 });
+    f.model = fresh;
+  });
+  await page.goto(`./process.html?scan=${SCAN.id}`);
+  await expect(page.locator("#last-model-text")).toHaveText(/^Stand vom .*2026, \d\d:\d\d · Neuere Videos sind darin noch nicht enthalten\.$/);
+
+  await page.getByRole("button", { name: "Verarbeiten" }).click();
+
+  await expect(page.locator("#last-model-text")).toHaveText(/· Ein neues Modell wird berechnet\.$/);
+  const last = page.getByRole("link", { name: "Letzten Stand öffnen" });
+  await expect(last).toHaveAttribute("href", /%2Fmodel%2Fv20261204T204000000000Z-0123abcd%2Fscene.spz.*state=running/);
+  release();
+  await expect(page.locator("#result-link")).toHaveAttribute("href", /%2Fmodel%2Fv20261206T090000000000Z-89abcdef%2Fscene.spz&quality=[^&]*quality.json$/);
+  await expect(page.locator("#last-model")).toBeHidden();
 });
 
 test("shows the remaining time while a stage runs (AC 1)", async ({ page }) => {

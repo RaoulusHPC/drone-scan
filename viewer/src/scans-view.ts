@@ -2,6 +2,7 @@
 // Pure helpers of the scan overview (KAN-55): status texts, dates, sizes and the links to the
 // walkthrough and the upload page. The DOM part lives in src/scans.ts.
 
+import type { PublishedModel } from "./model-view";
 import { formatBytes } from "./upload-client";
 
 export type ScanStatus = "empty" | "uploaded" | "queued" | "running" | "failed" | "cancelled" | "interrupted" | "ready";
@@ -15,6 +16,8 @@ export interface ScanSummary {
   notes: string;
   status: ScanStatus;
   size_bytes: number;
+  /** Last successfully computed model (KAN-91); stays while the scan is recomputed. */
+  model?: PublishedModel | null;
 }
 
 export const NAME_MAX = 200;
@@ -61,7 +64,8 @@ export function flightsText(count: number): string {
   return count === 1 ? "1 Flug" : `${count} Flüge`;
 }
 
-/** Viewer page with the scene and quality report of ``scanId`` from the API. */
+/** Viewer page with the scene and quality report of ``scanId`` straight from the stage results
+ *  (fallback for a server without published models; see modelHref). */
 export function walkthroughHref(scanId: string): string {
   const base = `/api/scans/${encodeURIComponent(scanId)}/results`;
   const params = new URLSearchParams({ scene: `${base}/compress/files/scene.spz`, quality: `${base}/ingest` });

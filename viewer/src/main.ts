@@ -13,6 +13,7 @@ import { ViewerControls } from "./controls";
 import { FloorMap } from "./floor";
 import { type SceneFrame, computeFrame } from "./frame";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
+import { olderModelText } from "./model-view";
 import { type Mode, parseParams } from "./params";
 import { renderQuality } from "./quality-panel";
 import { renderSettings } from "./render";
@@ -52,6 +53,7 @@ const ui = {
   resetButton: el<HTMLButtonElement>("reset-button"),
   statsButton: el<HTMLButtonElement>("stats-button"),
   help: el<HTMLParagraphElement>("help"),
+  modelAsOf: el<HTMLParagraphElement>("model-asof"),
   quality: el<HTMLDetailsElement>("quality"),
   stats: el<HTMLPreElement>("stats"),
   bench: el<HTMLPreElement>("bench"),
@@ -366,6 +368,8 @@ function start(): void {
     return;
   }
   void fetchQuality(params.quality);
+  // an older model while the scan is recomputed (KAN-91)
+  if (params.asOf) Object.assign(ui.modelAsOf, { hidden: false, textContent: olderModelText(params.asOf, params.state) });
   void (async () => {
     const t0 = performance.now();
     try {

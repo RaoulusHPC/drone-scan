@@ -66,6 +66,7 @@ Quelle ist `src/dronescan/common/error_catalog.yaml`; die Tabelle wird daraus er
 | `server.pairing_invalid` | 1 | Der Kopplungscode ist ungültig, schon benutzt oder abgelaufen. | Abhilfe: mit `drone-scan lan pair` einen neuen QR-Code erzeugen und ihn innerhalb der Gültigkeit scannen. |
 | `server.pairing_local_only` | 1 | Neue Kopplungscodes gibt es nur am Rechner selbst (über localhost), nicht aus dem LAN. | Abhilfe: am Rechner `drone-scan lan pair` ausführen oder die Oberfläche dort über https://127.0.0.1:<port> öffnen. |
 | `server.pairing_rate_limited` | 1 | Zu viele fehlgeschlagene Kopplungsversuche in kurzer Zeit. | Abhilfe: eine Minute warten und dann einen frisch erzeugten QR-Code scannen. |
+| `server.publish_failed` | 1 | Das neue Modell wurde berechnet, konnte aber nicht für die Begehung bereitgestellt werden. Der vorige Stand bleibt begehbar. | Abhilfe: freien Speicherplatz und Schreibrechte im Workspace prüfen, dann die Verarbeitung erneut starten (die Stufen werden aus dem Cache übersprungen). |
 | `server.scan_delete_failed` | 1 | Der Scan konnte nicht gelöscht werden (fehlende Schreibrechte oder Ordner in Benutzung). | Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, Schreibrechte im Workspace prüfen und erneut löschen. |
 | `server.stage_crashed` | 1 | Der Prozess einer Stufe endete, ohne ein Manifest zu schreiben (z. B. vom System beendet). | Abhilfe: Job fortsetzen (POST /api/jobs/{id}/resume); tritt es wieder auf, das Job-Log `<scan>/jobs/<job-id>.log` an das Entwicklungsteam geben. |
 | `server.upload_disk_full` | 1 | Auf dem Server ist nicht genug Speicherplatz für das ganze Video frei. | Abhilfe: alte Scans oder Dateien im Workspace löschen und den Upload fortsetzen. |
@@ -99,6 +100,7 @@ Quelle ist `src/dronescan/common/error_catalog.yaml`; die Tabelle wird daraus er
 | `recon.sfm_missing` | 10 | Die Kameraposen fehlen, weil 'sfm' nicht erfolgreich gelaufen ist. | Abhilfe: vorherige Stufe bzw. den Import für diesen Scan ausführen und den Pfad mit --scan prüfen. |
 | `server.flight_not_found` | 10 | Den angefragten Flug gibt es in diesem Scan nicht (mehr). | Abhilfe: Flug-ID prüfen (GET /api/scans/{id}/flights); eventuell wurde er schon entfernt. |
 | `server.job_not_found` | 10 | Den angefragten Job gibt es nicht. | Abhilfe: Job-ID prüfen (GET /api/jobs). |
+| `server.model_not_found` | 10 | Für diesen Scan gibt es (noch) kein fertig berechnetes Modell oder diese Version nicht mehr. | Abhilfe: in „Alle Scans“ die Begehung neu öffnen oder den Scan verarbeiten und abwarten, bis er fertig ist. |
 | `server.result_not_found` | 10 | Für diese Stufe liegt (noch) kein Ergebnis vor. | Abhilfe: zuerst einen Job mit dieser Stufe starten und abwarten, bis er fertig ist. |
 | `server.scan_not_found` | 10 | Den angefragten Scan gibt es im Workspace nicht. | Abhilfe: Scan-ID prüfen (GET /api/scans) oder den Scan zuerst anlegen. |
 | `sfm.frames_missing` | 10 | Die Einzelbilder fehlen, weil 'ingest' nicht erfolgreich gelaufen ist oder Dateien eines Flugs fehlen. | Abhilfe: vorherige Stufe bzw. den Import für diesen Scan ausführen und den Pfad mit --scan prüfen. |
