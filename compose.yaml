@@ -1,10 +1,12 @@
 # drone-scan containers (KAN-18). GPU jobs never run in parallel (CLAUDE.md rule 2).
 # Start single jobs with `docker compose run --rm <service> ...`, NOT `docker compose up`:
 # worker and colmap reserve the same GPU. The stage runner serializes GPU stages with an flock on
-# one gpu.lock per machine (KAN-80): the host directory below (default
-# ~/.local/state/drone-scan, same as the host CLI; override with DRONESCAN_GPU_LOCK_DIR) is
-# mounted into every GPU service and DRONESCAN_GPU__LOCK_FILE points at it. `make setup` creates
-# the directory (docker would create a missing bind source as root). Both services are
+# one lock file per physical card (KAN-80, KAN-92: gpu-<uuid>.lock): the host directory below
+# (default ~/.local/state/drone-scan, same as the host CLI; override with DRONESCAN_GPU_LOCK_DIR)
+# is mounted into every GPU service and DRONESCAN_GPU_LOCK_DIR points at it there. Inside a
+# container the reserved card is always index 0 (DRONESCAN_GPU_DEVICE: "0"), nvidia-smi reports
+# its real UUID, so containers and the host lock the same file for the same card. `make setup`
+# creates the directory (docker would create a missing bind source as root). Both services are
 # build-only for now.
 # Default GPU: device 0 = GTX 1060 on the dev machine. The RTX 2070 SUPER (device 1) is
 # reserved for another project: DRONESCAN_GPU_DEVICE=1 may only be set with the PO's prior
@@ -36,7 +38,8 @@ services:
     image: drone-scan/worker:0.1.0
     environment:
       CUDA_DEVICE_ORDER: PCI_BUS_ID
-      DRONESCAN_GPU__LOCK_FILE: /run/drone-scan-gpu/gpu.lock
+      DRONESCAN_GPU_LOCK_DIR: /run/drone-scan-gpu
+      DRONESCAN_GPU_DEVICE: "0" # the card reserved above is index 0 inside the container
       DRONESCAN_PROFILE: ${DRONESCAN_PROFILE:-low_vram_6gb}
       DRONESCAN_VRAM_LIMIT_GB: ${DRONESCAN_VRAM_LIMIT_GB:-5.0}
     volumes:
@@ -52,7 +55,8 @@ services:
     image: drone-scan/colmap:4.2.1
     environment:
       CUDA_DEVICE_ORDER: PCI_BUS_ID
-      DRONESCAN_GPU__LOCK_FILE: /run/drone-scan-gpu/gpu.lock
+      DRONESCAN_GPU_LOCK_DIR: /run/drone-scan-gpu
+      DRONESCAN_GPU_DEVICE: "0" # the card reserved above is index 0 inside the container
     volumes:
       - ./workspace:/workspace
       - *gpu-lock-dir
@@ -72,7 +76,8 @@ services:
     working_dir: /repo
     environment:
       CUDA_DEVICE_ORDER: PCI_BUS_ID
-      DRONESCAN_GPU__LOCK_FILE: /run/drone-scan-gpu/gpu.lock
+      DRONESCAN_GPU_LOCK_DIR: /run/drone-scan-gpu
+      DRONESCAN_GPU_DEVICE: "0" # the card reserved above is index 0 inside the container
       DRONESCAN_PROFILE: ${DRONESCAN_PROFILE:-low_vram_6gb}
       DRONESCAN_VRAM_LIMIT_GB: ${DRONESCAN_VRAM_LIMIT_GB:-5.0}
       PYTHONPATH: /repo/src:/repo

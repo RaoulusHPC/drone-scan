@@ -166,7 +166,8 @@ class Stage(ABC):
     name: ClassVar[str]
     version: ClassVar[str]
     uses_gpu: ClassVar[bool] = False
-    """The stage needs the GPU: it takes the machine-wide GPU lock (KAN-80) while it runs."""
+    """The stage needs the GPU: it takes the GPU lock of its card (KAN-80, KAN-92) while it
+    runs."""
     applies_vram_limit: ClassVar[bool] = True
     """Only with ``uses_gpu``: apply the PyTorch allocator limit and measure the peak in this
     process. False for stages that use the GPU through a subprocess or container (COLMAP): they

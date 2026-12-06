@@ -337,7 +337,7 @@ def test_allocator_fallback_peak_does_not_count_for_q2(tmp_path: Path) -> None:
 
 
 def test_gpu_lock_wait_is_not_counted_as_runtime(tmp_path: Path) -> None:
-    """Given sfm waited 540 s for the machine-wide GPU lock (job on the other GPU)
+    """Given sfm waited 540 s for the GPU lock of its card (another job on the same GPU)
     When the room is collected with 594 s wall time for sfm
     Then sfm counts 54 s and the wait is kept separately."""
     write_manifests(tmp_path)

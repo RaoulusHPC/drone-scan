@@ -9,7 +9,7 @@ display_gpu_index: 0 # GTX 1060, also drives the desktop
 # smaller ones are desktop processes (browser, system monitor: 30-200 MiB measured). Every other
 # GPU must be completely free (RTX 2070 SUPER: reserved for another project).
 gpu_busy_min_mib: 400
-gpu_lock_timeout_s: 14400 # the GPU lock is machine-wide (KAN-80): wait for jobs on the other GPU
+gpu_lock_timeout_s: 14400 # the GPU lock is per card (KAN-92): wait for jobs on the same GPU
 # Q-1 estimate for the target hardware: runtime x (FP32 TFLOPS of the measuring GPU / target).
 # Spec-sheet values, not measured; replace by a measured factor once an RTX 2060 is available.
 target_gpu: RTX 2060

@@ -52,9 +52,9 @@ class GpuSettings(_Section):
     )
     lock_file: Path | None = Field(
         default=None,
-        description="Machine-wide GPU lock file (KAN-80). Default: gpu.lock in "
-        "$DRONESCAN_GPU_LOCK_DIR, else $XDG_STATE_HOME/drone-scan, else ~/.local/state/drone-scan. "
-        "Containers set this to the mounted path.",
+        description="GPU lock file for all cards (KAN-80; tests). Default: one gpu-<uuid>.lock per "
+        "card (KAN-92), gpu.lock without nvidia-smi, in $DRONESCAN_GPU_LOCK_DIR, else "
+        "$XDG_STATE_HOME/drone-scan, else ~/.local/state/drone-scan.",
     )
     lock_timeout_s: float = Field(
         ge=0,
@@ -420,8 +420,9 @@ class Settings(BaseSettings):
     )
     gpu_device: int = Field(
         ge=0,
-        description="nvidia-smi index of the GPU for containers started by stages; same "
-        "variable (DRONESCAN_GPU_DEVICE) as compose.yaml.",
+        description="nvidia-smi index of the GPU for containers started by stages and of the "
+        "GPU lock taken by GPU stages (KAN-92); same variable (DRONESCAN_GPU_DEVICE) as "
+        "compose.yaml.",
     )
     gpu: GpuSettings
     ingest: IngestSettings
