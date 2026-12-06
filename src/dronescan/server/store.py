@@ -59,6 +59,7 @@ class Job(BaseModel):
     scan_id: str
     stages: list[str]
     profile: str | None = Field(description="Profile of the stages; None: the server's profile.")
+    preview: bool = Field(default=False, description="Started as a quick preview (KAN-100).")
     force: bool
     status: JobStatus = "queued"
     stages_done: int = Field(default=0, description="Finished stages; resume starts after them.")

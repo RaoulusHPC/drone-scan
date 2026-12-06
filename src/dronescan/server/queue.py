@@ -177,14 +177,28 @@ class JobQueue:
             (j for j in self.store.jobs(scan_id) if j.status in ("queued", "running")), None
         )
 
-    def submit(self, scan_id: str, stages: list[str], profile: str | None, force: bool) -> Job:
+    def submit(
+        self,
+        scan_id: str,
+        stages: list[str],
+        profile: str | None,
+        force: bool,
+        preview: bool = False,
+    ) -> Job:
         with self._lock:
             self._wait_for_imports(scan_id)
             if not (self.workspace / scan_id / SCAN_FILE).is_file():  # deleted meanwhile
                 raise JobStateError("server.scan_not_found")
             if any(j.status in ("queued", "running") for j in self.store.jobs(scan_id)):
                 raise JobStateError("server.job_conflict")
-            job = Job(id=new_job_id(), scan_id=scan_id, stages=stages, profile=profile, force=force)
+            job = Job(
+                id=new_job_id(),
+                scan_id=scan_id,
+                stages=stages,
+                profile=profile,
+                preview=preview,
+                force=force,
+            )
             self.store.add(job, _job_event(job))
         self._wake.set()
         log.info("job_queued", job_id=job.id, stages=stages)

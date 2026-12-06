@@ -28,7 +28,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
 import anyio
@@ -38,7 +38,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from dronescan import __version__
@@ -59,7 +59,7 @@ from dronescan.capture.scan import (
     update_info,
 )
 from dronescan.common import error_catalog as catalog
-from dronescan.common.config import Settings, available_profiles
+from dronescan.common.config import ProfileError, Settings, available_profiles, load_settings
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 from dronescan.server import is_loopback
 from dronescan.server.lan import FailureLimiter, LanAccess, LanState, pairing_url, qr_svg
@@ -207,7 +207,18 @@ class JobCreate(BaseModel):
         default=list(PIPELINE), min_length=1, description="In pipeline order, no duplicates."
     )
     profile: str | None = Field(default=None, description="Default: the server's profile.")
+    preview: bool = Field(
+        default=False,
+        description="Quick preview with the server's preview profile (KAN-100); not together "
+        "with profile.",
+    )
     force: bool = Field(default=False, description="Recompute even if a stage is cached.")
+
+    @model_validator(mode="after")
+    def _one_profile_choice(self) -> Self:
+        if self.preview and self.profile is not None:
+            raise ValueError("preview und profile schließen sich aus")
+        return self
 
     @field_validator("stages")
     @classmethod
@@ -944,14 +955,31 @@ def create_app(
         return FileResponse(target, filename=name, media_type=media_type, stat_result=stat)
 
     # --- jobs --------------------------------------------------------------------------
+    def is_preview(profile: str) -> bool:
+        """Whether results of ``profile`` are a quick preview (KAN-100). A profile that does
+        not load is no preview; its stages then fail with the profile error."""
+        if profile == settings.profile:
+            return settings.preview
+        try:
+            return load_settings(profile).preview
+        except (ProfileError, ValidationError):
+            return False
+
     @app.post(f"{API_PREFIX}/jobs", status_code=201, tags=["jobs"])
     def new_job(body: JobCreate) -> Job:
         scan_dir(body.scan_id)
         if body.profile is not None and body.profile not in available_profiles():
             raise ApiError(422, "server.profile_unknown")
-        try:
+        if body.preview:
+            profile = settings.server.preview_profile
+            if profile is None or profile not in available_profiles():
+                raise ApiError(422, "server.preview_unavailable")
+        else:
             profile = body.profile or settings.profile
-            return queue.submit(body.scan_id, list(body.stages), profile, body.force)
+        try:
+            return queue.submit(
+                body.scan_id, list(body.stages), profile, body.force, is_preview(profile)
+            )
         except JobStateError as exc:
             raise ApiError(404 if exc.code == "server.scan_not_found" else 409, exc.code) from exc
 

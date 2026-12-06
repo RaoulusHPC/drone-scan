@@ -5,7 +5,7 @@ A job recomputes ``compress/scene.spz`` and ``ingest/manifest.json`` in place; w
 runs or after it failed, those are missing or belong to a different state. So the server
 publishes a copy after each successful job and the viewer only ever loads published copies::
 
-    <scan>/model/current.json          pointer: version and "Stand vom" (compress finished)
+    <scan>/model/current.json          pointer: version, "Stand vom", preview flag (KAN-100)
     <scan>/model/<version>/scene.spz   immutable once the version directory exists
     <scan>/model/<version>/quality.json  copy of ingest/manifest.json (quality ampel)
 
@@ -35,6 +35,7 @@ import structlog
 from pydantic import BaseModel, Field, ValidationError
 
 from dronescan.capture.scan import SCAN_FILE
+from dronescan.common.config import ProfileError, load_settings
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 
 MODEL_DIR = "model"
@@ -53,6 +54,10 @@ log = structlog.get_logger(__name__)
 class PublishedModel(BaseModel):
     version: str = Field(description="Directory name under model/; changes with every publication.")
     finished: datetime = Field(description="When compress built this scene (shown as 'Stand vom').")
+    preview: bool = Field(
+        default=False,
+        description="Computed with a quick preview profile (KAN-100); the viewer marks it.",
+    )
 
 
 def current_model(scan_dir: Path) -> PublishedModel | None:
@@ -80,6 +85,19 @@ def _ok_compress(scan_dir: Path) -> Manifest | None:
     scene = scan_dir / "compress" / SCENE_FILE
     ok = manifest is not None and manifest.status == "ok" and scene.is_file()
     return manifest if ok else None
+
+
+def _is_preview(scan_dir: Path, compress: Manifest) -> bool:
+    """Whether the scene was trained with a preview profile (KAN-100): the profile of the recon
+    run the compress result was built from (the compress profile if recon is newer or failed).
+    A profile that no longer loads counts as full quality."""
+    recon = load_manifest(scan_dir / "recon" / MANIFEST_NAME)
+    usable = recon is not None and recon.status == "ok" and recon.finished <= compress.finished
+    profile = recon.profile if recon is not None and usable else compress.profile
+    try:
+        return load_settings(profile).preview
+    except (ProfileError, ValidationError):
+        return False
 
 
 def is_published(scan_dir: Path) -> bool:
@@ -177,7 +195,9 @@ def publish(scan_dir: Path) -> PublishedModel | None:
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
-        published = PublishedModel(version=version, finished=manifest.finished)
+        published = PublishedModel(
+            version=version, finished=manifest.finished, preview=_is_preview(scan_dir, manifest)
+        )
         _write_current(models, published)
         _prune(models, {version} | ({model.version} if model else set()))
         log.info("model_published", version=version)

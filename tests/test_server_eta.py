@@ -197,6 +197,28 @@ def test_history_ignores_other_profiles_and_failed_runs(tmp_path: Path) -> None:
     assert estimate(tmp_path, "neu", ["ingest"]) == [40.0]
 
 
+def test_preview_profile_estimates_recon_with_its_iterations(tmp_path: Path) -> None:
+    """Given the shipped preview and full profiles (KAN-100) and a full run in the history,
+    When a job's stages are estimated with each profile,
+    Then recon of the preview counts its own (fewer) iterations, the earlier full run does
+    not correct it, and the stages before recon are estimated alike.
+    """
+    full_cfg, preview_cfg = load_settings("low_vram_6gb"), load_settings("preview_6gb")
+    model = full_cfg.server.eta["recon"]
+    earlier = write_scan(tmp_path, "alt", flight(1, 30))
+    write_manifest(earlier, "recon", 99999, metrics={"gpu": GTX_1060})  # low_vram_6gb, slow
+    write_scan(tmp_path, "neu", flight(1, 30))
+    stages = ["ingest", "sfm", "recon"]
+
+    full = estimate_stages(tmp_path, "neu", stages, full_cfg, GTX_1060)
+    preview = estimate_stages(tmp_path, "neu", stages, preview_cfg, GTX_1060)
+
+    assert preview[:2] == full[:2]
+    iterations = preview_cfg.splat.max_iterations
+    assert preview[2] == pytest.approx(model.fixed_s + model.per_iteration_s * iterations)
+    assert full[2] is not None and full[2] > 10 * (model.fixed_s + model.per_iteration_s * 15000)
+
+
 def test_history_of_gpu_stages_only_from_the_same_gpu(tmp_path: Path) -> None:
     """Given recon runs on another GPU or without a recorded GPU (AC: factor only from runs
     with the same profile and GPU), Then only the run on the same GPU corrects the estimate."""
