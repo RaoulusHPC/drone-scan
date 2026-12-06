@@ -41,6 +41,7 @@ Verworfene Alternativen:
 ## Konsequenzen
 - Keine Code- oder Profiländerung in diesem ADR. Laufzeit und Qualität des Standards bleiben wie in KAN-41.
 - Neue Story für das schnelle Profil: neue Profildatei (VRAM-Werte wie `low_vram_6gb`), Auswahl in der UI, Kennzeichnung als Vorschau. Für Verkaufsgespräche bleibt der Standard maßgeblich.
+  Umgesetzt in KAN-100: Profil `preview_6gb` (`extends: low_vram_6gb`, **7 500** Iterationen), Auswahl „Vorschau (schnell)“ / „Volle Qualität“ in der PWA. Begründung des Werts und Messung: KAN-100 und `docs/architektur.md` § 8.1.
 - Auf der GTX 1060 dauert das Training eines kurzen Clips mit dem Standard weiter etwa 45 min. Mit 10 000 Iterationen wären es grob 20 min (hochgerechnet, nicht gemessen). Das schnelle Profil deckt diesen Bedarf ab.
 - `make bench ITERATIONS=…` und `EVAL_AT=…` bleiben das Werkzeug für die Neubewertung. Neue Räume müssen nur in die Raumliste.
 - Lizenz: nicht betroffen, keine neuen Abhängigkeiten oder Gewichte. VRAM: unverändert; weniger Iterationen senken den Peak nur, weil weniger Gaussians entstehen.
