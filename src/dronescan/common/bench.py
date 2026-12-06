@@ -34,6 +34,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -44,8 +45,19 @@ import structlog
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from dronescan.capture.scan import ScanError, load_scan
 from dronescan.common import error_catalog as catalog
+from dronescan.common.config import ProfileError, load_settings
+from dronescan.common.progress import progress_file, read_progress
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
+from dronescan.server.eta import (
+    REPLAY_TOLERANCE,
+    EtaTrace,
+    StageTrace,
+    TraceSample,
+    max_deviation,
+    replay,
+)
 
 CONFIG_DEFAULT = "tests/bench/bench.yaml"
 LOCAL_ROOMS_DEFAULT = "data/bench/rooms.local.yaml"
@@ -54,6 +66,7 @@ STAGES = ("ingest", "sfm", "recon", "compress")
 SEARCH_STAGE = "search"  # EP-07: read when it exists
 MIB = 1024 * 1024
 NA = "n/a"
+PROGRESS_SAMPLE_S = 2.0  # progress files are read this often during a stage (KAN-93)
 LFS_POINTER_MAX_BYTES = 1024  # a Git LFS pointer instead of the clip is a few hundred bytes
 
 Category = Literal[
@@ -253,6 +266,8 @@ class RoomResult(BaseModel):
     search_top3_ratio: float | None = None
     search_seconds: float | None = None
     curve: list[dict[str, Any]] = []
+    eta_trace: EtaTrace | None = None  # progress over time, numbers only (KAN-93)
+    eta_max_deviation: float | None = None  # replayed remaining time, from 25 % on
 
 
 class BenchRun(BaseModel):
@@ -542,6 +557,24 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
     for r in run.rooms:
         cells = [_fmt(r.stages[s].seconds, 0) if s in r.stages else NA for s in STAGES]
         lines.append(f"| {r.id} | " + " | ".join(cells) + " |")
+    timed = [r for r in run.rooms if r.eta_trace is not None]
+    if timed:
+        lines += [
+            "",
+            "## Restzeit-Genauigkeit (KAN-93)",
+            "",
+            "Aufgezeichneter Fortschritt, nachgespielt durch die Schätzung des Servers ohne "
+            "frühere Läufe: größte Abweichung der angezeigten von der tatsächlichen Restzeit ab "
+            f"25 % der Laufzeit (Ziel ±{REPLAY_TOLERANCE:.0%}, mindestens ±1 min).",
+            "",
+            "| Raum | max. Abweichung | Ziel |",
+            "|---|---|---|",
+        ]
+        for r in timed:
+            deviation = r.eta_max_deviation
+            ok = deviation is not None and deviation <= REPLAY_TOLERANCE
+            shown = NA if deviation is None else f"{deviation:.0%}"
+            lines.append(f"| {r.id} | {shown} | {'✅' if ok else '❌'} |")
     curves = [r for r in run.rooms if r.curve]
     if curves:
         lines += [
@@ -597,6 +630,81 @@ def stage_environment(
     return env
 
 
+class ProgressRecorder:
+    """Reads the progress file of a running stage every ``interval_s`` (KAN-93)."""
+
+    def __init__(self, path: Path, interval_s: float | None = None) -> None:
+        self._path = path
+        self._interval_s = PROGRESS_SAMPLE_S if interval_s is None else interval_s
+        self._started = time.monotonic()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="bench-progress", daemon=True)
+        self.samples: list[TraceSample] = []
+
+    def _sample(self) -> None:
+        progress = read_progress(self._path)
+        if progress is None:
+            return
+        last = self.samples[-1] if self.samples else None
+        if last is None or (last.phase, last.done, last.total) != (
+            progress.phase,
+            progress.done,
+            progress.total,
+        ):
+            t = round(time.monotonic() - self._started, 1)
+            self.samples.append(TraceSample(t=t, **progress.model_dump()))
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval_s):
+            self._sample()
+
+    def __enter__(self) -> ProgressRecorder:
+        self._path.unlink(missing_ok=True)  # left over from an earlier run
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
+def eta_trace(
+    scan: Path, result: RoomResult, profile: str, traces: list[StageTrace]
+) -> EtaTrace | None:
+    """The recorded run of ``scan`` for the remaining-time replay; None if incomplete."""
+    try:
+        video_s = sum(flight.duration_s for flight in load_scan(scan).flights)
+    except ScanError:
+        return None
+    ingest = load_manifest(scan / "ingest" / MANIFEST_NAME)
+    keyframes = _integer(ingest.metrics, "keyframes") if ingest else None
+    stages = []
+    for trace in traces:
+        measured = result.stages.get(trace.stage)
+        if measured is None or measured.seconds is None:
+            return None
+        stages.append(trace.model_copy(update={"seconds": measured.seconds}))
+    if result.iterations is None:
+        return None
+    return EtaTrace(
+        profile=profile,
+        gpu=None,
+        video_s=video_s,
+        keyframes=keyframes or result.keyframes,
+        iterations=result.iterations,
+        stages=stages,
+    )
+
+
+def eta_accuracy(trace: EtaTrace) -> float | None:
+    """Largest deviation of the replayed remaining time from 25 % of the job on."""
+    try:
+        settings = load_settings(trace.profile)
+    except (ProfileError, ValueError):
+        return None
+    return round(max_deviation(replay(trace, settings)), 3)
+
+
 def run_room(
     root: Path,
     room: Room,
@@ -621,10 +729,13 @@ def run_room(
         result.failed_stage, result.error_code = "flight", "bench.room_failed"
         return result
     seconds: dict[str, float] = {}
+    traces: list[StageTrace] = []
     for stage in STAGES:
         started = time.monotonic()
-        proc = cli([stage, "--scan", str(scan), "--profile", profile], env)
+        with ProgressRecorder(progress_file(scan / stage)) as recorder:
+            proc = cli([stage, "--scan", str(scan), "--profile", profile], env)
         seconds[stage] = round(time.monotonic() - started, 1)
+        traces.append(StageTrace(stage=stage, seconds=seconds[stage], samples=recorder.samples))
         log.info("bench_stage_done", room=room.id, stage=stage, code=proc.returncode)
         if proc.returncode != 0:
             collect(scan, result, seconds)
@@ -634,6 +745,7 @@ def run_room(
             log.error("bench_stage_failed", room=room.id, stage=stage, error_code=result.error_code)
             return result
     collect(scan, result, seconds)
+    result.eta_trace = eta_trace(scan, result, profile, traces)
     result.ok = True
     return result
 
@@ -735,6 +847,9 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
         work = run_dir / "rooms" / room.id
         env = stage_environment(room, run.eval_at, run.iterations, config.gpu_lock_timeout_s)
         result = run_room(root, room, work, run.profile, env, cli)
+        if result.eta_trace is not None:
+            result.eta_trace.gpu = gpu_name
+            result.eta_max_deviation = eta_accuracy(result.eta_trace)
         keep_manifests(work / "ws" / room.id, run_dir / "manifests" / room.id)
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)

@@ -276,8 +276,9 @@ class SplatSettings(_Section):
         "bench`, KAN-27); empty: none. They only measure and do not change the result."
     )
     progress_every: PositiveInt = Field(
+        default=100,
         description="The trainer writes its progress every this many iterations (KAN-93); "
-        "does not change the result."
+        "does not change the result.",
     )
 
     @model_validator(mode="after")
@@ -425,27 +426,30 @@ class ServerSettings(_Section):
         "stage: 1.",
     )
     eta_min_fraction: float = Field(
+        default=0.03,
         gt=0,
         lt=1,
         description="Extrapolate a stage's runtime from its progress from this fraction on; "
         "before, the start estimate counts.",
     )
     eta_blend_until: float = Field(
+        default=0.25,
         gt=0,
         le=1,
         description="Up to this progress the extrapolation is blended with the start estimate "
         "(weight rises linearly); afterwards only the measurement counts.",
     )
     progress_poll_s: float = Field(
-        gt=0, description="Seconds between reads of the running stage's progress file."
+        default=5.0, gt=0, description="Seconds between reads of the running stage's progress file."
     )
     progress_event_s: float = Field(
+        default=60.0,
         gt=0,
         description="A new remaining time is sent at most this often, unless it changed by "
         "more than progress_event_change.",
     )
     progress_event_change: float = Field(
-        gt=0, description="Relative change of the remaining time that is sent at once."
+        default=0.1, gt=0, description="Relative change of the remaining time that is sent at once."
     )
     source_url: str = Field(
         default="https://github.com/RaoulusHPC/drone-scan",

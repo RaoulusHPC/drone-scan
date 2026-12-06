@@ -8,7 +8,8 @@ comes from ``<scan_dir>/fake.json``: ``{"<stage>": {"exit": 0, "sleep": 0.0, "wa
 exists. ``"snapshot": true`` copies ``scan.yaml`` to ``<stage>.scan-start``/``.scan-end`` at
 the start and end of the stage (the flight list the job saw). Every run appends
 ``<stage> <profile> <force>`` to ``<scan_dir>/calls.log``; a second stage process running at
-the same time is recorded in ``<scan_dir>/../overlap.log``.
+the same time is recorded in ``<scan_dir>/../overlap.log``. ``"progress": [phase, done, total]``
+writes the progress file ``<stage>/progress/progress.json`` at the start (KAN-93).
 """
 
 from __future__ import annotations
@@ -42,6 +43,11 @@ def main() -> int:
     with (scan_dir / "calls.log").open("a") as handle:  # tests wait for this line
         handle.write(f"{stage} {profile} {force}\n")
     started = datetime.now(UTC)
+    if "progress" in spec:
+        phase, done, total = spec["progress"]
+        progress = scan_dir / stage / "progress" / "progress.json"
+        progress.parent.mkdir(parents=True, exist_ok=True)
+        progress.write_text(json.dumps({"phase": phase, "done": done, "total": total}))
     if spec.get("snapshot"):
         (scan_dir / f"{stage}.scan-start").write_bytes((scan_dir / "scan.yaml").read_bytes())
     code = int(spec.get("exit_by_profile", {}).get(profile, spec.get("exit", 0)))

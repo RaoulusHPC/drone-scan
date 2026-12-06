@@ -94,7 +94,7 @@ class JobQueue:
         settings: ServerSettings,
         command: StageCommand = stage_command,
         stage_marker: str = "dronescan",
-        gpu: Callable[[int], str | None] = gpu_name,
+        gpu: Callable[[int], str | None] | None = None,
     ) -> None:
         self.store = store
         self.workspace = workspace
@@ -512,7 +512,7 @@ class JobQueue:
         if settings is not None:
             device = settings.gpu_device
             if device not in self._gpus:
-                self._gpus[device] = self.gpu(device)
+                self._gpus[device] = (self.gpu or gpu_name)(device)
             with contextlib.suppress(OSError):  # workspace not readable: no remaining time
                 estimates = estimate_stages(
                     self.workspace, job.scan_id, job.stages, settings, self._gpus[device]

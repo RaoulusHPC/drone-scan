@@ -35,7 +35,7 @@ from dronescan.server import is_loopback
 from dronescan.server.api import create_app
 from dronescan.server.procs import process_start_ticks
 from dronescan.server.queue import JobQueue, JobStateError, stage_command
-from dronescan.server.store import FINAL, Job, JobStore
+from dronescan.server.store import FINAL, Job, JobEvent, JobStore
 from tests.test_ingest import needs_ffmpeg, panning, require_ffmpeg, write_video  # noqa: F401
 
 FAKE_STAGE = Path(__file__).with_name("fake_stage.py")
@@ -57,6 +57,12 @@ def server_settings(**server: Any) -> Settings:
 @pytest.fixture
 def workspace(tmp_path: Path) -> Path:
     return tmp_path / "workspace"
+
+
+@pytest.fixture(autouse=True)
+def no_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The remaining time must not depend on the GPU of the test machine (KAN-93)."""
+    monkeypatch.setattr("dronescan.server.queue.gpu_name", lambda _index: None)
 
 
 @pytest.fixture
@@ -1008,10 +1014,11 @@ def test_events_report_stage_percent_warnings_and_hints(
 def test_stage_start_events_carry_a_falling_remaining_time(
     client: TestClient, workspace: Path
 ) -> None:
-    """Given a job over the whole pipeline (KAN-53)
+    """Given a job over the whole pipeline (KAN-53) on an unknown GPU (no nvidia-smi in CI)
     When its event stream is read
-    Then every stage start event carries a time stamp and the estimated remaining seconds,
-    which fall from stage to stage and equal the profile's start values without history.
+    Then every stage start event carries a time stamp, the stage start and the estimated
+    remaining seconds, which fall from stage to stage and equal the profile's start values
+    without history.
     """
     job_id = submit(client, new_scan(client, workspace))["id"]
 
@@ -1021,9 +1028,41 @@ def test_stage_start_events_carry_a_falling_remaining_time(
     assert [d["stage"] for d in starts] == ["ingest", "sfm", "recon", "compress"]
     remaining = [d["remaining_s"] for d in starts]
     assert remaining == sorted(remaining, reverse=True) and remaining[-1] > 0
-    eta = load_settings().server.eta  # no flights: only the fixed parts count
-    assert remaining[0] == pytest.approx(sum(eta[s].fixed_s for s in eta))
+    settings = load_settings()  # no flights: fixed parts plus the training iterations
+    eta = settings.server.eta
+    iterations = eta["recon"].per_iteration_s * settings.splat.max_iterations
+    assert remaining[0] == pytest.approx(sum(eta[s].fixed_s for s in eta) + iterations)
     assert all("at" in d for d in data)
+    assert all(d["stage_started"] is not None for d in starts)
+
+
+def test_running_stage_sends_a_new_remaining_time_from_its_progress(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given a recon stage whose progress file says 50 of 100 iterations (KAN-93 AC 1)
+    When the queue polls it while the stage runs
+    Then a further ``running`` event of recon carries 50 % stage progress, the stage start and
+    a remaining time extrapolated from the progress; the progress file is gone after the stage.
+    """
+    client = make_client(server_settings(progress_poll_s=0.05))
+    scan_id = new_scan(client, workspace, {"recon": {"sleep": 30, "progress": ["train", 50, 100]}})
+    job_id = submit(client, scan_id)["id"]
+    wait_for_process(workspace, scan_id, "recon")
+    store = JobStore(workspace / "jobs.sqlite3")
+    deadline = time.monotonic() + TIMEOUT_S
+    updates: list[JobEvent] = []
+    while not updates and time.monotonic() < deadline:
+        events = store.events_after(job_id, 0)
+        updates = [e for e in events if e.stage == "recon" and e.stage_percent is not None]
+        time.sleep(0.05)
+    (workspace / scan_id / "release").touch()
+    wait_for(client, job_id)
+
+    assert updates, "no progress event of recon"
+    update = updates[0]
+    assert update.stage_status == "running" and update.stage_percent == 50.0
+    assert update.stage_started is not None and update.remaining_s is not None
+    assert not (workspace / scan_id / "recon" / "progress" / "progress.json").exists()
 
 
 def test_quality_failure_keeps_exit_code_and_catalog_hints(

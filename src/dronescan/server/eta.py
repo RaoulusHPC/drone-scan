@@ -25,6 +25,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
+
 from dronescan.capture.scan import SCAN_FILE, FlightMeta, ScanError, ScanMeta, load_scan
 from dronescan.common.config import ServerSettings, Settings, StageEta
 from dronescan.common.progress import StageProgress
@@ -279,3 +281,111 @@ class StageTracker:
 
     def sent(self, remaining: float | None, now: float) -> None:
         self._sent = (remaining, now)
+
+    @property
+    def last_sent(self) -> tuple[float | None, float] | None:
+        return self._sent
+
+
+# --- accuracy (golden data, make bench) ------------------------------------------------------
+REPLAY_FROM_SHARE = 0.25  # AC KAN-93: from 25 % of the job on ...
+REPLAY_TOLERANCE = 0.25  # ... the shown remaining time is within ±25 % of the true one
+REPLAY_FLOOR_S = 240.0  # near the end ±25 % is below the display's 1-min step: at least ±1 min
+
+
+class TraceSample(BaseModel):
+    """Progress file of a stage, read ``t`` seconds after the stage started."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    t: float = Field(ge=0)
+    phase: str = Field(pattern=r"^[a-z_]{1,32}$")
+    done: NonNegativeInt
+    total: PositiveInt
+
+
+class StageTrace(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stage: str
+    seconds: float = Field(ge=0, description="Runtime without the wait for the GPU lock.")
+    samples: list[TraceSample] = []
+
+
+class EtaTrace(BaseModel):
+    """Recorded run of a job, numbers only: golden data and ``make bench`` (KAN-93)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    profile: str
+    gpu: str | None
+    video_s: float = Field(ge=0)
+    keyframes: int | None = Field(default=None, description="After ingest; None: unknown.")
+    iterations: PositiveInt
+    stages: list[StageTrace]
+
+
+@dataclass(frozen=True)
+class ReplayPoint:
+    share: float  # elapsed share of the job
+    actual_s: float  # true remaining seconds
+    shown_s: float | None  # what the page shows (countdown of the last sent value); None: unknown
+
+    @property
+    def deviation(self) -> float:
+        """|shown - actual| relative to the actual value (at least REPLAY_FLOOR_S); unknown: inf."""
+        if self.shown_s is None:
+            return float("inf")
+        return abs(self.shown_s - self.actual_s) / max(self.actual_s, REPLAY_FLOOR_S)
+
+
+def _progress_at(stage: StageTrace, t: float) -> StageProgress | None:
+    times = [sample.t for sample in stage.samples]
+    index = bisect.bisect_right(times, t) - 1
+    if index < 0:
+        return None
+    sample = stage.samples[index]
+    return StageProgress(phase=sample.phase, done=sample.done, total=sample.total)
+
+
+def replay(trace: EtaTrace, settings: Settings) -> list[ReplayPoint]:
+    """Replay ``trace`` through the queue's estimate, polled every ``progress_poll_s``.
+
+    Without history (factor 1): the accuracy of the start values plus the extrapolation.
+    """
+    server = settings.server
+    names = [stage.stage for stage in trace.stages]
+    total = sum(stage.seconds for stage in trace.stages)
+    points: list[ReplayPoint] = []
+    offset = 0.0
+    for index, stage in enumerate(trace.stages):
+        keyframes = trace.keyframes if index > 0 else None  # known once ingest has run
+        values = features(trace.video_s, keyframes, trace.iterations, settings)
+        estimates: list[float | None] = []
+        for name in names:
+            model = server.eta.get(name)
+            scale = gpu_factor(server.eta_gpu, trace.gpu, name)
+            estimates.append(None if model is None else start_value(model, values) * scale)
+        tracker = StageTracker.for_stage(
+            estimates, index, server.eta.get(stage.stage), server, offset
+        )
+        tracker.sent(tracker.remaining(None, offset), offset)
+        t = 0.0
+        while t < stage.seconds:
+            now = offset + t
+            remaining = tracker.remaining(_progress_at(stage, t), now)
+            if tracker.due(remaining, now):
+                tracker.sent(remaining, now)
+            last = tracker.last_sent
+            shown = None if last is None or last[0] is None else last[0] - (now - last[1])
+            points.append(
+                ReplayPoint(now / total, total - now, shown if shown and shown > 0 else None)
+            )
+            t += server.progress_poll_s
+        offset += stage.seconds
+    return points
+
+
+def max_deviation(points: Sequence[ReplayPoint], from_share: float = REPLAY_FROM_SHARE) -> float:
+    """Largest deviation from ``from_share`` of the job on (0 without such points)."""
+    return max((p.deviation for p in points if p.share >= from_share), default=0.0)
