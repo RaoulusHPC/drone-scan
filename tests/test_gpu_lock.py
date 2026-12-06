@@ -810,6 +810,7 @@ def test_without_nvidia_smi_the_machine_wide_lock_is_used(
     Then every card index uses the machine-wide gpu.lock of KAN-80, as before."""
     monkeypatch.setattr(gpu_lock_module, "card_uuid", card_uuid)
     monkeypatch.setattr(gpu_lock_module, "_QUERY", ["nvidia-smi-does-not-exist", "-L"])
+    monkeypatch.setattr(gpu_lock_module, "NVIDIA_CONTROL_DEVICE", tmp_path / "no-nvidiactl")
     expected = tmp_path / "xdg-state" / "drone-scan" / "gpu.lock"
     assert lock_path(on_card(0)) == expected
     assert lock_path(on_card(1)) == expected
@@ -836,3 +837,35 @@ def test_unknown_card_fails_without_silent_fallback(
     result = run_stage(GatedStage(), scan, on_card(index))
     assert result.exit_code is ExitCode.ERROR
     assert result.manifest.error_code == "common.gpu_lock_unusable"
+
+
+def test_missing_nvidia_smi_with_nvidia_driver_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given an NVIDIA driver (/dev/nvidiactl) but no nvidia-smi, e.g. an image without the
+    `utility` capability
+    Then the card lock fails instead of falling back to gpu.lock, which would not exclude jobs
+    of the host on the same card."""
+    control = tmp_path / "nvidiactl"
+    control.touch()
+    monkeypatch.setattr(gpu_lock_module, "card_uuid", card_uuid)
+    monkeypatch.setattr(gpu_lock_module, "_QUERY", ["nvidia-smi-does-not-exist", "-L"])
+    monkeypatch.setattr(gpu_lock_module, "NVIDIA_CONTROL_DEVICE", control)
+    with pytest.raises(GpuLockError) as info:
+        lock_path(on_card(0))
+    assert "nvidia-smi fehlt" in info.value.cause
+
+
+def test_hanging_nvidia_smi_fails_after_the_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given an nvidia-smi that hangs, then the card lookup gives up with GpuLockError."""
+    script = tmp_path / "hanging-nvidia-smi"
+    script.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setattr(gpu_lock_module, "card_uuid", card_uuid)
+    monkeypatch.setattr(gpu_lock_module, "_QUERY", [str(script)])
+    monkeypatch.setattr(gpu_lock_module, "_QUERY_TIMEOUT_S", 0.2)
+    with pytest.raises(GpuLockError) as info:
+        lock_path(on_card(0))
+    assert "TimeoutExpired" in info.value.cause

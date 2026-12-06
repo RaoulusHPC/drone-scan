@@ -12,7 +12,8 @@ GPU UUID with ``nvidia-smi``, which counts in PCI bus order and ignores
 container ``nvidia-smi`` shows only the assigned card, at index 0, with its real UUID, so
 containers mount the same host directory (compose.yaml, ``DRONESCAN_GPU_LOCK_DIR``) and use
 ``DRONESCAN_GPU_DEVICE=0``. Without ``nvidia-smi`` (machine without NVIDIA tools, CI) the
-machine-wide ``gpu.lock`` of KAN-80 is used. ``DRONESCAN_GPU__LOCK_FILE`` overrides the
+machine-wide ``gpu.lock`` of KAN-80 is used; with an NVIDIA driver but no ``nvidia-smi`` the
+stage fails instead. ``DRONESCAN_GPU__LOCK_FILE`` overrides the
 path for all cards (tests). Properties:
 
 * The kernel releases the lock when the holding process dies (even SIGKILL or OOM
@@ -52,6 +53,9 @@ NVIDIA_SMI = "nvidia-smi"
 _QUERY = [NVIDIA_SMI, "--query-gpu=index,uuid", "--format=csv,noheader"]
 _QUERY_TIMEOUT_S = 10  # a hanging nvidia-smi must not block the stage forever
 _UUID_PREFIX = "GPU-"
+# Present wherever the NVIDIA driver is usable (host and GPU containers): without nvidia-smi
+# there, a container would lock gpu.lock while the host locks gpu-<uuid>.lock of the same card.
+NVIDIA_CONTROL_DEVICE = Path("/dev/nvidiactl")
 STATE_SUBDIR = "drone-scan"
 _LOCK_FILE_MODE = 0o666  # reduced by umask; containers may run as another uid than the host user
 _LOCK_DIR_MODE = 0o755
@@ -107,6 +111,8 @@ def card_uuid(index: int) -> str | None:
             _QUERY, capture_output=True, text=True, timeout=_QUERY_TIMEOUT_S, env=env, check=False
         )
     except FileNotFoundError:
+        if NVIDIA_CONTROL_DEVICE.exists():
+            raise _card_unknown(index, "nvidia-smi fehlt trotz NVIDIA-Treiber") from None
         return None
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise _card_unknown(index, type(exc).__name__) from exc
