@@ -225,23 +225,43 @@ def write_compress(scan_dir: Path, scene: bytes, finished: datetime) -> None:
     (out / MANIFEST_NAME).write_text(json.dumps(manifest))
 
 
-def test_ready_scan_from_the_cli_is_published_on_first_request(
-    client: TestClient, workspace: Path
+def test_cli_result_is_published_at_the_next_start_never_in_a_request(
+    make_client: Callable[..., TestClient], workspace: Path
 ) -> None:
-    """Given a scan computed outside the server (CLI or before KAN-91): compress ok, no model
-    When the scan list is requested
-    Then the scan is ready and its scene is published once.
+    """Given a published model and a newer compress result from the CLI (or a scan from before
+    KAN-91), written while the server runs
+    When the scan list and the model are requested, and then the server restarts
+    Then the requests publish nothing: the ready scan has no model (the page opens the stage
+    results as before); after the restart the CLI result is the published model.
     """
-    scan_id = new_scan(client, workspace)
-    add_fake_flight(workspace, scan_id, datetime.now(UTC) - timedelta(hours=1))
+    first = make_client()
+    scan_id, version = built_scan(first, workspace, "alt")
     write_compress(workspace / scan_id, b"cli", datetime.now(UTC))
 
-    entry = scans_by_id(client)[scan_id]
-    assert entry["status"] == "ready"
-    model = entry["model"]
-    assert isinstance(model, dict)
-    assert scene_of(client, scan_id, model["version"]) == b"cli"
-    assert scans_by_id(client)[scan_id]["model"] == model  # not published again
+    entry = scans_by_id(first)[scan_id]
+    assert (entry["status"], entry["model"]) == ("ready", None)
+    assert first.get(f"/api/scans/{scan_id}/model").status_code == 404
+    versions = [p.name for p in (workspace / scan_id / MODEL_DIR).iterdir() if p.is_dir()]
+    assert versions == [version]  # nothing copied by the requests
+    first.__exit__(None, None, None)
+
+    second = make_client()
+    model = model_of(second, scan_id)
+    assert model is not None and model["version"] != version
+    assert scene_of(second, scan_id, model["version"]) == b"cli"
+    assert scene_of(second, scan_id, version) == b"alt"  # previous version kept
+
+
+def test_scan_size_counts_the_published_versions(client: TestClient, workspace: Path) -> None:
+    """Given a scan with a published model (copy of the scene)
+    When the list is requested
+    Then its size includes the model directory.
+    """
+    scan_id, version = built_scan(client, workspace, "x" * 50_000)
+    size = scans_by_id(client)[scan_id]["size_bytes"]
+    assert isinstance(size, int)
+    assert size >= 2 * 50_000  # compress/scene.spz plus model/<version>/scene.spz
+    assert (workspace / scan_id / MODEL_DIR / version / "scene.spz").stat().st_size == 50_000
 
 
 def test_publish_does_not_switch_when_compress_changes_during_the_copy(
@@ -294,6 +314,14 @@ def test_publish_is_idempotent_and_cleans_leftovers(tmp_path: Path) -> None:
         "model/..%2F..%2Fscan.yaml/scene.spz",
         "model/v20261206T000000000000Z-0000aaaa/manifest.json",
         "model/current.json/scene.spz",
+        "model/../model/v20261206T000000000000Z-0000aaaa/scene.spz",
+        "model/v20261206T000000000000Z-0000aaaa%2F..%2F..%2Fscan.yaml/scene.spz",
+        "model/%2E%2E/scene.spz",
+        "model/v20261206T000000000000Z-0000aaaa%00/scene.spz",
+        "model/V20261206T000000000000Z-0000AAAA/scene.spz",
+        "model/v20261206T000000000000Z-0000aaaa /scene.spz",
+        "model/.tmp-abc/scene.spz",
+        "model/v20261206T000000000000Z-0000aaaa/..%2Fcurrent.json",
     ],
 )
 def test_only_versioned_model_files_are_served(
@@ -366,3 +394,30 @@ def test_an_orphan_version_never_evicts_the_previous_one(tmp_path: Path) -> None
     assert third is not None
     versions = {p.name for p in (scan_dir / MODEL_DIR).iterdir() if p.is_dir()}
     assert versions == {second.version, third.version}
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "..",
+        ".",
+        "",
+        "current.json",
+        ".tmp-x",
+        "V20261206T000000000000Z-0000AAAA",
+        "v20261206T000000000000Z-0000aaaa/..",
+        "v20261206T000000000000Z-0000aaaa\n",
+        "../v1",
+    ],
+)
+def test_model_file_rejects_every_version_that_is_not_the_fixed_form(
+    tmp_path: Path, version: str
+) -> None:
+    """Given a scan directory in which a file exists under the requested path
+    When a version that is not exactly v<timestamp>Z-<8 hex> is asked for
+    Then no path is returned (the file is never served).
+    """
+    target = tmp_path / MODEL_DIR / version / "scene.spz"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"x")
+    assert published.model_file(tmp_path, version, "scene.spz") is None

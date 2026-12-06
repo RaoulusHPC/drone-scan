@@ -69,7 +69,7 @@ from dronescan.server.published import (
     current_model,
     is_published,
     model_file,
-    publish,
+    publish_pending,
 )
 from dronescan.server.queue import (
     PIPELINE,
@@ -314,6 +314,8 @@ def create_app(
             queue.start()  # holds the workspace lock: no other server uses these uploads
             await run_in_threadpool(purge_trash, workspace)
             await run_in_threadpool(purge_orphan_flights, workspace)
+            # results of CLI runs and scans from before KAN-91 (the queue publishes its jobs)
+            await run_in_threadpool(publish_pending, workspace)
             # uploads that waited for a job when the server stopped (KAN-90)
             await run_in_threadpool(queue.import_pending)
             await run_in_threadpool(purge_stale, workspace, server.upload_stale_h * 3600)
@@ -469,13 +471,11 @@ def create_app(
 
     # --- scans and flights -------------------------------------------------------------
     def published_model(path: Path, status: ScanStatus) -> PublishedModel | None:
-        """The published model; a ready scan computed outside the queue (CLI, before
-        KAN-91) is published once here."""
+        """The published model. Never publishes here (no copy or lock in a request): a ready
+        scan whose newer result came from the CLI gets None, so the page opens the stage
+        results as before KAN-91; the next server start or job publishes it."""
         if status == "ready" and not is_published(path):
-            try:
-                return publish(path)
-            except OSError:
-                log.warning("model_publish_failed")
+            return None
         return current_model(path)
 
     def summary(path: Path, meta: ScanMeta, latest_job: Job | None) -> ScanSummary:

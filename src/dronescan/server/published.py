@@ -34,6 +34,7 @@ from pathlib import Path
 import structlog
 from pydantic import BaseModel, Field, ValidationError
 
+from dronescan.capture.scan import SCAN_FILE
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 
 MODEL_DIR = "model"
@@ -181,3 +182,22 @@ def publish(scan_dir: Path) -> PublishedModel | None:
         _prune(models, {version} | ({model.version} if model else set()))
         log.info("model_published", version=version)
         return published
+
+
+def publish_pending(workspace: Path) -> int:
+    """Publish every scan whose successful compress result is not published yet (CLI runs,
+    scans from before KAN-91); called once at server start. Returns the count."""
+    count = 0
+    for scan_dir in workspace.iterdir() if workspace.is_dir() else []:
+        if scan_dir.name.startswith(".") or not (scan_dir / SCAN_FILE).is_file():
+            continue  # scans being deleted (.deleted-*) or no scan at all
+        if is_published(scan_dir):
+            continue
+        try:
+            if publish(scan_dir) is not None:
+                count += 1
+        except OSError:
+            log.warning("model_publish_failed")
+    if count:
+        log.info("models_published_at_start", count=count)
+    return count
