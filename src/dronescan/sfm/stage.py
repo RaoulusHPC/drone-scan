@@ -5,6 +5,11 @@ All flights are reconstructed together (one camera per flight). ``sfm/colmap/mod
 every partial model, ``sfm/colmap/sparse/0`` is the largest one as COLMAP text. It only exists
 if enough keyframes are registered, so later stages never build on a fragment.
 
+Why a reconstruction fails is told in numbers (KAN-99, `sfm.diagnosis`): flights without a
+common area stop before the mapper (``sfm.flights_disconnected``) when the largest connected
+group cannot reach the registration minimum; ``sfm.no_model`` names features per image,
+matched pairs and the passages of each video that are not in the model.
+
 The camera model of a flight comes from its camera profile in ``scan.yaml`` (KAN-29), without
 one from ``sfm.camera_model``. Intrinsics of a profile are start values that COLMAP refines.
 The estimated intrinsics are stored per flight as a camera profile in ``sfm/cameras/``.
@@ -14,6 +19,7 @@ from __future__ import annotations
 
 import math
 import shutil
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -41,6 +47,7 @@ from dronescan.common.stage import (
     StageError,
     load_manifest,
 )
+from dronescan.ingest.hints import format_ranges
 from dronescan.ingest.stage import (
     FRAMES_DIR,
     FRAMES_TABLE,
@@ -58,6 +65,13 @@ from dronescan.sfm.colmap import (
     Mount,
     StepResult,
     image_id,
+)
+from dronescan.sfm.diagnosis import (
+    MatchStats,
+    flight_groups,
+    join_flights,
+    read_match_stats,
+    unregistered_passages,
 )
 from dronescan.sfm.model import ModelReport, SparseModel, list_models, read_cameras, read_report
 from dronescan.sfm.progress import EXTRACT, MAP, MATCH, SfmProgress
@@ -95,6 +109,27 @@ SPLIT_HINT = (
 FLIGHT_HINT = (
     "Flug {flight}: nur {registered} von {keyframes} Einzelbildern verortet. Diesen Bereich "
     "erneut aufnehmen und mit einem bereits erfassten Bereich beginnen."
+)
+DISCONNECTED_HINT = (
+    "Flug {flights} {verb} keinen gemeinsamen Bereich mit Flug {others}: den Türbereich "
+    "zwischen den Flügen doppelt aufnehmen (der nächste Flug beginnt, wo der vorige endete) "
+    "oder dort einen AprilTag anbringen, der in beiden Flügen zu sehen ist."
+)
+DISCONNECTED_WARNING = (
+    "Flug {flights} {verb} keinen gemeinsamen Bereich mit den anderen Flügen und {fehlt} im Modell."
+)
+LOW_FEATURES_HINT = (
+    "Im Median nur {features} Bildmerkmale je Bild (gut: ab {good}): Wände mit wenig "
+    "Struktur. Näher an Möbel und Kanten fliegen, Licht einschalten und 2 bis 4 AprilTags "
+    "aufhängen."
+)
+FEW_PAIRS_HINT = (
+    "Nur {pairs} Bildpaare mit genug Übereinstimmungen bei {images} Einzelbildern: "
+    "aufeinanderfolgende Bilder überlappen kaum. Langsamer drehen und bewegen."
+)
+PASSAGE_HINT = (
+    "Flug {flight}: nicht verortet bei {ranges} (Zeit im Video). Diese Stellen langsamer und "
+    "mit mehr Überlappung erneut aufnehmen."
 )
 
 CAMERA_ASPECT_WARNING = (
@@ -137,7 +172,7 @@ class _Limits:
 
 class SfmStage(Stage):
     name: ClassVar[str] = "sfm"
-    version: ClassVar[str] = "2"  # 2: camera profiles, sfm/cameras/ (KAN-29)
+    version: ClassVar[str] = "3"  # 2: camera profiles (KAN-29); 3: diagnosis (KAN-99)
     uses_gpu: ClassVar[bool] = True
     applies_vram_limit: ClassVar[bool] = False  # COLMAP runs in its own container
 
@@ -177,7 +212,8 @@ class SfmStage(Stage):
 
     def run(self, ctx: StageContext) -> None:
         work = ctx.out_dir / COLMAP_DIR
-        images = _keyframes(ctx.inputs)
+        times = _keyframes(ctx.inputs)
+        images = list(times)
         groups = _camera_groups(ctx, load_scan(ctx.scan_dir).flights, images)
         ctx.metrics["gpu"] = gpu_name(ctx.settings.gpu_device)  # remaining time (KAN-93)
         ctx.metrics["colmap_image_id"] = image_id()
@@ -212,7 +248,7 @@ class SfmStage(Stage):
             log_dir=work / "logs",
         )
         try:
-            _Reconstruction(ctx, colmap, work, images, groups).run()
+            _Reconstruction(ctx, colmap, work, times, groups).run()
         except ColmapGpuUnavailableError as exc:
             raise StageError(
                 str(exc), GPU_UNAVAILABLE_HINTS, code="common.gpu_unavailable"
@@ -235,18 +271,21 @@ class _Reconstruction:
         ctx: StageContext,
         colmap: Colmap,
         work: Path,
-        images: list[str],
+        times: dict[str, float],
         groups: list[_CameraGroup],
     ) -> None:
         self._ctx = ctx
         self._cfg: SfmSettings = ctx.settings.sfm
         self._colmap = colmap
         self._work = work
-        self._images = images
+        self._times = times  # keyframe → video time (s), in temporal order per flight
+        self._images = list(times)
         self._groups = groups
-        self._exhaustive = len(images) <= self._cfg.exhaustive_max_keyframes
+        self._stats: MatchStats | None = None
+        self._disconnected: set[str] = set()
+        self._exhaustive = len(times) <= self._cfg.exhaustive_max_keyframes
         self._seconds: dict[str, float] = {}
-        self._progress = SfmProgress(progress_file(ctx.out_dir), len(images))
+        self._progress = SfmProgress(progress_file(ctx.out_dir), len(times))
 
     def run(self) -> None:
         self._ctx.metrics["keyframes"] = len(self._images)
@@ -254,15 +293,77 @@ class _Reconstruction:
         self._ctx.metrics["seconds"] = self._seconds
         self._ctx.metrics["oom_retry"] = False
         self._features_and_matches()
+        self._diagnose_matches()
         self._map()
         models = list_models(self._work / _MODELS_DIR)
         self._ctx.metrics["model_sizes"] = [model.images for model in models]
         if not models:
             self._ctx.metrics.update(registered_images=0, registration_ratio=0.0)
             raise QualityError(
-                "Aus den Einzelbildern entstand kein 3D-Modell.", QUALITY_HINTS, code="sfm.no_model"
+                f"Aus den {len(self._images)} Einzelbildern entstand kein 3D-Modell"
+                f"{self._match_summary()}.",
+                self._cause_hints() + QUALITY_HINTS,
+                code="sfm.no_model",
             )
         self._evaluate(models)
+
+    def _diagnose_matches(self) -> None:
+        """Counts from the database; stops early if the flights cannot form one model."""
+        cfg = self._cfg
+        self._stats = read_match_stats(self._work / _DATABASE, cfg.min_link_matches)
+        if self._stats is None:
+            return
+        self._ctx.metrics["features_median"] = self._stats.features_median
+        self._ctx.metrics["matched_pairs"] = self._stats.matched_pairs
+        keyframes = Counter(_flight(image) for image in self._images)
+        if len(keyframes) < 2:
+            return
+        groups = flight_groups(keyframes, self._stats.flight_links, cfg.min_link_pairs)
+        self._ctx.metrics["flight_groups"] = groups
+        if len(groups) == 1:
+            return
+        main = groups[0]
+        hints = [_disconnected(DISCONNECTED_HINT, group, main) for group in groups[1:]]
+        share = sum(keyframes[flight] for flight in main) / len(self._images)
+        if share < cfg.min_registration_ratio:
+            parts = "; ".join(join_flights(group) for group in groups)
+            raise QualityError(
+                f"Die Flüge zerfallen in {len(groups)} Gruppen ohne gemeinsamen Bereich "
+                f"({parts}). Höchstens {_percent(share)} der Einzelbilder können in ein "
+                f"gemeinsames Modell (mindestens {_percent(cfg.min_registration_ratio)} nötig).",
+                hints,
+                code="sfm.flights_disconnected",
+            )
+        for group in groups[1:]:
+            self._disconnected.update(group)
+            self._ctx.warn(_disconnected(DISCONNECTED_WARNING, group, main))
+        for hint in hints:
+            self._ctx.hint(hint)
+
+    def _match_summary(self) -> str:
+        stats = self._stats
+        if stats is None or stats.features_median is None:
+            return ""
+        return (
+            f" (im Median {stats.features_median:.0f} Bildmerkmale je Bild, "
+            f"{stats.matched_pairs} Bildpaare mit genug Übereinstimmungen)"
+        )
+
+    def _cause_hints(self) -> list[str]:
+        """Hints for the measured cause: too few features (texture), too little overlap."""
+        stats, cfg = self._stats, self._cfg
+        if stats is None:
+            return []
+        hints = []
+        if stats.features_median is not None and stats.features_median < cfg.low_features_per_image:
+            hints.append(
+                LOW_FEATURES_HINT.format(
+                    features=f"{stats.features_median:.0f}", good=cfg.low_features_per_image
+                )
+            )
+        if stats.matched_pairs < len(self._images) - 1:  # fewer than a connected chain needs
+            hints.append(FEW_PAIRS_HINT.format(pairs=stats.matched_pairs, images=len(self._images)))
+        return hints
 
     def _record(self, step: str, result: StepResult) -> None:
         self._seconds[step] = round(self._seconds.get(step, 0.0) + result.seconds, 1)
@@ -416,7 +517,7 @@ class _Reconstruction:
                 f"Nur {registered} von {total} Einzelbildern ({_percent(ratio)}) konnten im "
                 "größten Teilmodell verortet werden"
             )
-            hints = self._hints(len(models), flights)
+            hints = self._hints(len(models), flights, report.image_names)
             if ratio < self._cfg.min_registration_ratio:
                 shutil.rmtree(text_dir)
                 needed = _percent(self._cfg.min_registration_ratio)
@@ -470,17 +571,43 @@ class _Reconstruction:
             flights[_flight(image)]["registered"] += 1
         return flights
 
-    def _hints(self, models: int, flights: dict[str, dict[str, int]]) -> list[str]:
-        hints = list(QUALITY_HINTS)
+    def _hints(
+        self, models: int, flights: dict[str, dict[str, int]], registered: list[str]
+    ) -> list[str]:
+        cfg = self._cfg
+        hints = self._cause_hints() + list(QUALITY_HINTS)
         if models > 1:
             hints.append(SPLIT_HINT.format(count=models))
         if len(flights) > 1:
             hints += [
                 FLIGHT_HINT.format(flight=flight, **counts)
                 for flight, counts in flights.items()
-                if counts["registered"] < self._cfg.min_registration_ratio * counts["keyframes"]
+                if counts["registered"] < cfg.min_registration_ratio * counts["keyframes"]
+                and flight not in self._disconnected  # already named by its own hint
             ]
+        passages = unregistered_passages(self._times, registered, cfg.min_gap_keyframes)
+        self._ctx.metrics["unregistered_passages"] = {
+            flight: [list(passage) for passage in ranges] for flight, ranges in passages.items()
+        }
+        hints += [
+            PASSAGE_HINT.format(
+                flight=flight, ranges=format_ranges(ranges, cfg.max_listed_passages)
+            )
+            for flight, ranges in passages.items()
+            # a flight missing as a whole is named by FLIGHT_HINT or its disconnection hint
+            if flight not in self._disconnected and flights[flight]["registered"] > 0
+        ]
         return hints
+
+
+def _disconnected(template: str, group: list[str], main: list[str]) -> str:
+    many = len(group) > 1
+    return template.format(
+        flights=join_flights(group),
+        others=join_flights(main),
+        verb="haben" if many else "hat",
+        fehlt="fehlen" if many else "fehlt",
+    )
 
 
 def _group_list(index: int) -> str:
@@ -553,11 +680,11 @@ def _percent(ratio: float) -> str:
     return f"{value:g} %".replace(".", ",")
 
 
-def _keyframes(inputs: list[Path]) -> list[str]:
-    """Image names relative to ``ingest/`` in temporal order per flight."""
+def _keyframes(inputs: list[Path]) -> dict[str, float]:
+    """Image names relative to ``ingest/`` → video time (s), in temporal order per flight."""
     import pyarrow.parquet as pq
 
-    images = []
+    images: dict[str, float] = {}
     for table_path in (path for path in inputs if path.name == FRAMES_TABLE):
         flight_dir = table_path.parent
         rows = pq.read_table(table_path, columns=["timestamp_s", "file"]).to_pylist()
@@ -569,5 +696,5 @@ def _keyframes(inputs: list[Path]) -> list[str]:
                     [INPUT_MISSING_HINT],
                     code="sfm.frames_missing",
                 )
-            images.append(f"{flight_dir.name}/{row['file']}")
+            images[f"{flight_dir.name}/{row['file']}"] = row["timestamp_s"]
     return images

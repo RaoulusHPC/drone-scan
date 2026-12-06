@@ -81,6 +81,11 @@ sfm:
   oom_retry_image_edge_px: 400
   oom_retry_num_features: 1000
   oom_retry_num_matches: 1000
+  min_link_matches: 15
+  min_link_pairs: 1
+  low_features_per_image: 500
+  min_gap_keyframes: 3
+  max_listed_passages: 3
 calibration:
   sample_fps: 1
   max_image_edge_px: 640

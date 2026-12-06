@@ -64,6 +64,12 @@ sfm: # values from spike-01 (sections 4, 5, 7), PO decision 2026-11-25 (KAN-36)
   oom_retry_image_edge_px: 1600
   oom_retry_num_features: 4096
   oom_retry_num_matches: 8192
+  # Diagnosis (KAN-99): flights are connected by overlapping image pairs; provisional values
+  min_link_matches: 15 # COLMAP Mapper.min_num_matches
+  min_link_pairs: 1 # one pair lets the mapper connect flights: never stop a scan that could work
+  low_features_per_image: 500
+  min_gap_keyframes: 3
+  max_listed_passages: 3
 calibration: # `drone-scan camera calibrate` (KAN-29), CPU only; provisional
   sample_fps: 2
   max_image_edge_px: 1920 # the profile is scaled to the keyframe size in `sfm`

@@ -241,6 +241,23 @@ class SfmSettings(_Section):
     oom_retry_num_matches: PositiveInt = Field(
         description="Match capacity for the second attempt (SIFT may exceed the feature limit)."
     )
+    # Diagnosis of failing reconstructions (KAN-99), read from COLMAP's database.
+    min_link_matches: PositiveInt = Field(
+        description="Verified matches from which an image pair counts as overlapping (COLMAP's "
+        "Mapper.min_num_matches)."
+    )
+    min_link_pairs: PositiveInt = Field(
+        description="Overlapping image pairs from which two flights count as connected."
+    )
+    low_features_per_image: PositiveInt = Field(
+        description="Median features per image below which a failure is blamed on texture."
+    )
+    min_gap_keyframes: PositiveInt = Field(
+        description="Consecutive keyframes missing in the model from which a passage is named."
+    )
+    max_listed_passages: PositiveInt = Field(
+        description="Passages named per flight in a hint; further ones are only counted."
+    )
 
     @model_validator(mode="after")
     def _consistent_limits(self) -> Self:
