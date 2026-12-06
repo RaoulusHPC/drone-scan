@@ -24,9 +24,10 @@ export function modelHref(scanId: string, model: PublishedModel, state: ModelSta
   return `./?${params.toString()}`;
 }
 
-/** True if the model is older than the scan: a job waits or runs, failed, or videos are newer. */
+/** True if the model is older than the scan: a job waits or runs, failed, or videos are newer.
+ *  (Removing a flight drops the model on the server; an empty scan never shows one.) */
 export function isOlderModel(model: PublishedModel | null | undefined, state: ModelState): model is PublishedModel {
-  return Boolean(model) && state !== "ready";
+  return Boolean(model) && state !== "ready" && state !== "empty";
 }
 
 /** "Stand vom 04.12.2026, 21:40". */

@@ -11,18 +11,23 @@ publishes a copy after each successful job and the viewer only ever loads publis
 
 A new version is written into a hidden directory, synced, renamed into place and only then
 ``current.json`` is switched with ``os.replace``. A viewer therefore never sees a half written
-file; a viewer that opened the previous version keeps it, because only versions older than the
-previous one are removed. The stage contract and the compress cache are not involved.
+file; a viewer that opened the previous version keeps it, because only the current and the
+previous version are kept. The stage contract and the compress cache are not involved.
+
+The scene is copied, not hard-linked: a link would make the published version depend on every
+writer of ``compress/scene.spz`` replacing the file instead of rewriting it in place.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import re
 import shutil
 import tempfile
-import threading
 import uuid
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -38,11 +43,10 @@ QUALITY_FILE = "quality.json"
 MODEL_FILES = (SCENE_FILE, QUALITY_FILE)
 """Files of one version, served by the API; nothing else is."""
 VERSION = re.compile(r"^v[0-9]{8}T[0-9]{12}Z-[0-9a-f]{8}$")
-KEEP_VERSIONS = 2  # current plus the previous one (a viewer may still be loading it)
 _TMP_PREFIX = ".tmp-"
+LOCK_FILE = ".lock"
 
 log = structlog.get_logger(__name__)
-_publish_lock = threading.Lock()  # one publication at a time (queue worker and API threads)
 
 
 class PublishedModel(BaseModel):
@@ -113,17 +117,28 @@ def _write_current(models: Path, model: PublishedModel) -> None:
     _sync_dir(models)
 
 
-def _prune(models: Path, keep: str) -> None:
-    """Remove leftovers of interrupted publications and all but the newest versions."""
+def _prune(models: Path, keep: set[str]) -> None:
+    """Remove leftovers of interrupted publications and every version not in ``keep``
+    (also one a crash left between its rename and the switch of ``current.json``)."""
     for entry in models.glob(f"{_TMP_PREFIX}*"):
         if entry.is_dir():
             shutil.rmtree(entry, ignore_errors=True)
         else:
             entry.unlink(missing_ok=True)
-    versions = sorted(e.name for e in models.iterdir() if e.is_dir() and VERSION.fullmatch(e.name))
-    for name in versions[:-KEEP_VERSIONS]:
-        if name != keep:  # never the current one, even with a clock that went backwards
-            shutil.rmtree(models / name, ignore_errors=True)
+    for entry in models.iterdir():
+        if entry.is_dir() and VERSION.fullmatch(entry.name) and entry.name not in keep:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _scan_publish_lock(models: Path) -> Iterator[None]:
+    """One publication per scan at a time (queue worker and API threads)."""
+    with (models / LOCK_FILE).open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def publish(scan_dir: Path) -> PublishedModel | None:
@@ -133,13 +148,15 @@ def publish(scan_dir: Path) -> PublishedModel | None:
     if the copy fails; the previous model then stays current. Aborts without switching if
     compress rewrote its result during the copy (a new job started meanwhile).
     """
-    with _publish_lock:
+    if is_published(scan_dir):
+        return current_model(scan_dir)
+    models = scan_dir / MODEL_DIR
+    models.mkdir(exist_ok=True)  # no parents: a deleted scan is not recreated
+    with _scan_publish_lock(models):
         manifest = _ok_compress(scan_dir)
         model = current_model(scan_dir)
         if manifest is None or (model is not None and model.finished >= manifest.finished):
             return model
-        models = scan_dir / MODEL_DIR
-        models.mkdir(exist_ok=True)
         stamp = manifest.finished.strftime("%Y%m%dT%H%M%S%f")
         version = f"v{stamp}Z-{uuid.uuid4().hex[:8]}"
         tmp = Path(tempfile.mkdtemp(dir=models, prefix=_TMP_PREFIX))
@@ -161,6 +178,6 @@ def publish(scan_dir: Path) -> PublishedModel | None:
             raise
         published = PublishedModel(version=version, finished=manifest.finished)
         _write_current(models, published)
-        _prune(models, version)
+        _prune(models, {version} | ({model.version} if model else set()))
         log.info("model_published", version=version)
         return published

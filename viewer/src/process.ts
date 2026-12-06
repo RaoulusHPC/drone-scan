@@ -302,15 +302,14 @@ function showNext(step: NextStep, finished: Job): void {
   // exit 20 (recording insufficient): the bad video can be removed instead of only adding another
   ui.replaceButton.hidden = !(finished.status === "failed" && finished.exit_code === 20);
   if (step.action === "walkthrough" || step.action === "upload") {
-    Object.assign(ui.resultLink, {
-      hidden: false,
-      textContent: step.label,
-      href: step.action === "walkthrough" ? walkthroughHref(finished.scan_id) : uploadHref(finished.scan_id),
-    });
+    Object.assign(ui.resultLink, { hidden: step.action === "walkthrough", textContent: step.label, href: uploadHref(finished.scan_id) });
     if (step.action === "walkthrough") {
-      // the new model is published before the job reports success: open that copy
+      // the new model is published before the job reports success: open that copy (the stage
+      // results only on a server without published models)
       void fetchModel().then((fresh) => {
-        if (fresh) ui.resultLink.href = modelHref(finished.scan_id, (model = fresh));
+        model = fresh ?? model;
+        const href = fresh ? modelHref(finished.scan_id, fresh) : walkthroughHref(finished.scan_id);
+        Object.assign(ui.resultLink, { hidden: false, href });
       });
     }
   } else if (step.action === "retry" || step.action === "resume") {

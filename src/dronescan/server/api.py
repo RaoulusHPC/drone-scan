@@ -19,6 +19,7 @@ served under ``/`` in both modes; it is public code without scan data.
 from __future__ import annotations
 
 import mimetypes
+import os
 import re
 import shutil
 import tempfile
@@ -933,10 +934,14 @@ def create_app(
     def get_model_file(scan_id: str, version: str, name: str) -> FileResponse:
         """``scene.spz`` or ``quality.json`` of one version; a version never changes."""
         target = model_file(scan_dir(scan_id), version, name)
-        if target is None:
+        try:
+            stat = os.stat(target) if target is not None else None
+        except OSError:  # version pruned or scan deleted meanwhile
+            stat = None
+        if target is None or stat is None:
             raise ApiError(404, "server.model_not_found")
         media_type = "application/octet-stream" if name == SCENE_FILE else "application/json"
-        return FileResponse(target, filename=name, media_type=media_type)
+        return FileResponse(target, filename=name, media_type=media_type, stat_result=stat)
 
     # --- jobs --------------------------------------------------------------------------
     @app.post(f"{API_PREFIX}/jobs", status_code=201, tags=["jobs"])

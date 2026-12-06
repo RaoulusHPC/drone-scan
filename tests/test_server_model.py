@@ -12,6 +12,7 @@ AC 4: an open viewer never loads a half written file (versions are immutable, th
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from tests import test_server
 from tests.test_server import new_scan, submit, wait_for, wait_for_process
 from tests.test_server_scans import add_fake_flight, scans_by_id
 
+LOCK = published.LOCK_FILE
 workspace = test_server.workspace
 make_client = test_server.make_client
 client = test_server.client
@@ -170,7 +172,7 @@ def test_success_switches_and_keeps_the_previous_version(
     gone = client.get(f"/api/scans/{scan_id}/model/{versions[0]}/scene.spz")
     assert gone.status_code == 404
     names = sorted(p.name for p in (workspace / scan_id / MODEL_DIR).iterdir())
-    assert names == sorted([CURRENT, versions[1], versions[2]])
+    assert names == sorted([CURRENT, LOCK, versions[1], versions[2]])
 
 
 def test_failed_publication_fails_the_job_and_keeps_the_old_model(
@@ -195,7 +197,7 @@ def test_failed_publication_fails_the_job_and_keeps_the_old_model(
     assert model_of(client, scan_id)["version"] == version  # type: ignore[index]
     assert scene_of(client, scan_id, version) == b"alt"
     leftovers = [p.name for p in (workspace / scan_id / MODEL_DIR).iterdir()]
-    assert sorted(leftovers) == sorted([CURRENT, version])
+    assert sorted(leftovers) == sorted([CURRENT, LOCK, version])
 
 
 # --- AC 4 and publication details -----------------------------------------------------------
@@ -260,7 +262,7 @@ def test_publish_does_not_switch_when_compress_changes_during_the_copy(
     monkeypatch.setattr(published, "_copy_synced", copy_then_rerun)
     assert publish(scan_dir) is None
     assert current_model(scan_dir) is None
-    assert list((scan_dir / MODEL_DIR).iterdir()) == []
+    assert [p.name for p in (scan_dir / MODEL_DIR).iterdir()] == [LOCK]
 
 
 def test_publish_is_idempotent_and_cleans_leftovers(tmp_path: Path) -> None:
@@ -303,3 +305,64 @@ def test_only_versioned_model_files_are_served(
     """
     scan_id, _ = built_scan(client, workspace)
     assert client.get(f"/api/scans/{scan_id}/{path}").status_code == 404
+
+
+def test_removing_a_flight_drops_the_published_model(client: TestClient, workspace: Path) -> None:
+    """Given a published model that contains flight f01 (the flight may be removed for privacy)
+    When f01 is removed
+    Then the model is gone: no summary entry, 404 for the model and its old version.
+    """
+    scan_id, version = built_scan(client, workspace)
+
+    assert client.delete(f"/api/scans/{scan_id}/flights/f01").status_code == 204
+
+    assert model_of(client, scan_id) is None
+    assert client.get(f"/api/scans/{scan_id}/model").status_code == 404
+    assert client.get(f"/api/scans/{scan_id}/model/{version}/scene.spz").status_code == 404
+    assert not (workspace / scan_id / MODEL_DIR).exists()
+
+
+def test_interrupted_job_keeps_the_old_model(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given a published model and a recomputation that runs while the server stops
+    When the server starts again
+    Then the job is interrupted and the old model is still current and served.
+    """
+    first = make_client()
+    scan_id, version = built_scan(first, workspace, "alt")
+    add_fake_flight(workspace, scan_id)
+    set_fake(workspace, scan_id, fake("neu", sleep=30))
+    job = submit(first, scan_id)
+    wait_for_process(workspace, scan_id, "sfm")
+    first.__exit__(None, None, None)  # server stops: the running job is interrupted
+
+    second = make_client()
+    assert second.get(f"/api/jobs/{job['id']}").json()["status"] == "interrupted"
+    assert scans_by_id(second)[scan_id]["status"] == "interrupted"
+    assert model_of(second, scan_id)["version"] == version  # type: ignore[index]
+    assert scene_of(second, scan_id, version) == b"alt"
+
+
+def test_an_orphan_version_never_evicts_the_previous_one(tmp_path: Path) -> None:
+    """Given two published versions and a version directory a crash left before current.json
+    was switched
+    When a newer compress result is published
+    Then the orphan goes, the previous (now former current) and the new version stay.
+    """
+    scan_dir = tmp_path / "scan"
+    write_compress(scan_dir, b"a", datetime(2026, 12, 6, 10, tzinfo=UTC))
+    first = publish(scan_dir)
+    write_compress(scan_dir, b"b", datetime(2026, 12, 6, 11, tzinfo=UTC))
+    second = publish(scan_dir)
+    assert first is not None and second is not None
+    orphan = scan_dir / MODEL_DIR / "v20261206T115900000000Z-deadbeef"
+    orphan.mkdir()
+    (orphan / "scene.spz").write_bytes(b"crash")
+
+    write_compress(scan_dir, b"c", datetime(2026, 12, 6, 12, tzinfo=UTC))
+    third = publish(scan_dir)
+
+    assert third is not None
+    versions = {p.name for p in (scan_dir / MODEL_DIR).iterdir() if p.is_dir()}
+    assert versions == {second.version, third.version}

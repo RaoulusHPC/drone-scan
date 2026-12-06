@@ -54,5 +54,6 @@ describe("published model (KAN-91)", () => {
     expect(isOlderModel(MODEL, "running")).toBe(true);
     expect(isOlderModel(MODEL, "queued")).toBe(true);
     expect(isOlderModel(MODEL, "failed")).toBe(true);
+    expect(isOlderModel(MODEL, "empty")).toBe(false);
   });
 });
