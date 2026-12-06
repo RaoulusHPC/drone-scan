@@ -569,3 +569,81 @@ def test_unknown_room_id_is_refused(project: Path) -> None:
 def test_room_model_rejects_unknown_categories() -> None:
     with pytest.raises(ValueError):
         Room.model_validate({"id": "a", "category": "garage", "clip": "x.mp4"})
+
+
+def test_longest_gpu_model_name_wins() -> None:
+    """Given entries for "RTX 2070" and "RTX 2070 SUPER", When the factor of an RTX 2070 SUPER
+    is looked up, Then the SUPER value is taken (review KAN-27)."""
+    cfg = config().model_copy(
+        update={"gpu_fp32_tflops": {"RTX 2070": 7.5, "RTX 2070 SUPER": 9.1, "RTX 2060": 6.5}}
+    )
+
+    factor = bench.target_factor("NVIDIA GeForce RTX 2070 SUPER", cfg)
+
+    assert factor is not None and round(factor, 3) == round(9.1 / 6.5, 3)
+
+
+def test_previous_run_must_match_iterations_and_config_version(tmp_path: Path) -> None:
+    """Given earlier runs on the same GPU with another iteration override or config version
+    When the previous run is looked up
+    Then neither is compared (their numbers are not comparable)."""
+    now = datetime(2026, 12, 6, 12, tzinfo=UTC)
+    for hours, update in [(3, {"iterations": 5000}), (2, {"config_version": 1})]:
+        other = run_with(room(), started=now - timedelta(hours=hours)).model_copy(update=update)
+        (tmp_path / other.run_id).mkdir()
+        (tmp_path / other.run_id / "bench.json").write_text(other.model_dump_json())
+
+    assert find_previous(tmp_path, run_with(room(), started=now)) is None
+
+
+def test_report_lists_the_hints_of_a_failed_stage() -> None:
+    failed = room(
+        ok=False,
+        failed_stage="sfm",
+        error_code="sfm.too_few_registered",
+        stages={
+            "sfm": bench.StageMeasure(
+                status="quality_insufficient", hints=["Abhilfe: langsamer filmen."]
+            )
+        },
+    )
+
+    report = to_markdown(run_with(failed), quality(), None)
+
+    assert "## Hinweise der fehlgeschlagenen Stufen" in report
+    assert "kueche-1: Abhilfe: langsamer filmen." in report
+
+
+def test_kept_manifests_drop_their_inputs(tmp_path: Path) -> None:
+    """Given manifests whose inputs name files inside the scan
+    When they are kept after the room
+    Then the copies have no inputs (PM condition 2: no file names), the metrics stay."""
+    write_manifests(tmp_path / "scan")
+    sfm = json.loads((tmp_path / "scan" / "sfm" / MANIFEST_NAME).read_text())
+    sfm["inputs"] = {f"flights/f01/{PRIVATE_CLIP}": "abc"}
+    (tmp_path / "scan" / "sfm" / MANIFEST_NAME).write_text(json.dumps(sfm))
+
+    bench.keep_manifests(tmp_path / "scan", tmp_path / "kept")
+
+    kept = (tmp_path / "kept" / "sfm.json").read_text()
+    assert PRIVATE_CLIP not in kept and json.loads(kept)["metrics"]["points"] == 8752
+
+
+def test_two_runs_in_the_same_second_get_their_own_folders(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frozen = datetime(2026, 12, 6, 12, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return frozen
+
+    monkeypatch.setattr(bench, "datetime", Clock)
+    cli, _ = fake_cli()
+
+    bench.main(["--root", str(project)], cli, smi())
+    bench.main(["--root", str(project)], cli, smi())
+
+    names = sorted(p.name for p in (project / "workspace" / "bench").iterdir())
+    assert names == ["20261206-120000", "20261206-120000-2"]

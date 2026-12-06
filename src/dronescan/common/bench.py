@@ -192,12 +192,17 @@ def gpu_info(index: int, run: Runner = _run) -> tuple[str, list[int]]:
 
 
 def target_factor(gpu_name: str, config: BenchConfig) -> float | None:
-    """Runtime factor from the measuring GPU to the target GPU (FP32 throughput ratio)."""
+    """Runtime factor from the measuring GPU to the target GPU (FP32 throughput ratio).
+
+    The longest matching model name wins ("RTX 2070 SUPER" before "RTX 2070"). The factor is
+    applied to the whole runtime, also to the CPU parts (ingest, COLMAP mapper): a rough
+    estimate that rather overstates the gain of a faster GPU.
+    """
     target = config.gpu_fp32_tflops.get(config.target_gpu)
-    for model, tflops in config.gpu_fp32_tflops.items():
-        if model.lower() in gpu_name.lower() and target:
-            return tflops / target
-    return None
+    matches = [m for m in config.gpu_fp32_tflops if m.lower() in gpu_name.lower()]
+    if not target or not matches:
+        return None
+    return config.gpu_fp32_tflops[max(matches, key=len)] / target
 
 
 def require_free_gpu(index: int, config: BenchConfig, run: Runner = _run) -> str:
@@ -501,6 +506,7 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
         b = before.get(r.id)
         status = "ok" if r.ok else f"Fehler in {r.failed_stage} ({r.error_code or '?'})"
         if not r.ok and r.failed_stage in r.stages:
+            # hints are catalog texts (stage contract: no paths, no personal data)
             failures.extend(f"{r.id}: {hint}" for hint in r.stages[r.failed_stage].hints)
         registered = (
             f"{r.registered}/{r.keyframes}" if r.registered is not None and r.keyframes else NA
