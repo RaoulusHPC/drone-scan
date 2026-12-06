@@ -43,7 +43,10 @@ def fake(scene: str, **sfm: Any) -> dict[str, Any]:
 
 
 def set_fake(workspace: Path, scan_id: str, spec: dict[str, Any]) -> None:
+    """New stage behaviour for the next job; also forgets the stage calls of earlier jobs, so
+    that ``wait_for_process`` waits for a process of the next job, not an old log line."""
     (workspace / scan_id / "fake.json").write_text(json.dumps(spec))
+    (workspace / scan_id / "calls.log").unlink(missing_ok=True)
 
 
 def model_of(client: TestClient, scan_id: str) -> dict[str, Any] | None:
