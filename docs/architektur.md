@@ -407,6 +407,7 @@ Propellerschutz ist Pflicht. Not-Aus liegt auf einem Schalter der Fernsteuerung.
 | 0012 | **Non-commercial/research-only erlaubt** (Non-Profit, Images nur lokal), NVIDIA-Laufzeit erlaubt; Gate markiert NC; Neuprüfung vor jeder Weitergabe oder kommerziellen Nutzung | angenommen |
 | 0013 | LAN-Zugriff nur mit `serve --lan`: TLS über eigene **namensbeschränkte lokale CA**, Kopplung per Einmal-Token/QR → HttpOnly-Sitzungs-Cookie | angenommen |
 | 0014 | **GPU-Lock pro Grafikkarte** (`gpu-<uuid>.lock`, Karte aus `DRONESCAN_GPU_DEVICE` über nvidia-smi): GPU-Jobs laufen nie parallel auf derselben Karte | angenommen |
+| 0015 | `splat.max_iterations` bleibt bei **15 000** (KAN-27: 10k kostet ca. 0,5 dB bei 40–55 % weniger Trainingszeit, kurze Clips sättigen nicht früher); Neubewertung mit RTX 2060 bzw. 60-m²-Messung | vorgeschlagen |
 
 ---
 
