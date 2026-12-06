@@ -95,7 +95,7 @@ function updateModeUi(mode: Mode): void {
   ui.help.textContent =
     mode === "walk"
       ? isTouch
-        ? "Wischen: umsehen · Zwei Finger: gehen"
+        ? "Wischen: umsehen · Zwei Finger: Raum ziehen, spreizen: vor"
         : "Maus ziehen: umsehen · WASD/Pfeile, Mausrad: gehen · M: Orbit"
       : isTouch
         ? "Wischen: drehen · Zwei Finger: zoomen und verschieben"

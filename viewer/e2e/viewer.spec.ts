@@ -15,6 +15,23 @@ function sceneWithFloaters(): Float32Array {
 /** Gesture tests: light rendering (no LoD build, pixel ratio 1), so software WebGL keeps up. */
 const LIGHT = "&render=max&dpr=1";
 
+/**
+ * Waits for `count` browser frames (KAN-94). The viewer moves the camera once per frame, so tests
+ * wait for frames, not for wall-clock time: with software WebGL under load a frame can take
+ * longer than a fixed timeout, and OrbitControls damps per frame.
+ */
+async function waitFrames(page: import("@playwright/test").Page, count: number): Promise<void> {
+  await page.evaluate(
+    (n) =>
+      new Promise<void>((resolve) => {
+        let left = n;
+        const tick = (): void => (--left > 0 ? void requestAnimationFrame(tick) : resolve());
+        requestAnimationFrame(tick);
+      }),
+    count,
+  );
+}
+
 const scene = encodeSpz(sceneWithFloaters(), (i) => [80 + (i % 120), 120, 200 - (i % 100)]);
 const manifest = {
   stage: "ingest",
@@ -99,7 +116,7 @@ test("walks with WASD at eye height (AC 1 + 2)", async ({ page, isMobile }) => {
   /** Given the walk mode, When W is held, Then the camera moves and stays at eye height above the floor. */
   test.skip(isMobile, "keyboard only on the desktop");
   await page.goto("./?mode=walk&stats=1");
-  await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const probe = () => page.evaluate(() => {
     const v = (window as unknown as { __viewer: ViewerProbe }).__viewer;
     return { eye: v.eyeHeight, floor: v.floorY, pos: v.position() };
@@ -109,7 +126,7 @@ test("walks with WASD at eye height (AC 1 + 2)", async ({ page, isMobile }) => {
   // orientation (AC 5): the room is written y-up with its floor at y = 0; Spark must not flip it
   expect(before.floor as number).toBeCloseTo(0, 1);
   await page.keyboard.down("KeyW");
-  await page.waitForTimeout(600);
+  await waitFrames(page, 10);
   await page.keyboard.up("KeyW");
   const after = await probe();
   const moved = Math.hypot(after.pos[0] - before.pos[0], after.pos[2] - before.pos[2]);
@@ -117,27 +134,55 @@ test("walks with WASD at eye height (AC 1 + 2)", async ({ page, isMobile }) => {
   expect(after.pos[1] - (after.floor as number)).toBeCloseTo(after.eye as number, 1);
 });
 
-test("moves with a two-finger drag on touch screens (AC 2)", async ({ page, isMobile }) => {
-  /** Given the walk mode on a phone, When two fingers drag up, Then the walker moves. */
-  test.skip(!isMobile, "touch only");
+/** Drags two fingers (100 px apart) from (150, 400) by (dx, dy) in 10 steps; returns the walk along view right and forward. */
+async function twoFingerDrag(page: import("@playwright/test").Page, dx: number, dy: number) {
   await page.goto(`./?mode=walk&stats=1${LIGHT}`);
-  await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
-  const position = () => page.evaluate(() => (window as unknown as { __viewer: ViewerProbe }).__viewer.position());
-  const before = await position();
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  const pose = () =>
+    page.evaluate(() => {
+      const v = (window as unknown as { __viewer: ViewerProbe }).__viewer;
+      return { pos: v.position(), dir: v.direction() };
+    });
+  const before = await pose();
   const cdp = await page.context().newCDPSession(page);
-  const fingers = (y: number) => [
-    { x: 150, y, id: 1 },
-    { x: 250, y, id: 2 },
+  const fingers = (i: number) => [
+    { x: 150 + (dx * i) / 10, y: 400 + (dy * i) / 10, id: 1 },
+    { x: 250 + (dx * i) / 10, y: 400 + (dy * i) / 10, id: 2 },
   ];
-  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(500) });
-  for (let y = 490; y >= 300; y -= 10) {
-    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(y) });
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(0) });
+  for (let i = 1; i <= 10; i++) {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(i) });
   }
   await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-  await page.waitForTimeout(100);
-  const after = await position();
-  expect(Math.hypot(after[0] - before[0], after[2] - before[2])).toBeGreaterThan(0.05);
+  await waitFrames(page, 60); // the smoothed walk glides out (KAN-86)
+  const after = await pose();
+  const [mx, mz] = [after.pos[0] - before.pos[0], after.pos[2] - before.pos[2]];
+  const [fx, fz] = [before.dir[0], before.dir[2]];
+  const norm = Math.hypot(fx, fz);
+  // horizontal right axis = forward x up = (-fz, fx)
+  return { right: (mx * -fz + mz * fx) / norm, forward: (mx * fx + mz * fz) / norm };
+}
+
+test("walks forward when two fingers pull the room down (AC 2, KAN-94)", async ({ page, isMobile }) => {
+  /** Given the walk mode on a phone, When two fingers drag down, Then the walker moves forward. */
+  test.skip(!isMobile, "touch only");
+  test.slow(); // waits for frames, which software WebGL renders slowly
+  const move = await twoFingerDrag(page, 0, 200);
+  expect(move.forward).toBeGreaterThan(0.05);
+  expect(Math.abs(move.right)).toBeLessThan(0.2 * move.forward);
 });
+
+for (const [dx, side] of [[-100, "right"], [100, "left"]] as const) {
+  test(`walks ${side} when two fingers drag the room ${side === "right" ? "left" : "right"} (KAN-94 AC 1)`, async ({ page, isMobile }) => {
+    /** Given the walk mode on a phone, When two fingers drag sideways, Then the walker moves the other way (the room follows the fingers). */
+    test.skip(!isMobile, "touch only");
+    test.slow(); // waits for frames, which software WebGL renders slowly
+    const move = await twoFingerDrag(page, dx, 0);
+    const sign = side === "right" ? 1 : -1;
+    expect(sign * move.right).toBeGreaterThan(0.05);
+    expect(Math.abs(move.forward)).toBeLessThan(0.2 * Math.abs(move.right));
+  });
+}
 
 const probe = (page: import("@playwright/test").Page) =>
   page.evaluate(() => {
@@ -162,8 +207,9 @@ test("starts inside the room at eye height despite floaters (KAN-86 AC 1)", asyn
 test("turns 90-120 degrees per screen width when swiping in the walk mode (KAN-86 AC 2)", async ({ page, isMobile }) => {
   /** Given the walk mode on a phone, When one finger swipes across the screen, Then the view turns 90-120 degrees per screen width. */
   test.skip(!isMobile, "touch only");
+  test.slow(); // waits for frames, which software WebGL renders slowly
   await page.goto(`./?mode=walk&stats=1${LIGHT}`);
-  await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const width = page.viewportSize()!.width;
   const yaw = async () => {
     const { dir } = await probe(page);
@@ -171,7 +217,7 @@ test("turns 90-120 degrees per screen width when swiping in the walk mode (KAN-8
   };
   const before = await yaw();
   const swiped = await swipeLeft(page);
-  await page.waitForTimeout(800); // smoothing glide
+  await waitFrames(page, 60); // smoothing glide
   let turned = (await yaw()) - before;
   turned = Math.atan2(Math.sin(turned), Math.cos(turned)); // wrap to (-pi, pi]
   const perWidth = ((Math.abs(turned) * 180) / Math.PI) * (width / swiped);
@@ -182,11 +228,11 @@ test("turns 90-120 degrees per screen width when swiping in the walk mode (KAN-8
 test("resets the view with the button (KAN-86 AC 3)", async ({ page }) => {
   /** Given a moved camera, When "Ansicht zurücksetzen" is clicked, Then the start view is back. */
   await page.goto("./?mode=walk&stats=1");
-  await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const start = await probe(page);
   // walk away with W (synthetic key events also work in the touch emulation)
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW" })));
-  await page.waitForTimeout(500);
+  await waitFrames(page, 10);
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyW" })));
   const moved = await probe(page);
   expect(Math.hypot(moved.pos[0] - start.pos[0], moved.pos[2] - start.pos[2])).toBeGreaterThan(0.05);
@@ -229,6 +275,7 @@ async function swipeLeft(page: import("@playwright/test").Page): Promise<number>
 test("turns the orbit 90-120 degrees per screen width on touch (KAN-86 AC 2)", async ({ page, isMobile }) => {
   /** Given the orbit mode on a phone, When one finger swipes across the screen, Then the view turns 90-120 degrees per screen width. */
   test.skip(!isMobile, "touch only");
+  test.slow(); // waits for frames, which software WebGL renders slowly
   await page.goto(`./?stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const yaw = async () => {
@@ -242,21 +289,30 @@ test("turns the orbit 90-120 degrees per screen width on touch (KAN-86 AC 2)", a
     turned = Math.atan2(Math.sin(turned), Math.cos(turned));
     return ((Math.abs(turned) * 180) / Math.PI) * (page.viewportSize()!.width / swiped);
   };
-  // OrbitControls damps per frame; with software WebGL (few fps) the glide takes several seconds
-  await expect.poll(perWidth, { timeout: 20_000 }).toBeGreaterThanOrEqual(90);
-  await page.waitForTimeout(1000);
+  // OrbitControls damps per frame (factor 0.05): after 90 frames 99 % of the turn is applied
+  await waitFrames(page, 90);
+  expect(await perWidth()).toBeGreaterThanOrEqual(90);
+  await waitFrames(page, 30);
   expect(await perWidth()).toBeLessThanOrEqual(120);
 });
 
 test("resets the orbit while it still glides (KAN-86 AC 3)", async ({ page, isMobile }) => {
   /** Given an orbit swipe that still glides, When "Ansicht zurücksetzen" is pressed, Then the start view is back and stays. */
   test.skip(!isMobile, "touch only");
+  test.slow(); // waits for frames, which software WebGL renders slowly
   await page.goto(`./?stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const start = await probe(page);
   await swipeLeft(page);
+  const offStart = async () => {
+    const { pos } = await probe(page);
+    return Math.hypot(pos[0] - start.pos[0], pos[1] - start.pos[1], pos[2] - start.pos[2]);
+  };
+  expect(await offStart()).toBeGreaterThan(0.01);
   await page.getByRole("button", { name: "Ansicht zurücksetzen" }).tap();
-  await page.waitForTimeout(500);
+  // the click of a tap may arrive a few frames later: wait for the reset, not for a fixed time
+  await expect.poll(offStart, { timeout: 30_000 }).toBeLessThan(1e-3);
+  await waitFrames(page, 60); // the rest of the glide must not turn the view away again
   const reset = await probe(page);
   for (const i of [0, 1, 2]) expect(reset.pos[i]).toBeCloseTo(start.pos[i] as number, 3);
   for (const i of [0, 1, 2]) expect(reset.dir[i]).toBeCloseTo(start.dir[i] as number, 3);
@@ -335,6 +391,7 @@ test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page
 test("resetting ends an orbit gesture in progress (KAN-86 AC 3)", async ({ page, isMobile }) => {
   /** Given a finger still dragging, When "Ansicht zurücksetzen" fires, Then later moves of that finger no longer turn the view. */
   test.skip(!isMobile, "touch only");
+  test.slow(); // waits for frames, which software WebGL renders slowly
   await page.goto(`./?stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const start = await probe(page);
@@ -347,7 +404,7 @@ test("resetting ends an orbit gesture in progress (KAN-86 AC 3)", async ({ page,
   await page.evaluate(() => document.getElementById("reset-button")?.click());
   for (let x = 190; x >= 100; x -= 10) await touch("touchMove", x);
   await touch("touchEnd", 100);
-  await page.waitForTimeout(1500);
+  await waitFrames(page, 60);
   const after = await probe(page);
   for (const i of [0, 1, 2]) expect(after.pos[i]).toBeCloseTo(start.pos[i] as number, 3);
   for (const i of [0, 1, 2]) expect(after.dir[i]).toBeCloseTo(start.dir[i] as number, 3);
