@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Last model stays walkable during a recomputation (KAN-91): links and "Stand vom" notes.
 import { describe, expect, it } from "vitest";
-import { asOfText, isOlderModel, modelHref, modelNote, olderModelText } from "../src/model-view";
+import { PREVIEW_TEXT, asOfText, isOlderModel, modelHref, modelNote, olderModelText, viewerNote } from "../src/model-view";
 import { parseParams } from "../src/params";
 
 const MODEL = { version: "v20261204T204000000000Z-0123abcd", finished: "2026-12-04T20:40:00Z" };
@@ -55,5 +55,33 @@ describe("published model (KAN-91)", () => {
     expect(isOlderModel(MODEL, "queued")).toBe(true);
     expect(isOlderModel(MODEL, "failed")).toBe(true);
     expect(isOlderModel(MODEL, "empty")).toBe(false);
+  });
+});
+
+describe("preview model (KAN-100)", () => {
+  const PREVIEW = { ...MODEL, preview: true };
+
+  it("marks a preview in the viewer, also without a date", () => {
+    /** Given a ready scan whose model is a preview, When the walkthrough link is built,
+     *  Then the viewer knows it is a preview and says so. */
+    const params = viewerParams(modelHref("haus-eg", PREVIEW));
+    expect(params.preview).toBe(true);
+    expect(params.asOf).toBeNull();
+    expect(viewerNote(params.asOf, params.state, params.preview)).toBe(PREVIEW_TEXT);
+    expect(PREVIEW_TEXT).toMatch(/^Vorschau/);
+  });
+
+  it("combines the preview mark with the note of an older model", () => {
+    const params = viewerParams(modelHref("haus-eg", PREVIEW, "running"));
+    expect(viewerNote(params.asOf, params.state, params.preview, "Europe/Berlin")).toBe(
+      "Vorschau · Stand vom 04.12.2026, 21:40 · Ein neues Modell wird berechnet.",
+    );
+  });
+
+  it("shows nothing for a full model and treats a missing flag as full", () => {
+    const params = viewerParams(modelHref("haus-eg", MODEL));
+    expect(params.preview).toBe(false);
+    expect(viewerNote(params.asOf, params.state, params.preview)).toBeNull();
+    expect(viewerParams("./?preview=0").preview).toBe(false);
   });
 });

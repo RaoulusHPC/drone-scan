@@ -13,7 +13,7 @@ import { ViewerControls } from "./controls";
 import { FloorMap } from "./floor";
 import { type SceneFrame, computeFrame } from "./frame";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
-import { olderModelText } from "./model-view";
+import { viewerNote } from "./model-view";
 import { type Mode, parseParams } from "./params";
 import { renderQuality } from "./quality-panel";
 import { renderSettings } from "./render";
@@ -368,8 +368,9 @@ function start(): void {
     return;
   }
   void fetchQuality(params.quality);
-  // an older model while the scan is recomputed (KAN-91)
-  if (params.asOf) Object.assign(ui.modelAsOf, { hidden: false, textContent: olderModelText(params.asOf, params.state) });
+  // an older model while the scan is recomputed (KAN-91), a quick preview (KAN-100)
+  const note = viewerNote(params.asOf, params.state, params.preview);
+  if (note) Object.assign(ui.modelAsOf, { hidden: false, textContent: note });
   void (async () => {
     const t0 = performance.now();
     try {

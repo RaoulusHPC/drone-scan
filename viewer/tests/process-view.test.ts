@@ -8,6 +8,7 @@ import {
   applyEvent,
   clockOffset,
   initialProgress,
+  jobRequest,
   nextStep,
   processHref,
   remainingAt,
@@ -181,4 +182,22 @@ describe("next step", () => {
 
 it("links the processing page of a scan", () => {
   expect(processHref("haus a")).toBe("./process.html?scan=haus%20a");
+});
+
+describe("quick preview (KAN-100)", () => {
+  it("asks the server for a preview only when it was chosen", () => {
+    /** Given the choice on the start panel, When the job request is built,
+     *  Then "Vorschau (schnell)" sends preview: true and "Volle Qualität" leaves it out
+     *  (the server's own profile). */
+    expect(JSON.parse(jobRequest("haus-eg", true))).toEqual({ scan_id: "haus-eg", preview: true });
+    expect(JSON.parse(jobRequest("haus-eg", false))).toEqual({ scan_id: "haus-eg" });
+  });
+
+  it("says after a preview that the full quality can follow", () => {
+    const step = nextStep(job({ status: "succeeded", preview: true }));
+    expect(step).toMatchObject({ action: "walkthrough", label: "Vorschau öffnen" });
+    expect(step.text).toMatch(/Vorschau/);
+    expect(step.text).toMatch(/Volle Qualität berechnen/);
+    expect(nextStep(job({ status: "succeeded", preview: false })).text).not.toMatch(/Vorschau/);
+  });
 });

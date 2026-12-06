@@ -23,6 +23,8 @@ export interface Job {
   warnings: string[];
   hints: string[];
   finished: string | null;
+  /** Started as a quick preview (KAN-100); missing on servers before KAN-100. */
+  preview?: boolean;
 }
 
 /** One event of GET /api/jobs/{id}/events (``data`` of an SSE message). */
@@ -200,6 +202,13 @@ export interface NextStep {
 export function nextStep(job: Job): NextStep {
   switch (job.status) {
     case "succeeded":
+      if (job.preview) {
+        return {
+          action: "walkthrough",
+          text: "Fertig. Die Vorschau ist bereit: schnell berechnet, mit weniger Details. Taugt die Aufnahme, als Nächstes „Volle Qualität berechnen“; die Vorschau bleibt bis dahin begehbar.",
+          label: "Vorschau öffnen",
+        };
+      }
       return { action: "walkthrough", text: "Fertig. Das 3D-Modell ist bereit für die Begehung.", label: "Begehung öffnen" };
     case "cancelled":
       return {
@@ -245,6 +254,12 @@ export function nextStep(job: Job): NextStep {
     text: "Bei der Verarbeitung ist ein Fehler aufgetreten. Nächster Schritt: erneut versuchen; hilft das nicht, die Hinweise unten beachten.",
     label: "Erneut versuchen",
   };
+}
+
+/** Body of POST /api/jobs: "Vorschau (schnell)" asks for the server's preview profile (KAN-100),
+ *  "Volle Qualität" uses the server's own profile. */
+export function jobRequest(scanId: string, preview: boolean): string {
+  return JSON.stringify(preview ? { scan_id: scanId, preview: true } : { scan_id: scanId });
 }
 
 export function processHref(scanId: string): string {

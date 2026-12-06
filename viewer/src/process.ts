@@ -18,12 +18,13 @@ import {
   applyEvent,
   clockOffset,
   initialProgress,
+  jobRequest,
   nextStep,
   remainingLine,
   stepText,
   stepTone,
 } from "./process-view";
-import { type ModelState, type PublishedModel, isOlderModel, modelHref, olderModelText } from "./model-view";
+import { type ModelState, type PublishedModel, PREVIEW_BADGE, isOlderModel, modelHref, olderModelText } from "./model-view";
 import { registerServiceWorker } from "./pwa";
 import { renderQuality } from "./quality-panel";
 import {
@@ -65,6 +66,7 @@ const ui = {
   startPanel: el<HTMLElement>("start-panel"),
   startText: el<HTMLParagraphElement>("start-text"),
   start: el<HTMLButtonElement>("start-button"),
+  qualityChoice: el<HTMLFieldSetElement>("quality-choice"),
   startWalkthrough: el<HTMLAnchorElement>("start-walkthrough"),
   progressPanel: el<HTMLElement>("progress-panel"),
   progress: el<HTMLProgressElement>("job-progress"),
@@ -81,6 +83,7 @@ const ui = {
   resultHints: el<HTMLUListElement>("result-hints"),
   resultLink: el<HTMLAnchorElement>("result-link"),
   resultButton: el<HTMLButtonElement>("result-button"),
+  fullButton: el<HTMLButtonElement>("full-button"),
   replaceButton: el<HTMLButtonElement>("replace-button"),
   replaceDialog: el<HTMLDialogElement>("replace-dialog"),
   replaceText: el<HTMLParagraphElement>("replace-text"),
@@ -209,9 +212,10 @@ function renderProgress(): void {
   ui.progress.value = progress.percent;
   const running = progress.steps.findIndex((step) => step.status === "running" || step.status === "oom");
   const current = progress.steps[running];
-  ui.status.textContent = current
+  const status = current
     ? `Schritt ${running + 1} von ${progress.steps.length}: ${current.label} · ${Math.floor(progress.percent)} %`
     : `${Math.floor(progress.percent)} %`;
+  ui.status.textContent = job?.preview ? `${PREVIEW_BADGE} · ${status}` : status;
   ui.steps.replaceChildren(
     ...progress.steps.map((step) => {
       const item = document.createElement("li");
@@ -297,6 +301,8 @@ function showNext(step: NextStep, finished: Job): void {
   ui.resultCause.hidden = !ui.resultCause.textContent;
   ui.resultHints.replaceChildren(...list(finished.hints));
   ui.resultLink.hidden = ui.resultButton.hidden = true;
+  // after a preview the full quality follows; ingest and sfm come from the cache (KAN-100)
+  Object.assign(ui.fullButton, { hidden: !(finished.status === "succeeded" && finished.preview), disabled: false });
   showLastModel(finished.status === "succeeded" ? "ready" : finished.status);
   // exit 20 (recording insufficient): the bad video can be removed instead of only adding another
   ui.replaceButton.hidden = !(finished.status === "failed" && finished.exit_code === 20);
@@ -332,11 +338,16 @@ function finish(finished: Job): void {
 }
 
 // --- actions --------------------------------------------------------------------------
-async function start(): Promise<void> {
+/** The choice on the start panel (KAN-100): "Vorschau (schnell)" or "Volle Qualität". */
+function previewChosen(): boolean {
+  return ui.qualityChoice.querySelector<HTMLInputElement>('input[name="quality"]:checked')?.value === "preview";
+}
+
+async function start(preview: boolean): Promise<void> {
   clearError();
-  ui.start.disabled = true;
+  ui.start.disabled = ui.fullButton.disabled = true;
   try {
-    follow(await getJob("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ scan_id: scanId }) }));
+    follow(await getJob("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: jobRequest(scanId, preview) }));
   } catch (err) {
     if (err instanceof UploadError && err.code === "server.job_conflict") {
       try {
@@ -348,7 +359,7 @@ async function start(): Promise<void> {
     }
     showError(err);
   } finally {
-    ui.start.disabled = false;
+    ui.start.disabled = ui.fullButton.disabled = false;
   }
 }
 
@@ -431,13 +442,16 @@ function showStart(scan: ScanSummary): void {
   document.body.dataset["state"] = "idle";
   if (scan.flights === 0) {
     ui.startText.textContent = "Der Scan enthält noch kein Video. Nächster Schritt: ein Flugvideo hochladen.";
-    ui.start.hidden = true;
+    ui.start.hidden = ui.qualityChoice.hidden = true;
     return;
   }
-  ui.startText.textContent =
-    scan.status === "ready"
+  const preview = scan.status === "ready" && Boolean(scan.model?.preview);
+  ui.startText.textContent = preview
+    ? "Die Vorschau ist fertig. Für die volle Qualität „Volle Qualität“ wählen und verarbeiten; die Vorschau bleibt bis dahin begehbar."
+    : scan.status === "ready"
       ? "Die Begehung ist fertig. Verarbeiten ist nur nötig, wenn neue Videos dazugekommen sind."
       : "Aus den Videos entsteht ein 3D-Modell für die Begehung. Die Verarbeitung läuft auf dem Laptop; diese Seite kann offen bleiben oder später wieder geöffnet werden.";
+  ui.startWalkthrough.textContent = preview ? "Vorschau öffnen" : "Begehung öffnen";
   ui.startWalkthrough.hidden = scan.status !== "ready";
   ui.startWalkthrough.href = scan.model ? modelHref(scan.id, scan.model) : walkthroughHref(scan.id);
   showLastModel(scan.status);
@@ -484,7 +498,8 @@ async function load(): Promise<void> {
   }
 }
 
-ui.start.addEventListener("click", () => void start());
+ui.start.addEventListener("click", () => void start(previewChosen()));
+ui.fullButton.addEventListener("click", () => void start(false));
 ui.resultButton.addEventListener("click", () => void resume());
 ui.replaceButton.addEventListener("click", () => void replaceVideo());
 ui.cancel.addEventListener("click", () => void cancel());
