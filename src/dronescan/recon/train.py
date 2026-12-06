@@ -33,6 +33,7 @@ from pydantic import ValidationError
 
 from dronescan.common.config import load_settings
 from dronescan.common.gpu import apply_vram_limit
+from dronescan.common.progress import write_progress
 from dronescan.common.stage import is_oom
 from dronescan.recon.job import PLY_NAME, RESULT_NAME, Evaluation, TrainExit, TrainJob, TrainResult
 from dronescan.recon.scene import (
@@ -65,6 +66,7 @@ SH_DEGREE_INTERVAL = 1000  # raise the SH degree by one every this many steps
 REFINE_STOP_FRACTION = 0.8  # MCMC relocation/growth stops after 80 % of the iterations
 POSITION_LR_FINAL_FACTOR = 0.01  # position learning rate decays to 1 % over the run
 TRAIN_VIEW_SAMPLES = 8  # training views evaluated for the overfitting check
+TRAIN_PHASE = "train"  # phase name in the progress file, as in server.eta.recon.phases
 # Memory of one chunk of the nearest-neighbour search: a [chunk, P] distance matrix plus the
 # top-k buffers. Budgeted in bytes so the start does not grow with the SfM point count (vram-guard).
 NEIGHBOUR_BUDGET_BYTES = 256 * MIB
@@ -336,8 +338,16 @@ def save_ply(params: torch.nn.ParameterDict, path: Path) -> None:
 # ---------- training ----------
 
 
-def train(job: TrainJob, scene_dir: Path, raw_dir: Path, out: Path, result: TrainResult) -> None:
-    """Train and fill ``result``; raises on failure (OOM included)."""
+def train(
+    job: TrainJob,
+    scene_dir: Path,
+    raw_dir: Path,
+    out: Path,
+    result: TrainResult,
+    progress: Path | None = None,
+) -> None:
+    """Train and fill ``result``; raises on failure (OOM included). ``progress``: file for the
+    done iterations (remaining time, KAN-93)."""
     device = torch.device("cuda")
     settings = load_settings(job.profile).model_copy(update={"vram_limit_gb": job.vram_limit_gb})
     apply_vram_limit(settings)  # before the first allocation
@@ -402,6 +412,8 @@ def train(job: TrainJob, scene_dir: Path, raw_dir: Path, out: Path, result: Trai
             params, optimizers, state, step, info, lr=scheduler.get_last_lr()[0]
         )
         done = step + 1
+        if progress is not None and done % job.progress_every == 0:
+            write_progress(progress, TRAIN_PHASE, done, job.iterations)
         if done in eval_at:
             value_psnr, value_ssim = evaluate(params, data, holdout, sh_degree, job.packed)
             result.curve.append(
@@ -449,6 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--raw", type=Path, required=True, help="directory with <name>.rgb")
     parser.add_argument("--job", type=Path, required=True, help="TrainJob JSON")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--progress", type=Path, help="progress file (done iterations)")
     args = parser.parse_args(argv)
 
     out: Path = args.out
@@ -473,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not args.raw.is_dir():
             raise SceneError("Verzeichnis der Rohbilder fehlt.")
-        train(job, args.scene, args.raw, out, result)
+        train(job, args.scene, args.raw, out, result, args.progress)
     except (SceneError, FileNotFoundError) as exc:
         result.error, code = str(exc), TrainExit.INPUT_MISSING
     except Exception as exc:  # report every failure in metrics.json, then exit non-zero

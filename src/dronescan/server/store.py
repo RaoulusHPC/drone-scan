@@ -101,8 +101,19 @@ class JobEvent(BaseModel):
     remaining_s: float | None = Field(
         default=None,
         ge=0,
-        description="Estimated seconds until the job ends, as of ``at`` (stage start events; "
-        "KAN-53). None: no estimate.",
+        description="Estimated seconds until the job ends, as of ``at`` (``running`` stage "
+        "events: at the stage start and updated from its progress; KAN-53, KAN-93). None: "
+        "unknown.",
+    )
+    stage_percent: float | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="Done percent of the running stage from its progress file (KAN-93); None: "
+        "the stage reports no progress.",
+    )
+    stage_started: datetime | None = Field(
+        default=None, description="When the running stage started (UTC; ``running`` events)."
     )
 
 

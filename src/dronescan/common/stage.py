@@ -34,6 +34,7 @@ from dronescan.common import error_catalog as catalog
 from dronescan.common import gpu
 from dronescan.common.config import ProfileError, Settings, describe_validation_error, load_settings
 from dronescan.common.gpu_lock import GpuBusyError, GpuLockError, stage_gpu_lock
+from dronescan.common.progress import mark_started
 
 MANIFEST_NAME = "manifest.json"
 _HASH_CHUNK = 1024 * 1024
@@ -387,6 +388,7 @@ def _run_locked(
             acquiring = False
             if waited:
                 run.lock_wait_s = round(time.monotonic() - asked, 1)
+                mark_started(run.out_dir)  # the remaining time counts from here (KAN-93)
                 # Another job ran meanwhile: it may have produced exactly this result or
                 # changed the inputs, so look again before computing.
                 _hash_inputs(run, input_paths)
