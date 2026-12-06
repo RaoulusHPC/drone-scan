@@ -4,6 +4,9 @@
 // Only same-origin addresses are accepted: the viewer never loads from other hosts (offline rule).
 
 export type Mode = "orbit" | "walk";
+/** `auto`: adaptive resolution and splat budget on phones (KAN-87); `max`: full resolution
+ *  (pixel ratio up to 2) and all splats, as before KAN-87 (baseline for comparisons). */
+export type RenderQuality = "auto" | "max";
 
 export interface ViewerParams {
   readonly scene: string;
@@ -16,6 +19,27 @@ export interface ViewerParams {
   readonly stats: boolean;
   /** true if `scene` or `quality` pointed to another host and was ignored. */
   readonly foreignUrl: boolean;
+  readonly render: RenderQuality;
+  /** Splat budget (Spark LoD) overriding the default; null = default of the render quality. */
+  readonly budget: number | null;
+  /** Fixed pixel ratio overriding the adaptive one; null = default. */
+  readonly dpr: number | null;
+  /** Fixed camera flight with an fps report (Q-7 measurement, KAN-87). */
+  readonly bench: boolean;
+}
+
+export const BUDGET_RANGE = [10_000, 10_000_000] as const;
+export const DPR_RANGE = [0.5, 3] as const;
+
+function flagOn(value: string | null): boolean {
+  return value !== null && value !== "0" && value !== "false";
+}
+
+/** Number from the URL clamped to [lo, hi]; null if missing or not a number. */
+function clampedNumber(value: string | null, [lo, hi]: readonly [number, number]): number | null {
+  if (value === null || value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : null;
 }
 
 /** `url` resolved against `base` if it stays on the same origin, otherwise null. */
@@ -37,13 +61,18 @@ export function parseParams(search: string, base: string): ViewerParams {
   const rawQuality = q.get("quality");
   const scene = rawScene ? sameOrigin(rawScene, base) : null;
   const quality = rawQuality ? sameOrigin(rawQuality, base) : null;
-  const flag = q.get("stats");
+  const bench = flagOn(q.get("bench"));
+  const budget = clampedNumber(q.get("budget"), BUDGET_RANGE);
   return {
     scene: scene ?? DEFAULT_SCENE,
     quality: quality ?? DEFAULT_QUALITY,
     sceneGiven: Boolean(scene),
     foreignUrl: (Boolean(rawScene) && !scene) || (Boolean(rawQuality) && !quality),
     mode: q.get("mode") === "walk" ? "walk" : "orbit",
-    stats: flag !== null && flag !== "0" && flag !== "false",
+    stats: flagOn(q.get("stats")) || bench,
+    render: q.get("render") === "max" ? "max" : "auto",
+    budget: budget === null ? null : Math.round(budget),
+    dpr: clampedNumber(q.get("dpr"), DPR_RANGE),
+    bench,
   };
 }
