@@ -100,6 +100,10 @@ export class ViewerControls {
     this.gestures.clear();
     this.smoother.clear();
     this.keys.clear();
+    // end a gesture in progress: OrbitControls would otherwise keep following a finger that is
+    // still down (or whose late move events arrive on a slow device) and turn the view away again
+    this.orbit.disconnect();
+    this.orbit.connect(this.dom);
     if (this._mode === "walk") {
       this.walker = placeWalker(position.x, position.z, yaw, position.y, frame.floor);
       this.applyWalker();

@@ -317,3 +317,24 @@ test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page
   expect(pos[0]).toBeCloseTo(start.x, 3);
   expect(pos[2]).toBeCloseTo(start.z, 3);
 });
+
+test("resetting ends an orbit gesture in progress (KAN-86 AC 3)", async ({ page, isMobile }) => {
+  /** Given a finger still dragging, When "Ansicht zurücksetzen" fires, Then later moves of that finger no longer turn the view. */
+  test.skip(!isMobile, "touch only");
+  await page.goto(`./?stats=1${LIGHT}`);
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  const start = await probe(page);
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type: "touchStart" | "touchMove" | "touchEnd", x: number) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y: 400, id: 1 }] });
+  await touch("touchStart", 300);
+  for (let x = 290; x >= 200; x -= 10) await touch("touchMove", x);
+  // reset while the finger is still down (as late touch events on a slow device)
+  await page.evaluate(() => document.getElementById("reset-button")?.click());
+  for (let x = 190; x >= 100; x -= 10) await touch("touchMove", x);
+  await touch("touchEnd", 100);
+  await page.waitForTimeout(1500);
+  const after = await probe(page);
+  for (const i of [0, 1, 2]) expect(after.pos[i]).toBeCloseTo(start.pos[i] as number, 3);
+  for (const i of [0, 1, 2]) expect(after.dir[i]).toBeCloseTo(start.dir[i] as number, 3);
+});
