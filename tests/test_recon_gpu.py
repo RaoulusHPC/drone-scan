@@ -217,3 +217,21 @@ def test_neighbour_search_is_fast_and_close_for_large_clouds() -> None:
     torch.cuda.synchronize()
     assert time.perf_counter() - started < 60
     assert torch.isfinite(distances).all()
+
+
+def test_extra_evaluations_only_measure(tmp_path: Path, scene: Path) -> None:
+    """Given two runs with the same seed, one without and one with eval_at (KAN-27)
+    When both train the synthetic scene
+    Then the final held-out quality and the Gaussian count agree within GPU noise (the
+    evaluations do not touch the optimiser or the random generator), and only the second
+    run has a curve."""
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "curve").mkdir()
+    code_plain, plain, _ = train(tmp_path / "plain", scene, eval_at=[])
+    code_curve, with_curve, _ = train(tmp_path / "curve", scene, eval_at=[100, 200])
+
+    assert code_plain == code_curve == TrainExit.OK
+    assert plain.curve == [] and len(with_curve.curve) == 2
+    assert plain.psnr_db is not None and with_curve.psnr_db is not None
+    assert abs(plain.psnr_db - with_curve.psnr_db) < 0.5  # atomics in the backward pass
+    assert plain.gaussians == with_curve.gaussians

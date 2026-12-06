@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Benchmark suite (KAN-27, `make bench`): quality thresholds and the released reference rooms.
+# Private recordings belong in the gitignored data/bench/rooms.local.yaml (same `rooms:` schema);
+# reports name them only by id and category. Raise `version` whenever a threshold changes.
+version: 2
+profile: low_vram_6gb
+display_gpu_index: 0 # GTX 1060, also drives the desktop
+# On the display GPU a compute process with at least this much VRAM makes it busy (bench.gpu_busy);
+# smaller ones are desktop processes (browser, system monitor: 30-200 MiB measured). Every other
+# GPU must be completely free (RTX 2070 SUPER: reserved for another project).
+gpu_busy_min_mib: 400
+gpu_lock_timeout_s: 14400 # the GPU lock is machine-wide (KAN-80): wait for jobs on the other GPU
+# Q-1 estimate for the target hardware: runtime x (FP32 TFLOPS of the measuring GPU / target).
+# Spec-sheet values, not measured; replace by a measured factor once an RTX 2060 is available.
+target_gpu: RTX 2060
+gpu_fp32_tflops:
+  GTX 1060: 4.4
+  RTX 2060: 6.5
+  RTX 2070 SUPER: 9.1
+quality: # docs/architektur.md, section 10
+  q1_max_minutes_60m2: 60 # Q-1: 60 m² apartment in <= 60 min (target hardware RTX 2060)
+  q1_reference_m2: 60
+  q2_max_peak_vram_mib: 5632 # Q-2: <= 5.5 GiB per process incl. CUDA context
+  q3_min_registration_ratio: 0.9 # Q-3
+  q4_max_scale_error_pct: 3 # Q-4 (AprilTag scale, KAN-37)
+  q5_min_top3_ratio: 0.7 # Q-5 (search, EP-07)
+  q6_max_search_seconds: 3 # Q-6
+  q7_max_gaussians: 1500000 # Q-7: compressed scene; the frame rate is measured in the viewer
+rooms:
+  - id: kurz
+    category: sample
+    clip: data/samples/kurz.mp4 # 15 s, released sample (CLAUDE.md rule 3)
+    # no area: too small for a Q-1 projection; full profile values (15k iterations)

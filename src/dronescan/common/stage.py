@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import tempfile
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -279,6 +280,7 @@ class _Run:
     warnings: list[str] = field(default_factory=list)
     hints: list[str] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
+    lock_wait_s: float | None = None  # time spent waiting for the GPU lock (part of started..)
 
     @property
     def out_dir(self) -> Path:
@@ -307,7 +309,10 @@ class _Run:
             error_code=self.error_code,
             warnings=self.warnings,
             hints=self.hints,
-            metrics=self.metrics,
+            # the wait is in started..finished: `make bench` subtracts it (KAN-27)
+            metrics=self.metrics
+            if self.lock_wait_s is None
+            else {**self.metrics, "gpu_lock_wait_s": self.lock_wait_s},
         )
 
     def finish(self, code: ExitCode) -> StageResult:
@@ -376,9 +381,11 @@ def _run_locked(
             # Only a stage that really runs takes the lock (not cached ones). Held until the
             # manifest is written, so the next GPU stage starts after this one fully finished.
             acquiring = True
+            asked = time.monotonic()
             waited = exit_stack.enter_context(stage_gpu_lock(settings))
             acquiring = False
             if waited:
+                run.lock_wait_s = round(time.monotonic() - asked, 1)
                 # Another job ran meanwhile: it may have produced exactly this result or
                 # changed the inputs, so look again before computing.
                 _hash_inputs(run, input_paths)

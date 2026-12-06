@@ -271,6 +271,10 @@ class SplatSettings(_Section):
     timeout_s: PositiveInt = Field(
         description="Stop the training after this time (a hanging container holds the GPU lock)."
     )
+    eval_at: list[PositiveInt] = Field(
+        description="Extra held-out evaluations at these iterations (quality curve for `make "
+        "bench`, KAN-27); empty: none. They only measure and do not change the result."
+    )
 
     @model_validator(mode="after")
     def _smaller_retry(self) -> Self:

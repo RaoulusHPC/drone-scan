@@ -887,3 +887,41 @@ def test_profile_values_stay_within_5_5_gib_per_process(tmp_path: Path) -> None:
     assert result.manifest.peak_vram_mb is not None
     assert result.manifest.peak_vram_mb <= MAX_PROCESS_MIB
     print(f"\nprofile peak: {result.manifest.peak_vram_mb:.0f} MiB, {metrics}")
+
+
+# ---------- KAN-27: quality curve for make bench ----------
+
+
+def test_empty_eval_at_changes_neither_job_nor_manifest(scan: Path, docker: FakeDocker) -> None:
+    """Given the profile default splat.eval_at = []
+    When the stage runs
+    Then the trainer gets no extra evaluations (the job equals one without eval_at), the
+    cache key has no eval_at and the manifest has no curve: nothing changes without override."""
+    result = recon(scan)
+
+    [run] = docker.jobs()
+    assert TrainJob.model_validate(run["job"]).eval_at == []
+    assert "eval_at" not in run["job"] or run["job"]["eval_at"] == []
+    assert "eval_at" not in result.manifest.params
+    assert "curve" not in result.manifest.metrics
+
+
+def test_eval_at_reports_the_quality_curve_without_invalidating_the_cache(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given a bench override splat.eval_at = [5000, 10000, 20000] (max 15 000 iterations)
+    When the stage runs
+    Then the trainer evaluates at 5000 and 10000 only, the curve lands in the manifest, and
+    a former result without eval_at stays a cache hit (the evaluations do not change it)."""
+    curve = [
+        {"step": 5000, "psnr_db": 23.0, "ssim": 0.8, "gaussians": 900, "seconds": 4.0},
+        {"step": 10000, "psnr_db": 25.0, "ssim": 0.86, "gaussians": 1000, "seconds": 8.0},
+    ]
+    docker.trainer((0, {"curve": curve}))
+
+    result = recon(scan, with_splat(eval_at=[5000, 10000, 20000]))
+
+    [run] = docker.jobs()
+    assert TrainJob.model_validate(run["job"]).eval_at == [5000, 10000]
+    assert result.manifest.metrics["curve"] == curve
+    assert recon(scan).skipped

@@ -231,6 +231,24 @@ codes:
       - "Den Raum neu aufnehmen: Licht an, langsam und vollständig filmen."
       - "Abhilfe bei bewusst sehr transparenten Szenen: compress.min_opacity im Profil senken."
   # --- capture (CLI commands that are not pipeline stages) -------------------------------
+  - id: bench.gpu_busy
+    exit_code: 1
+    scope: bench
+    cause: >-
+      Die für `make bench` gewählte GPU wird gerade von einem anderen Prozess genutzt; Messwerte
+      wären verfälscht, und die RTX 2070 SUPER ist für ein anderes Projekt reserviert.
+    hints:
+      - "Abhilfe: mit `nvidia-smi` prüfen, welcher Prozess die GPU nutzt, und warten, bis sie frei ist."
+      - "Abhilfe: eine andere GPU wählen (`make bench GPU=0` ist die GTX 1060)."
+  - id: bench.room_failed
+    exit_code: 1
+    scope: bench
+    cause: >-
+      Ein Referenzraum der Benchmark-Suite konnte nicht gemessen werden: Clip fehlt, die
+      Raumliste ist ungültig oder eine Stufe endete mit Fehler.
+    hints:
+      - "Abhilfe: Raum-Id und Stufe stehen im Bericht (report.md, mit den Hinweisen der Stufe); den Clip-Pfad in der Raumliste prüfen."
+      - "Abhilfe: den Raum mit `make bench ROOMS=<id> KEEP=1` erneut messen und das Log der Stufe im Scan unter workspace/bench/<lauf>/rooms/<id>/ lesen."
   - id: capture.scan_invalid
     exit_code: 10
     scope: capture
