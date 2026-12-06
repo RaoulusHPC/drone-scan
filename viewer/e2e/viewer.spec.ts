@@ -12,6 +12,9 @@ function sceneWithFloaters(): Float32Array {
   return Float32Array.from([...room, ...floaters]);
 }
 
+/** Gesture tests: light rendering (no LoD build, pixel ratio 1), so software WebGL keeps up. */
+const LIGHT = "&render=max&dpr=1";
+
 const scene = encodeSpz(sceneWithFloaters(), (i) => [80 + (i % 120), 120, 200 - (i % 100)]);
 const manifest = {
   stage: "ingest",
@@ -103,7 +106,7 @@ test("walks with WASD at eye height (AC 1 + 2)", async ({ page, isMobile }) => {
 test("moves with a two-finger drag on touch screens (AC 2)", async ({ page, isMobile }) => {
   /** Given the walk mode on a phone, When two fingers drag up, Then the walker moves. */
   test.skip(!isMobile, "touch only");
-  await page.goto("./?mode=walk&stats=1");
+  await page.goto(`./?mode=walk&stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
   const position = () => page.evaluate(() => (window as unknown as { __viewer: ViewerProbe }).__viewer.position());
   const before = await position();
@@ -145,7 +148,7 @@ test("starts inside the room at eye height despite floaters (KAN-86 AC 1)", asyn
 test("turns 90-120 degrees per screen width when swiping in the walk mode (KAN-86 AC 2)", async ({ page, isMobile }) => {
   /** Given the walk mode on a phone, When one finger swipes across the screen, Then the view turns 90-120 degrees per screen width. */
   test.skip(!isMobile, "touch only");
-  await page.goto("./?mode=walk&stats=1");
+  await page.goto(`./?mode=walk&stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
   const width = page.viewportSize()!.width;
   const yaw = async () => {
@@ -212,7 +215,7 @@ async function swipeLeft(page: import("@playwright/test").Page): Promise<number>
 test("turns the orbit 90-120 degrees per screen width on touch (KAN-86 AC 2)", async ({ page, isMobile }) => {
   /** Given the orbit mode on a phone, When one finger swipes across the screen, Then the view turns 90-120 degrees per screen width. */
   test.skip(!isMobile, "touch only");
-  await page.goto("./?stats=1");
+  await page.goto(`./?stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const yaw = async () => {
     const { dir } = await probe(page);
@@ -234,7 +237,7 @@ test("turns the orbit 90-120 degrees per screen width on touch (KAN-86 AC 2)", a
 test("resets the orbit while it still glides (KAN-86 AC 3)", async ({ page, isMobile }) => {
   /** Given an orbit swipe that still glides, When "Ansicht zurücksetzen" is pressed, Then the start view is back and stays. */
   test.skip(!isMobile, "touch only");
-  await page.goto("./?stats=1");
+  await page.goto(`./?stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const start = await probe(page);
   await swipeLeft(page);
@@ -243,4 +246,74 @@ test("resets the orbit while it still glides (KAN-86 AC 3)", async ({ page, isMo
   const reset = await probe(page);
   for (const i of [0, 1, 2]) expect(reset.pos[i]).toBeCloseTo(start.pos[i] as number, 3);
   for (const i of [0, 1, 2]) expect(reset.dir[i]).toBeCloseTo(start.dir[i] as number, 3);
+});
+
+interface RenderProbe {
+  lod: boolean;
+  budget: number | null;
+  splats: number;
+  pixelRatio: () => number;
+  renderedSplats: () => number;
+}
+
+const renderProbe = (page: import("@playwright/test").Page) =>
+  page.evaluate(() => {
+    const v = (window as unknown as { __viewer: RenderProbe }).__viewer;
+    return { lod: v.lod, budget: v.budget, splats: v.splats, ratio: v.pixelRatio(), rendered: v.renderedSplats() };
+  });
+
+test("limits the rendered splats with &budget= (KAN-87)", async ({ page, isMobile }) => {
+  /** Given a splat budget far below the scene size, When the scene renders, Then Spark draws at most about that many splats. */
+  test.skip(isMobile, "same logic on both; heavy with software WebGL");
+  await page.goto("./?stats=1&budget=10000");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  const r = await renderProbe(page);
+  expect(r.lod).toBe(true);
+  expect(r.budget).toBe(10_000);
+  expect(r.splats).toBeGreaterThan(40_000);
+  // Spark picks the LoD splats asynchronously after the first frames
+  await expect.poll(async () => (await renderProbe(page)).rendered, { timeout: 20_000 }).toBeLessThan(r.splats / 2);
+  expect((await renderProbe(page)).rendered).toBeGreaterThan(0);
+});
+
+test("renders as before KAN-87 with &render=max", async ({ page, isMobile }) => {
+  /** Given render=max, When the scene renders, Then no LoD and the fixed pixel ratio min(devicePixelRatio, 2). */
+  await page.goto("./?stats=1&render=max");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  const dpr = await page.evaluate(() => window.devicePixelRatio);
+  const r = await renderProbe(page);
+  expect(r.lod).toBe(false);
+  expect(r.ratio).toBe(Math.min(dpr, 2));
+  expect(r.rendered).toBe(r.splats);
+  if (isMobile) expect(dpr).toBeGreaterThan(2); // Pixel 7: the old cap of 2 applies
+});
+
+test("uses the splat budget on phones by default (KAN-87)", async ({ page, isMobile }) => {
+  test.skip(!isMobile, "phones only");
+  await page.goto("./?stats=1");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  const r = await renderProbe(page);
+  expect(r.lod).toBe(true);
+  expect(r.budget).toBe(350_000);
+});
+
+test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page, isMobile }) => {
+  /** Given &bench=1, When the 20 s flight ends, Then the page shows fps, min and p95 as text and input works again. */
+  test.skip(isMobile, "same logic on both; heavy with software WebGL");
+  test.setTimeout(120_000);
+  await page.goto("./?bench=1");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  const report = page.locator("#bench");
+  await expect(report).toBeVisible();
+  await expect(report).toContainText("Messfahrt");
+  await expect(report).toHaveAttribute("data-state", "done", { timeout: 90_000 });
+  await expect(report).toContainText(/Messfahrt \(20 s\): fps [\d.,]+ · min [\d.,–]+ · p95 [\d.]+ ms/);
+  await expect(report).toContainText("render=auto");
+  const result = await page.evaluate(() => (window as unknown as { __bench: { frames: number; fps: number } }).__bench);
+  expect(result.frames).toBeGreaterThan(10);
+  expect(result.fps).toBeGreaterThan(0);
+  // controls are unlocked again: the start view is back
+  const { pos, start } = await probe(page);
+  expect(pos[0]).toBeCloseTo(start.x, 3);
+  expect(pos[2]).toBeCloseTo(start.z, 3);
 });
