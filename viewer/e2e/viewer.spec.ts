@@ -119,7 +119,7 @@ test("walks with WASD at eye height (AC 1 + 2)", async ({ page, isMobile }) => {
 
 /** Drags two fingers (100 px apart) from (150, 400) by (dx, dy) in 10 steps; returns the walk along view right and forward. */
 async function twoFingerDrag(page: import("@playwright/test").Page, dx: number, dy: number) {
-  await page.goto("./?mode=walk&stats=1");
+  await page.goto(`./?mode=walk&stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
   const pose = () =>
     page.evaluate(() => {
