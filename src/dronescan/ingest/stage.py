@@ -3,8 +3,9 @@
 
 Per flight: ``ingest/<flight_id>/frames/*.jpg``, ``frames.parquet`` (one row per analysed
 frame), ``manifest.json`` (summary) and ``quality.json`` (sharpness/exposure/motion/coverage
-ampel, US-019). ``ingest/manifest.json`` is the stage manifest; its ``metrics.quality`` is the
-per-scan summary (overall ampel, every flight's ampel, deduplicated hints).
+ampel, US-019; texture/turning, KAN-99). ``ingest/manifest.json`` is the stage manifest; its
+``metrics.quality`` is the per-scan summary (overall ampel, every flight's ampel, deduplicated
+hints). A red scan stops with exit 20, unless the user accepted it (``--accept-quality``).
 """
 
 from __future__ import annotations
@@ -44,9 +45,15 @@ from dronescan.ingest.ffmpeg import (
     ffmpeg_version,
     fit_size,
 )
-from dronescan.ingest.hints import HINT_LIGHTS_ON, HINT_MOVE_SLOWLY, HINT_RECORD_LONGER
+from dronescan.ingest.hints import (
+    HINT_LIGHTS_ON,
+    HINT_MOVE_SLOWLY,
+    HINT_RECORD_LONGER,
+    format_ranges,
+)
 from dronescan.ingest.quality import (
     QUALITY_FILE,
+    FlightMeasures,
     FlightQuality,
     TrafficLight,
     aggregate_scan_quality,
@@ -54,6 +61,8 @@ from dronescan.ingest.quality import (
 )
 
 if TYPE_CHECKING:
+    from dronescan.capture.camera import CameraProfile
+    from dronescan.ingest.motion import Shift
     from dronescan.ingest.selection import Selection
 
 FRAMES_DIR = "frames"
@@ -68,6 +77,12 @@ _CRITERION_LABELS = (
     ("Belichtung", "exposure"),
     ("Bewegung", "motion"),
     ("Abdeckung", "coverage"),
+    ("Textur", "texture"),
+    ("Drehung", "turning"),
+)
+ACCEPTED_WARNING = (
+    "Die Aufnahmequalität ist rot, die Verarbeitung läuft auf Wunsch trotzdem weiter. Die "
+    "Rekonstruktion kann scheitern oder Lücken haben."
 )
 
 log = structlog.get_logger(__name__)
@@ -98,7 +113,8 @@ class FlightSummary(BaseModel):
 
 class IngestStage(Stage):
     name: ClassVar[str] = "ingest"
-    version: ClassVar[str] = "1"
+    version: ClassVar[str] = "2"  # 2: texture and turning in quality.json (KAN-99)
+    quality_override: ClassVar[bool] = True
 
     def inputs(self, scan_dir: Path) -> list[Path]:
         scan_file = scan_dir / SCAN_FILE
@@ -133,9 +149,10 @@ class IngestStage(Stage):
         scan_quality = aggregate_scan_quality(qualities)
         ctx.metrics["keyframes"] = total  # remaining time of the later stages (KAN-93)
         ctx.metrics["quality"] = scan_quality.model_dump(mode="json")
+        limit = ctx.settings.ingest.max_listed_passages
         for quality in qualities:
             if quality.overall is not TrafficLight.GREEN:
-                ctx.warn(f"Flug {quality.flight_id}: {_describe(quality)}.")
+                ctx.warn(f"Flug {quality.flight_id}: {_describe(quality, limit)}.")
 
         if total < ctx.settings.ingest.min_keyframes:
             raise QualityError(
@@ -145,11 +162,15 @@ class IngestStage(Stage):
                 code="ingest.too_few_frames",
             )
         if scan_quality.overall is TrafficLight.RED:
-            raise QualityError(
-                "Die Aufnahmequalität reicht nicht für eine brauchbare Rekonstruktion.",
-                scan_quality.hints,
-                code="ingest.quality_red",
-            )
+            if not ctx.accept_quality:
+                raise QualityError(
+                    "Die Aufnahmequalität reicht nicht für eine brauchbare Rekonstruktion.",
+                    scan_quality.hints,
+                    code="ingest.quality_red",
+                )
+            ctx.metrics["quality"]["accepted"] = True
+            ctx.warn(ACCEPTED_WARNING)
+            log.info("quality_red_accepted")
         for hint in scan_quality.hints:
             ctx.hint(hint)
 
@@ -184,7 +205,13 @@ class IngestStage(Stage):
             for frame, image in zip(keyframes, images, strict=True)
         }
         summary = self._summarise(ctx, flight, video, selection, size)
-        quality = assess_flight(flight.id, selection, analysis.brightness, cfg)
+        measures = FlightMeasures(
+            times=[frame.timestamp_s for frame in selection.frames],
+            texture=analysis.texture,
+            shifts=analysis.shifts,
+            fov_deg=_fov_deg(flight, cfg),
+        )
+        quality = assess_flight(flight.id, selection, analysis.brightness, cfg, measures)
         try:
             _write_table(selection, files, flight_dir / FRAMES_TABLE)
             (flight_dir / MANIFEST_NAME).write_text(
@@ -252,22 +279,62 @@ def _flights(scan_dir: Path) -> list[FlightMeta]:
     return flights
 
 
-def _describe(quality: FlightQuality) -> str:
-    """Readable CLI line naming the non-green criteria of one flight (US-019 AC3)."""
+def _describe(quality: FlightQuality, limit: int) -> str:
+    """Readable CLI line naming the non-green criteria of one flight (US-019 AC3) and where in
+    the video the texture or turning problems are (KAN-99, video time only)."""
     bad = [
         label
         for label, field in _CRITERION_LABELS
-        if getattr(quality, field).light is not TrafficLight.GREEN
+        if (criterion := getattr(quality, field)) is not None
+        and criterion.light is not TrafficLight.GREEN
     ]
-    return f"Aufnahmequalität {quality.overall.value} ({', '.join(bad)})"
+    text = f"Aufnahmequalität {quality.overall.value} ({', '.join(bad)})"
+    passages = [
+        (criterion, label, ranges)
+        for criterion, label, ranges in (
+            (quality.texture, "wenig Struktur", quality.texture_passages),
+            (quality.turning, "zu schnell gedreht", quality.turn_passages),
+        )
+        if criterion is not None and criterion.light is not TrafficLight.GREEN and ranges
+    ]
+    for _, label, ranges in passages:
+        text += f"; {label} bei {format_ranges(ranges, limit)}"
+    return text
+
+
+def _fov_deg(flight: FlightMeta, cfg: IngestSettings) -> float:
+    """Field of view along the long image edge: from the camera intrinsics, else the profile."""
+    focal = _long_edge_focal(flight.camera, flight.display_width, flight.display_height)
+    if focal is None:
+        return cfg.default_fov_deg
+    from dronescan.ingest.motion import field_of_view_deg
+
+    return field_of_view_deg(max(flight.display_width, flight.display_height), focal)
+
+
+def _long_edge_focal(camera: CameraProfile | None, width: int, height: int) -> float | None:
+    from dronescan.capture.camera import principal_point_index
+
+    if camera is None:
+        return None
+    params = camera.params_for(width, height)
+    if params is None:  # no intrinsics, or another video mode
+        return None
+    has_fy = principal_point_index(camera.model) == 2  # fx, fy, cx, cy
+    return params[1] if has_fy and height > width else params[0]
 
 
 @dataclass(frozen=True)
 class _Analysis:
-    """Keyframe selection plus the raw measures the quality assessment needs (KAN-34)."""
+    """Keyframe selection plus the raw measures the quality assessment needs (KAN-34, KAN-99).
+
+    All lists have one entry per analysed frame, in the order of the selection.
+    """
 
     selection: Selection
-    brightness: list[float]  # grey level (0..255) per analysed frame, same order as selection
+    brightness: list[float]  # grey level (0..255)
+    texture: list[float]  # share of textured cells
+    shifts: list[Shift | None]  # to the previous frame (None for the first)
 
 
 def _analyse(video: Path, flight: FlightMeta, cfg: IngestSettings) -> _Analysis:
@@ -275,15 +342,29 @@ def _analyse(video: Path, flight: FlightMeta, cfg: IngestSettings) -> _Analysis:
     import numpy as np
     from numpy.typing import NDArray
 
+    from dronescan.ingest.motion import phase_correlation
     from dronescan.ingest.selection import Sample, select_keyframes
-    from dronescan.ingest.sharpness import Thumbnail, brightness, laplacian_variance, thumbnail
+    from dronescan.ingest.sharpness import (
+        Thumbnail,
+        brightness,
+        laplacian_variance,
+        texture_ratio,
+        thumbnail,
+    )
 
     measured: list[tuple[float, Thumbnail, float]] = []
+    textures: list[float] = []
+    shifts: list[Shift | None] = []
+    previous: list[Thumbnail] = []  # only the last motion thumbnail is kept
 
     def measure(frame: NDArray[np.uint8]) -> None:
         measured.append(
             (laplacian_variance(frame), thumbnail(frame, cfg.similarity_edge_px), brightness(frame))
         )
+        textures.append(texture_ratio(frame, cfg.texture_cell_px, cfg.texture_min_response))
+        small = thumbnail(frame, cfg.motion_edge_px)
+        shifts.append(phase_correlation(previous[0], small) if previous else None)
+        previous[:] = [small]
 
     size = fit_size(flight.display_width, flight.display_height, cfg.analysis_edge_px)
     try:
@@ -304,7 +385,12 @@ def _analyse(video: Path, flight: FlightMeta, cfg: IngestSettings) -> _Analysis:
         min_rel_sharpness=cfg.min_rel_sharpness,
         max_similarity=cfg.max_similarity,
     )
-    return _Analysis(selection=selection, brightness=[bright for _, _, bright in measured])
+    return _Analysis(
+        selection=selection,
+        brightness=[bright for _, _, bright in measured],
+        texture=textures,
+        shifts=shifts,
+    )
 
 
 def _write_table(selection: Selection, files: dict[int, str], path: Path) -> None:

@@ -145,6 +145,9 @@ class StageContext:
     hints: list[str] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
     peak_vram_mb: float | None = None  # only set by GPU stages without PyTorch
+    # The user accepted a red quality ampel for this run (``--accept-quality``, KAN-99). Not
+    # part of the cache key: an accepted result stays valid for later runs of the same input.
+    accept_quality: bool = False
 
     def warn(self, message: str) -> None:
         self.warnings.append(message)
@@ -174,6 +177,8 @@ class Stage(ABC):
     process. False for stages that use the GPU through a subprocess or container (COLMAP): they
     take the lock but the runner makes no torch calls; they report their own peak with
     `StageContext.record_peak_vram`."""
+    quality_override: ClassVar[bool] = False
+    """The stage offers ``--accept-quality``: a red quality ampel only warns (KAN-99)."""
 
     @abstractmethod
     def inputs(self, scan_dir: Path) -> list[Path]:
@@ -337,7 +342,13 @@ def _is_cache_hit(previous: Manifest | None, run: _Run) -> bool:
     )
 
 
-def run_stage(stage: Stage, scan_dir: Path, settings: Settings, force: bool = False) -> StageResult:
+def run_stage(
+    stage: Stage,
+    scan_dir: Path,
+    settings: Settings,
+    force: bool = False,
+    accept_quality: bool = False,
+) -> StageResult:
     """Run ``stage`` for ``scan_dir`` following the stage contract."""
     run = _Run(stage=stage, scan_dir=scan_dir, settings=settings)
     if not scan_dir.is_dir():
@@ -352,7 +363,7 @@ def run_stage(stage: Stage, scan_dir: Path, settings: Settings, force: bool = Fa
 
     # Holds the GPU lock until the manifest is written; closed on every exit path.
     with ExitStack() as exit_stack:
-        return _run_locked(stage, scan_dir, settings, force, run, exit_stack)
+        return _run_locked(stage, scan_dir, settings, force, accept_quality, run, exit_stack)
 
 
 def _run_locked(
@@ -360,6 +371,7 @@ def _run_locked(
     scan_dir: Path,
     settings: Settings,
     force: bool,
+    accept_quality: bool,
     run: _Run,
     exit_stack: ExitStack,
 ) -> StageResult:
@@ -405,7 +417,11 @@ def _run_locked(
             gpu.reset_peak_memory()
             gpu_started = True
         ctx = StageContext(
-            scan_dir=scan_dir, out_dir=run.out_dir, settings=settings, inputs=input_paths
+            scan_dir=scan_dir,
+            out_dir=run.out_dir,
+            settings=settings,
+            inputs=input_paths,
+            accept_quality=accept_quality,
         )
         stage.run(ctx)
     except KeyboardInterrupt:
@@ -481,6 +497,23 @@ def _collect(run: _Run, ctx: StageContext | None, gpu_started: bool) -> None:
             run.peak = None
 
 
+# Module level: typer resolves the (postponed) annotations in the module namespace.
+_ScanOption = Annotated[
+    Path, typer.Option("--scan", help="Scan-Verzeichnis, z. B. workspace/<id>.")
+]
+_ProfileOption = Annotated[
+    str | None, typer.Option("--profile", help="VRAM-Profil, z. B. low_vram_6gb.")
+]
+_ForceOption = Annotated[bool, typer.Option("--force", help="Cache ignorieren und neu berechnen.")]
+_AcceptQualityOption = Annotated[
+    bool,
+    typer.Option(
+        "--accept-quality",
+        help="Bei roter Qualitätsampel trotzdem weiterverarbeiten (nur Warnung).",
+    ),
+]
+
+
 def register_stage(
     app: typer.Typer, stage_cls: type[Stage], factory: Callable[[], Stage] | None = None
 ) -> None:
@@ -491,40 +524,55 @@ def register_stage(
     """
     make = factory or stage_cls
     name = stage_cls.name
+    if stage_cls.quality_override:
 
-    @app.command(name)
-    def command(
-        scan: Annotated[
-            Path, typer.Option("--scan", help="Scan-Verzeichnis, z. B. workspace/<id>.")
-        ],
-        profile: Annotated[
-            str | None, typer.Option("--profile", help="VRAM-Profil, z. B. low_vram_6gb.")
-        ] = None,
-        force: Annotated[
-            bool, typer.Option("--force", help="Cache ignorieren und neu berechnen.")
-        ] = False,
-    ) -> None:
-        try:
-            settings = load_settings(profile)
-        except ProfileError as exc:
-            typer.echo("Fehlercode: cli.usage (docs/fehlercodes.md)", err=True)
-            raise typer.BadParameter(str(exc), param_hint="--profile / DRONESCAN_PROFILE") from exc
-        except ValidationError as exc:
-            typer.echo(describe_validation_error(exc, profile), err=True)
-            raise typer.Exit(code=int(ExitCode.ERROR)) from exc
-        result = run_stage(make(), scan, settings, force=force)
-        manifest = result.manifest
-        failed = result.exit_code is not ExitCode.OK
-        if result.skipped:
-            typer.echo(f"{name}: unverändert, übersprungen (Cache). Neu rechnen mit --force.")
-        elif failed:
-            typer.echo(f"{name}: {manifest.error}", err=True)
-        else:
-            typer.echo(f"{name}: fertig.")
-        for warning in manifest.warnings:
-            typer.echo(f"Warnung: {warning}", err=True)
-        for hint in manifest.hints:
-            typer.echo(f"Hinweis: {hint}", err=failed)
-        if failed and manifest.error_code:
-            typer.echo(f"Fehlercode: {manifest.error_code} (docs/fehlercodes.md)", err=True)
-        raise typer.Exit(code=int(result.exit_code))
+        @app.command(name)
+        def command_with_override(
+            scan: _ScanOption,
+            profile: _ProfileOption = None,
+            force: _ForceOption = False,
+            accept_quality: _AcceptQualityOption = False,
+        ) -> None:
+            _run_command(make, name, scan, profile, force, accept_quality)
+
+    else:
+
+        @app.command(name)
+        def command(
+            scan: _ScanOption, profile: _ProfileOption = None, force: _ForceOption = False
+        ) -> None:
+            _run_command(make, name, scan, profile, force, accept_quality=False)
+
+
+def _run_command(
+    make: Callable[[], Stage],
+    name: str,
+    scan: Path,
+    profile: str | None,
+    force: bool,
+    accept_quality: bool,
+) -> None:
+    try:
+        settings = load_settings(profile)
+    except ProfileError as exc:
+        typer.echo("Fehlercode: cli.usage (docs/fehlercodes.md)", err=True)
+        raise typer.BadParameter(str(exc), param_hint="--profile / DRONESCAN_PROFILE") from exc
+    except ValidationError as exc:
+        typer.echo(describe_validation_error(exc, profile), err=True)
+        raise typer.Exit(code=int(ExitCode.ERROR)) from exc
+    result = run_stage(make(), scan, settings, force=force, accept_quality=accept_quality)
+    manifest = result.manifest
+    failed = result.exit_code is not ExitCode.OK
+    if result.skipped:
+        typer.echo(f"{name}: unverändert, übersprungen (Cache). Neu rechnen mit --force.")
+    elif failed:
+        typer.echo(f"{name}: {manifest.error}", err=True)
+    else:
+        typer.echo(f"{name}: fertig.")
+    for warning in manifest.warnings:
+        typer.echo(f"Warnung: {warning}", err=True)
+    for hint in manifest.hints:
+        typer.echo(f"Hinweis: {hint}", err=failed)
+    if failed and manifest.error_code:
+        typer.echo(f"Fehlercode: {manifest.error_code} (docs/fehlercodes.md)", err=True)
+    raise typer.Exit(code=int(result.exit_code))

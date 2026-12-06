@@ -125,8 +125,14 @@ def make_scan(tmp_path: Path, *videos: Path) -> Path:
     return scan_dir
 
 
-def ingest(scan_dir: Path, settings: Settings | None = None, force: bool = False) -> StageResult:
-    return run_stage(IngestStage(), scan_dir, settings or load_settings(), force=force)
+def ingest(
+    scan_dir: Path,
+    settings: Settings | None = None,
+    force: bool = False,
+    accept_quality: bool = False,
+) -> StageResult:
+    settings = settings or load_settings()
+    return run_stage(IngestStage(), scan_dir, settings, force=force, accept_quality=accept_quality)
 
 
 def with_ingest(**values: Any) -> Settings:
@@ -351,7 +357,9 @@ def test_rotation_is_applied_exactly_once(
         frames.append(frame)
     scan_dir = make_scan(tmp_path, write_video(tmp_path / "v.mp4", frames, 6, rotation=flag))
 
-    assert ingest(scan_dir, with_ingest(max_similarity=2.0)).exit_code is ExitCode.OK
+    # plain synthetic frames have no texture (KAN-99): the ampel is not what this test is about
+    result = ingest(scan_dir, with_ingest(max_similarity=2.0), accept_quality=True)
+    assert result.exit_code is ExitCode.OK
 
     image = read_gray(scan_dir / "ingest" / "f01" / "frames" / "000001.jpg")
     assert (image.shape[1], image.shape[0]) == size
@@ -715,13 +723,13 @@ def test_quality_json_is_written_and_green_for_good_footage(
     assert result.exit_code is ExitCode.OK
     quality = json.loads((scan_dir / "ingest" / "f01" / QUALITY_FILE).read_text())
     assert quality["overall"] == "grün"
-    assert {quality[c]["light"] for c in ("sharpness", "exposure", "motion", "coverage")} == {
-        "grün"
-    }
+    criteria = ("sharpness", "exposure", "motion", "coverage", "texture", "turning")
+    assert {quality[c]["light"] for c in criteria} == {"grün"}
     assert result.manifest.metrics["quality"] == {
         "overall": "grün",
         "flights": {"f01": "grün"},
         "hints": [],
+        "accepted": False,
     }
 
 
