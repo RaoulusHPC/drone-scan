@@ -17,6 +17,7 @@ import {
   type WalkInput,
   lookRadiansPerPixel,
   moveUnitsPerPixel,
+  orbitDamping,
   orbitRotateSpeed,
 } from "./sensitivity";
 import { type WalkState, horizontalAxes, look, placeWalker, walk } from "./walk";
@@ -161,6 +162,8 @@ export class ViewerControls {
       this.camera.position.add(offset);
       this.orbit.target.add(offset);
     }
+    // the glide lasts as long on a slow device as at 60 fps (not 60 frames)
+    this.orbit.dampingFactor = orbitDamping(dt);
     this.orbit.update();
   }
 

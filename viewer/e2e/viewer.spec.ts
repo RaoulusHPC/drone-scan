@@ -12,6 +12,25 @@ function sceneWithFloaters(): Float32Array {
   return Float32Array.from([...room, ...floaters]);
 }
 
+/**
+ * Waits until the page has rendered `count` more frames. Software WebGL under load renders only
+ * a few frames per second, and the viewer applies keys, glides and late input once per frame:
+ * the gesture tests therefore wait for frames or for a state, never for a fixed time.
+ */
+function frames(page: import("@playwright/test").Page, count: number): Promise<void> {
+  return page.evaluate(
+    (n) =>
+      new Promise<void>((resolve) => {
+        const next = (left: number): void => {
+          if (left <= 0) resolve();
+          else requestAnimationFrame(() => next(left - 1));
+        };
+        next(n);
+      }),
+    count,
+  );
+}
+
 /** Gesture tests: light rendering (no LoD build, pixel ratio 1), so software WebGL keeps up. */
 const LIGHT = "&render=max&dpr=1";
 
@@ -108,18 +127,22 @@ test("walks with WASD at eye height (AC 1 + 2)", async ({ page, isMobile }) => {
   expect(before.eye).not.toBeNull();
   // orientation (AC 5): the room is written y-up with its floor at y = 0; Spark must not flip it
   expect(before.floor as number).toBeCloseTo(0, 1);
+  const moved = async () => {
+    const { pos } = await probe();
+    return Math.hypot(pos[0] - before.pos[0], pos[2] - before.pos[2]);
+  };
+  // held until it walked: W moves only in rendered frames
   await page.keyboard.down("KeyW");
-  await page.waitForTimeout(600);
+  await expect.poll(moved, { timeout: 20_000 }).toBeGreaterThan(0.05);
   await page.keyboard.up("KeyW");
   const after = await probe();
-  const moved = Math.hypot(after.pos[0] - before.pos[0], after.pos[2] - before.pos[2]);
-  expect(moved).toBeGreaterThan(0.05);
   expect(after.pos[1] - (after.floor as number)).toBeCloseTo(after.eye as number, 1);
 });
 
 test("moves with a two-finger drag on touch screens (AC 2)", async ({ page, isMobile }) => {
   /** Given the walk mode on a phone, When two fingers drag up, Then the walker moves. */
   test.skip(!isMobile, "touch only");
+  test.slow(); // gestures with software WebGL: a few fps, more under load
   await page.goto(`./?mode=walk&stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
   const position = () => page.evaluate(() => (window as unknown as { __viewer: ViewerProbe }).__viewer.position());
@@ -134,9 +157,12 @@ test("moves with a two-finger drag on touch screens (AC 2)", async ({ page, isMo
     await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(y) });
   }
   await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-  await page.waitForTimeout(100);
-  const after = await position();
-  expect(Math.hypot(after[0] - before[0], after[2] - before[2])).toBeGreaterThan(0.05);
+  // the smoother releases the drag over the next frames
+  const moved = async () => {
+    const after = await position();
+    return Math.hypot(after[0] - before[0], after[2] - before[2]);
+  };
+  await expect.poll(moved, { timeout: 20_000 }).toBeGreaterThan(0.05);
 });
 
 const probe = (page: import("@playwright/test").Page) =>
@@ -144,6 +170,32 @@ const probe = (page: import("@playwright/test").Page) =>
     const v = (window as unknown as { __viewer: ViewerProbe }).__viewer;
     return { pos: v.position(), dir: v.direction(), start: v.start().position };
   });
+
+type Pose = Awaited<ReturnType<typeof probe>>;
+
+/** Largest difference of position and view direction between two poses. */
+const poseDistance = (a: Pose, b: Pose): number =>
+  Math.max(...[0, 1, 2].flatMap((i) => [Math.abs(a.pos[i]! - b.pos[i]!), Math.abs(a.dir[i]! - b.dir[i]!)]));
+
+/**
+ * The start view comes back and stays. Waits for it first: a tap becomes a click only after the
+ * touch events (late on a slow device), then checks that later frames do not turn it away again.
+ */
+async function expectStartView(page: import("@playwright/test").Page, start: Pose): Promise<void> {
+  await expect.poll(async () => poseDistance(await probe(page), start), { timeout: 20_000 }).toBeLessThan(5e-4);
+  await frames(page, 3);
+  const pose = await probe(page);
+  for (const i of [0, 1, 2]) expect(pose.pos[i]).toBeCloseTo(start.pos[i] as number, 3);
+  for (const i of [0, 1, 2]) expect(pose.dir[i]).toBeCloseTo(start.dir[i] as number, 3);
+}
+
+/** Turn of the view since `before`, in degrees per screen width for a swipe of `swiped` px. */
+async function degreesPerWidth(page: import("@playwright/test").Page, before: Pose, swiped: number): Promise<number> {
+  const yaw = (pose: Pose): number => Math.atan2(-pose.dir[0], -pose.dir[2]);
+  let turned = yaw(await probe(page)) - yaw(before);
+  turned = Math.atan2(Math.sin(turned), Math.cos(turned)); // wrap to (-pi, pi]
+  return ((Math.abs(turned) * 180) / Math.PI) * (page.viewportSize()!.width / swiped);
+}
 
 test("starts inside the room at eye height despite floaters (KAN-86 AC 1)", async ({ page }) => {
   /** Given a room with floaters far outside, When the scene opens, Then the camera stands inside the room and looks level. */
@@ -162,38 +214,34 @@ test("starts inside the room at eye height despite floaters (KAN-86 AC 1)", asyn
 test("turns 90-120 degrees per screen width when swiping in the walk mode (KAN-86 AC 2)", async ({ page, isMobile }) => {
   /** Given the walk mode on a phone, When one finger swipes across the screen, Then the view turns 90-120 degrees per screen width. */
   test.skip(!isMobile, "touch only");
+  test.slow(); // gestures with software WebGL: a few fps, more under load
   await page.goto(`./?mode=walk&stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
-  const width = page.viewportSize()!.width;
-  const yaw = async () => {
-    const { dir } = await probe(page);
-    return Math.atan2(-dir[0], -dir[2]);
-  };
-  const before = await yaw();
+  const before = await probe(page);
   const swiped = await swipeLeft(page);
-  await page.waitForTimeout(800); // smoothing glide
-  let turned = (await yaw()) - before;
-  turned = Math.atan2(Math.sin(turned), Math.cos(turned)); // wrap to (-pi, pi]
-  const perWidth = ((Math.abs(turned) * 180) / Math.PI) * (width / swiped);
-  expect(perWidth).toBeGreaterThanOrEqual(90);
-  expect(perWidth).toBeLessThanOrEqual(120);
+  // the smoother releases the swipe over the next frames
+  await expect.poll(() => degreesPerWidth(page, before, swiped), { timeout: 20_000 }).toBeGreaterThanOrEqual(90);
+  await frames(page, 3);
+  expect(await degreesPerWidth(page, before, swiped)).toBeLessThanOrEqual(120);
 });
 
 test("resets the view with the button (KAN-86 AC 3)", async ({ page }) => {
   /** Given a moved camera, When "Ansicht zurücksetzen" is clicked, Then the start view is back. */
+  test.slow(); // full rendering with software WebGL: a few fps, more under load
   await page.goto("./?mode=walk&stats=1");
   await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
   const start = await probe(page);
-  // walk away with W (synthetic key events also work in the touch emulation)
+  // walk away with W (synthetic key events also work in the touch emulation), held until it
+  // walked: W moves only in rendered frames
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyW" })));
-  await page.waitForTimeout(500);
+  const moved = async () => {
+    const { pos } = await probe(page);
+    return Math.hypot(pos[0] - start.pos[0], pos[2] - start.pos[2]);
+  };
+  await expect.poll(moved, { timeout: 20_000 }).toBeGreaterThan(0.05);
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyW" })));
-  const moved = await probe(page);
-  expect(Math.hypot(moved.pos[0] - start.pos[0], moved.pos[2] - start.pos[2])).toBeGreaterThan(0.05);
   await page.getByRole("button", { name: "Ansicht zurücksetzen" }).click();
-  const reset = await probe(page);
-  for (const i of [0, 1, 2]) expect(reset.pos[i]).toBeCloseTo(start.pos[i] as number, 3);
-  for (const i of [0, 1, 2]) expect(reset.dir[i]).toBeCloseTo(start.dir[i] as number, 3);
+  await expectStartView(page, start);
 });
 
 test("shows the fps overlay with the toolbar switch (KAN-86)", async ({ page }) => {
@@ -218,7 +266,8 @@ async function swipeLeft(page: import("@playwright/test").Page): Promise<number>
   const [x0, x1, y] = [Math.round(width * 0.8), Math.round(width * 0.3), 400];
   let last = x0;
   await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: x0, y, id: 1 }] });
-  for (let x = x0 - 10; x >= x1; x -= 10) {
+  // few large steps: each CDP event waits for the page, and OrbitControls sums the deltas anyway
+  for (let x = x0 - 25; x >= x1; x -= 25) {
     last = x;
     await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y, id: 1 }] });
   }
@@ -229,37 +278,28 @@ async function swipeLeft(page: import("@playwright/test").Page): Promise<number>
 test("turns the orbit 90-120 degrees per screen width on touch (KAN-86 AC 2)", async ({ page, isMobile }) => {
   /** Given the orbit mode on a phone, When one finger swipes across the screen, Then the view turns 90-120 degrees per screen width. */
   test.skip(!isMobile, "touch only");
+  test.slow(); // gestures with software WebGL: a few fps, more under load
   await page.goto(`./?stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
-  const yaw = async () => {
-    const { dir } = await probe(page);
-    return Math.atan2(-dir[0], -dir[2]);
-  };
-  const before = await yaw();
+  const before = await probe(page);
   const swiped = await swipeLeft(page);
-  const perWidth = async () => {
-    let turned = (await yaw()) - before;
-    turned = Math.atan2(Math.sin(turned), Math.cos(turned));
-    return ((Math.abs(turned) * 180) / Math.PI) * (page.viewportSize()!.width / swiped);
-  };
-  // OrbitControls damps per frame; with software WebGL (few fps) the glide takes several seconds
-  await expect.poll(perWidth, { timeout: 20_000 }).toBeGreaterThanOrEqual(90);
-  await page.waitForTimeout(1000);
-  expect(await perWidth()).toBeLessThanOrEqual(120);
+  // the orbit glides over the next frames
+  await expect.poll(() => degreesPerWidth(page, before, swiped), { timeout: 20_000 }).toBeGreaterThanOrEqual(90);
+  await frames(page, 3);
+  expect(await degreesPerWidth(page, before, swiped)).toBeLessThanOrEqual(120);
 });
 
 test("resets the orbit while it still glides (KAN-86 AC 3)", async ({ page, isMobile }) => {
   /** Given an orbit swipe that still glides, When "Ansicht zurücksetzen" is pressed, Then the start view is back and stays. */
+  // Chrome drops the click of a tap that stops the glide (fling): the button must act anyway
   test.skip(!isMobile, "touch only");
+  test.slow(); // gestures with software WebGL: a few fps, more under load
   await page.goto(`./?stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const start = await probe(page);
   await swipeLeft(page);
   await page.getByRole("button", { name: "Ansicht zurücksetzen" }).tap();
-  await page.waitForTimeout(500);
-  const reset = await probe(page);
-  for (const i of [0, 1, 2]) expect(reset.pos[i]).toBeCloseTo(start.pos[i] as number, 3);
-  for (const i of [0, 1, 2]) expect(reset.dir[i]).toBeCloseTo(start.dir[i] as number, 3);
+  await expectStartView(page, start);
 });
 
 interface RenderProbe {
@@ -335,6 +375,7 @@ test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page
 test("resetting ends an orbit gesture in progress (KAN-86 AC 3)", async ({ page, isMobile }) => {
   /** Given a finger still dragging, When "Ansicht zurücksetzen" fires, Then later moves of that finger no longer turn the view. */
   test.skip(!isMobile, "touch only");
+  test.slow(); // gestures with software WebGL: a few fps, more under load
   await page.goto(`./?stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
   const start = await probe(page);
@@ -347,8 +388,5 @@ test("resetting ends an orbit gesture in progress (KAN-86 AC 3)", async ({ page,
   await page.evaluate(() => document.getElementById("reset-button")?.click());
   for (let x = 190; x >= 100; x -= 10) await touch("touchMove", x);
   await touch("touchEnd", 100);
-  await page.waitForTimeout(1500);
-  const after = await probe(page);
-  for (const i of [0, 1, 2]) expect(after.pos[i]).toBeCloseTo(start.pos[i] as number, 3);
-  for (const i of [0, 1, 2]) expect(after.dir[i]).toBeCloseTo(start.dir[i] as number, 3);
+  await expectStartView(page, start);
 });

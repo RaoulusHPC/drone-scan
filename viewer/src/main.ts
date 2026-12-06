@@ -15,6 +15,7 @@ import { type SceneFrame, computeFrame } from "./frame";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
 import { olderModelText } from "./model-view";
 import { type Mode, parseParams } from "./params";
+import { onPress } from "./press";
 import { renderQuality } from "./quality-panel";
 import { renderSettings } from "./render";
 import { FpsMeter } from "./stats";
@@ -188,8 +189,8 @@ function start(): void {
 
   const controls = new ViewerControls(camera, renderer.domElement, updateModeUi);
   updateModeUi("orbit");
-  ui.modeButton.addEventListener("click", () => controls.setMode(controls.mode === "orbit" ? "walk" : "orbit"));
-  ui.resetButton.addEventListener("click", () => controls.resetView());
+  onPress(ui.modeButton, () => controls.setMode(controls.mode === "orbit" ? "walk" : "orbit"));
+  onPress(ui.resetButton, () => controls.resetView());
 
   window.addEventListener("resize", () => {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -207,7 +208,7 @@ function start(): void {
     ui.statsButton.setAttribute("aria-pressed", String(on));
   };
   showStats(params.stats);
-  ui.statsButton.addEventListener("click", () => showStats(!statsOn));
+  onPress(ui.statsButton, () => showStats(!statsOn));
   let current: SplatMesh | null = null;
   let totalSplats = 0;
   let sceneUnit = 1;
