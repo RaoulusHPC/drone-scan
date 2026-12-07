@@ -34,7 +34,9 @@ from pydantic import BaseModel, Field
 
 from dronescan.capture.scan import load_scan, scan_lock
 from dronescan.common.stage import MANIFEST_NAME, mark_cleaned
-from dronescan.server.scans import FLIGHT_ID, disk_usage, into_trash, remove_trash
+from dronescan.server.scans import FLIGHT_ID, disk_usage
+from dronescan.server.scans import into_trash as into_trash  # re-exported: tests patch it here
+from dronescan.server.scans import remove_trash as remove_trash
 
 CleanupArea = Literal["ingest", "sfm", "recon"]
 """Stage whose intermediate results are removed (key of the per-area sizes)."""
