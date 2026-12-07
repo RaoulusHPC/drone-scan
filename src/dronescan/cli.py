@@ -8,7 +8,11 @@ User-facing texts are German, code and identifiers English (CLAUDE.md).
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import ipaddress
+import math
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -138,6 +142,78 @@ def scan_create(
     except ScanError as exc:
         raise typer.BadParameter(str(exc), param_hint="NAME") from exc
     typer.echo(f"Scan angelegt: {meta.id}")
+
+
+def _format_bytes(count: int) -> str:
+    """Like the scan overview of the PWA (1024-based): "1,23 GB", "45,6 MB" or "12 kB"."""
+    gib, mib = 1024**3, 1024**2
+    if count < mib:
+        return f"{max(1, math.ceil(count / 1024))} kB"
+    text = f"{count / gib:.2f} GB" if count >= gib else f"{count / mib:.1f} MB"
+    return text.replace(".", ",")
+
+
+@contextlib.contextmanager
+def _no_server(workspace: Path) -> Iterator[None]:
+    """Hold the server lock of ``workspace`` while cleaning, so no server runs a job meanwhile
+    (a server started meanwhile refuses to start); exit 1 if a server holds it."""
+    from dronescan.server.queue import SERVER_LOCK  # the server modules only when needed
+
+    with (workspace / SERVER_LOCK).open("ab") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            typer.echo(catalog.cause("cli.cleanup_server_running"), err=True)
+            for hint in catalog.hints("cli.cleanup_server_running"):
+                typer.echo(hint, err=True)
+            _echo_code("cli.cleanup_server_running")
+            raise typer.Exit(code=int(ExitCode.ERROR)) from None
+        yield
+
+
+@scan_app.command("clean")
+def scan_clean(
+    scan: Annotated[str, typer.Argument(help="Scan-ID oder Pfad zum Scan-Verzeichnis.")],
+    workspace: WorkspaceOption = Path("workspace"),
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Nur anzeigen, was frei würde; nichts löschen.")
+    ] = False,
+) -> None:
+    """Zwischenstände löschen (Einzelbilder, COLMAP-Datenbank, Trainingsdaten), Ergebnisse bleiben.
+
+    Videos, Kameraposen, die Begehung und alle Berichte bleiben erhalten. Die nächste
+    Verarbeitung rechnet alle Stufen neu.
+    """
+    from dronescan.server.cleanup import AREA_LABELS, clean_scan, plan_cleanup
+
+    try:
+        scan_dir = resolve_scan_dir(workspace, scan)
+        with _no_server(scan_dir.resolve().parent):
+            result = plan_cleanup(scan_dir) if dry_run else clean_scan(scan_dir)
+    except ScanError as exc:
+        typer.echo(str(exc), err=True)
+        _echo_code("capture.scan_invalid")
+        raise typer.Exit(code=int(ExitCode.INPUT_MISSING)) from exc
+    except OSError as exc:
+        typer.echo(catalog.cause("server.cleanup_failed"), err=True)
+        typer.echo(catalog.hint("server.cleanup_failed"), err=True)
+        _echo_code("server.cleanup_failed")
+        raise typer.Exit(code=int(ExitCode.ERROR)) from exc
+    if not result.areas:
+        typer.echo("Keine Zwischenstände vorhanden, nichts zu löschen.")
+    else:
+        verb = "Würde freigeben" if dry_run else "Freigegeben"
+        typer.echo(f"{verb}: {_format_bytes(result.freed_bytes)}")
+        for area, count in result.areas.items():
+            typer.echo(f"  {AREA_LABELS[area]} ({area}): {_format_bytes(count)}")
+        typer.echo(
+            "Die nächste Verarbeitung rechnet alle Stufen neu."
+            if dry_run
+            else "Videos, Kameraposen, Berichte und Begehung bleiben erhalten. "
+            "Die nächste Verarbeitung rechnet alle Stufen neu."
+        )
+    label = "Speicherbedarf" if dry_run else "Speicherbedarf jetzt"
+    typer.echo(f"{label}: {_format_bytes(result.size_bytes)}")
 
 
 @flight_app.command("add")

@@ -106,6 +106,7 @@ server: # `drone-scan serve` (KAN-52): REST API + job queue; LAN only with --lan
   max_upload_gb: 8
   upload_stale_h: 72 # interrupted phone uploads can be resumed this long, then they are removed
   upload_idle_timeout_s: 30 # a request body silent this long counts as interrupted (KAN-85)
+  cleanup_after_job: false # true: remove frames etc. after each job (KAN-64); reruns recompute all stages
   lan_ca_days: 3650 # local CA (ADR-0013); a new CA must be installed on the phone again
   lan_cert_days: 397 # server certificate; browsers refuse longer validity
   lan_cert_renew_days: 30 # `lan cert` / `serve --lan` renew the server certificate this early

@@ -104,7 +104,8 @@ class FlightNotFoundError(Exception):
     """The scan has no flight with this id."""
 
 
-def _into_trash(scan_dir: Path, path: Path) -> Path:
+def into_trash(scan_dir: Path, path: Path) -> Path:
+    """Rename ``path`` (inside ``scan_dir``) to a hidden ``.deleted-*`` entry of the scan."""
     trash = scan_dir / f"{TRASH_PREFIX}{uuid.uuid4().hex[:12]}"
     path.rename(trash)
     return trash
@@ -129,14 +130,14 @@ def remove_flight(scan_dir: Path, flight_id: str) -> list[Path]:
         for stage in DERIVED_STAGES:
             manifest = scan_dir / stage / MANIFEST_NAME
             if manifest.exists():
-                trash.append(_into_trash(scan_dir, manifest))
+                trash.append(into_trash(scan_dir, manifest))
         if (scan_dir / MODEL_DIR).exists():  # the flight may have been removed for privacy
-            trash.append(_into_trash(scan_dir, scan_dir / MODEL_DIR))
+            trash.append(into_trash(scan_dir, scan_dir / MODEL_DIR))
         meta.flights = [flight for flight in meta.flights if flight.id != flight_id]
         write_scan(scan_dir, meta)
         for path in (scan_dir / "flights" / flight_id, scan_dir / "ingest" / flight_id):
             if path.exists():
-                trash.append(_into_trash(scan_dir, path))
+                trash.append(into_trash(scan_dir, path))
     return trash
 
 

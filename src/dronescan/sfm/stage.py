@@ -46,6 +46,7 @@ from dronescan.common.stage import (
     StageContext,
     StageError,
     load_manifest,
+    require_uncleaned,
 )
 from dronescan.ingest.hints import format_ranges
 from dronescan.ingest.stage import (
@@ -199,6 +200,7 @@ class SfmStage(Stage):
                 [INPUT_MISSING_HINT],
                 code="sfm.frames_missing",
             )
+        require_uncleaned(manifest)
         # scan.yaml holds the camera profiles: a changed profile invalidates the result.
         return [scan_file] + [
             ingest / flight.id / part for flight in flights for part in (FRAMES_TABLE, FRAMES_DIR)

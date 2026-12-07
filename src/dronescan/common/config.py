@@ -472,6 +472,11 @@ class ServerSettings(_Section):
         description="Profile of a job started as a quick preview (KAN-100, ADR-0015; "
         "None: no preview).",
     )
+    cleanup_after_job: bool = Field(
+        default=False,
+        description="Remove intermediate results (frames, COLMAP database, training data) after "
+        "every successful job (KAN-64); the next job then recomputes all stages.",
+    )
     lan_ca_days: int = Field(gt=0, description="Validity of the local LAN CA (days).")
     lan_cert_days: int = Field(
         gt=0, le=397, description="Validity of the server certificate (days; browsers: <= 397)."

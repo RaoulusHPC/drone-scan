@@ -62,6 +62,7 @@ from dronescan.common import error_catalog as catalog
 from dronescan.common.config import Settings, available_profiles, is_preview_profile
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 from dronescan.server import is_loopback
+from dronescan.server.cleanup import CleanupResult, finish_cleanup, plan_cleanup
 from dronescan.server.lan import FailureLimiter, LanAccess, LanState, pairing_url, qr_svg
 from dronescan.server.published import (
     SCENE_FILE,
@@ -609,6 +610,38 @@ def create_app(
         for entry in trash:
             remove_trash(entry)  # leftovers: purge_orphan_flights at the next start
         return Response(status_code=204)
+
+    # --- storage cleanup (KAN-64) --------------------------------------------------------
+    @app.get(f"{API_PREFIX}/scans/{{scan_id}}/cleanup", tags=["scans"])
+    def cleanup_preview(scan_id: str) -> CleanupResult:
+        """Dry run: how much a cleanup would free now (shown before the confirmation)."""
+        path = scan_dir(scan_id)
+        try:
+            return plan_cleanup(path)
+        except ScanError as exc:  # deleted meanwhile (or unreadable)
+            if not (path / SCAN_FILE).is_file():
+                raise ApiError(404, "server.scan_not_found") from exc
+            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+
+    @app.post(f"{API_PREFIX}/scans/{{scan_id}}/cleanup", tags=["scans"])
+    def cleanup(scan_id: str) -> CleanupResult:
+        """Remove frames, the COLMAP database, training data and the PLY before compress.
+
+        Videos, results, camera poses and the walkthrough stay; the next job recomputes all
+        stages. Refused (409) while a job of the scan waits or runs. The UI asks first.
+        """
+        path = scan_dir(scan_id)
+        try:
+            trash = queue.clean_scan(scan_id)
+        except JobStateError as exc:
+            raise ApiError(409, exc.code) from exc
+        except ScanError as exc:  # the scan was deleted meanwhile (or is unreadable)
+            if not (path / SCAN_FILE).is_file():
+                raise ApiError(404, "server.scan_not_found") from exc
+            raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
+        except OSError as exc:
+            raise ApiError(500, "server.cleanup_failed") from exc
+        return finish_cleanup(path, trash)  # without a lock (KAN-85)
 
     upload_locks: dict[str, anyio.Lock] = {}
 
