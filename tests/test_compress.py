@@ -20,7 +20,13 @@ from typer.testing import CliRunner
 from dronescan.cli import app
 from dronescan.common.config import Settings, load_settings
 from dronescan.common.stage import ExitCode, Manifest, StageResult, run_stage
-from dronescan.export.prune import cap, drop_non_finite, drop_transparent, reduce_sh
+from dronescan.export.prune import (
+    cap,
+    drop_non_finite,
+    drop_transparent,
+    phone_scene,
+    reduce_sh,
+)
 from dronescan.export.spz import decode, encode, read_spz, to_rub
 from dronescan.export.stage import SCENE_NAME, CompressStage
 from dronescan.recon.scene import SceneError, Splats, read_ply, write_ply
@@ -441,3 +447,27 @@ def test_cli_command_uses_environment_overrides(
 
     assert outcome.exit_code == 0, outcome.output
     assert len(read_spz(scan / "compress" / SCENE_NAME)) == 500
+
+
+# ---------- KAN-96: the phone scene without the stage ----------
+
+
+def test_phone_scene_matches_what_the_stage_writes(tmp_path: Path) -> None:
+    """Given a trained scene with transparent, NaN and surplus Gaussians
+    When the trainer builds the phone scene of the same values (phone_scene)
+    Then its SPZ is byte-identical to the stage's scene.spz: the bench measures exactly what
+    the viewer gets."""
+    splats = make_splats(400, seed=3)
+    splats.opacity_logits[:50] = -12.0  # transparent
+    splats.means[50, 0] = np.nan
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    write_recon(scan, splats)
+
+    result = compress(scan, max_gaussians=300, sh_degree=2)
+
+    assert result.exit_code == ExitCode.OK
+    min_opacity = settings().compress.min_opacity
+    scene = phone_scene(read_ply(scan / "recon" / "splat" / "scene.ply"), min_opacity, 300, 2)
+    assert len(scene) == 300 and scene.sh_degree == 2
+    assert encode(scene) == (scan / "compress" / SCENE_NAME).read_bytes()

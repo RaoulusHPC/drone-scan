@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from dronescan.recon.job import TrainExit, TrainJob, TrainResult
+from dronescan.recon.job import SceneVariant, TrainExit, TrainJob, TrainResult
 from dronescan.recon.scene import read_ply_header
 
 pytestmark = [
@@ -291,3 +291,30 @@ def test_result_is_written_when_the_peak_counters_fail(
     assert code == TrainExit.INPUT_MISSING
     result = TrainResult.model_validate_json((out / "metrics.json").read_text())
     assert not result.ok and result.error and result.peak_allocated_mib is None
+
+
+def test_trainer_measures_phone_scenes_after_spz_quantisation(tmp_path: Path, scene: Path) -> None:
+    """Given three phone scenes: the profile's (SH 1), SH 0, and one capped to 100 Gaussians
+    When the trainer runs with eval_variants (KAN-96)
+    Then each gets held-out PSNR/SSIM of the SPZ-decoded scene: the full one stays close to the
+    trained model (8-bit quantisation only), fewer Gaussians cost quality, and the scene and
+    peak stay within the limit."""
+    variants = [
+        SceneVariant(name="sh1", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=1),
+        SceneVariant(name="sh0", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=0),
+        SceneVariant(name="cap100-sh1", min_opacity=0.005, max_gaussians=100, sh_degree=1),
+    ]
+
+    code, result, _ = train(tmp_path, scene, eval_variants=variants)
+
+    assert code == TrainExit.OK, result.error
+    assert result.psnr_db is not None
+    full, sh0, capped = result.variants
+    assert [v.name for v in result.variants] == ["sh1", "sh0", "cap100-sh1"]
+    assert 0 < full.gaussians <= result.gaussians and capped.gaussians == 100
+    assert abs(full.psnr_db - result.psnr_db) < 1.0
+    assert capped.psnr_db < full.psnr_db - 1.0
+    assert sh0.spz_bytes < full.spz_bytes
+    assert all(0 < v.ssim <= 1 for v in result.variants)
+    assert result.peak_reserved_mib is not None and result.peak_reserved_mib < 5.0 * GIB_MIB
+    print(f"\nvariants: {[v.model_dump() for v in result.variants]}, model {result.psnr_db}")

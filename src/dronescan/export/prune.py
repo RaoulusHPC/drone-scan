@@ -60,3 +60,9 @@ def reduce_sh(splats: Splats, degree: int) -> Splats:
         log_scales=splats.log_scales,
         quats_wxyz=splats.quats_wxyz,
     )
+
+
+def phone_scene(splats: Splats, min_opacity: float, max_gaussians: int, sh_degree: int) -> Splats:
+    """The scene of stage ``compress`` without writing it: finite, visible, capped, SH reduced."""
+    visible = drop_transparent(drop_non_finite(splats), min_opacity)
+    return reduce_sh(cap(visible, max_gaussians), sh_degree)

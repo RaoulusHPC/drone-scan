@@ -39,6 +39,7 @@ from pydantic_settings import (
 )
 
 from dronescan.common.camera_models import CameraModel
+from dronescan.recon.job import SceneVariant
 
 DEFAULT_PROFILE = "low_vram_6gb"
 ENV_PREFIX = "DRONESCAN_"
@@ -367,6 +368,12 @@ class SplatSettings(_Section):
         default=100,
         description="The trainer writes its progress every this many iterations (KAN-93); "
         "does not change the result.",
+    )
+    eval_variants: list[SceneVariant] = Field(
+        default=[],
+        description="Phone scenes (compress settings) whose held-out PSNR/SSIM the trainer "
+        "measures after SPZ quantisation (`make bench VARIANTS=...`, KAN-96); empty: none. "
+        "They only measure and do not change the result.",
     )
 
     @model_validator(mode="after")

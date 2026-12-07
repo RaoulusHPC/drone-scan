@@ -27,6 +27,7 @@ from dronescan.common import bench, error_catalog
 from dronescan.common.bench import (
     CONFIG_DEFAULT,
     LOCAL_ROOMS_DEFAULT,
+    MIB,
     BenchError,
     BenchRun,
     Room,
@@ -39,8 +40,9 @@ from dronescan.common.bench import (
     to_csv,
     to_markdown,
 )
+from dronescan.common.config import load_settings
 from dronescan.common.progress import progress_file, write_progress
-from dronescan.common.stage import MANIFEST_NAME, Manifest
+from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 from dronescan.server.eta import EtaTrace, StageTrace
 from tests.test_server_eta import flight, write_manifest, write_scan
 
@@ -759,3 +761,126 @@ def test_bench_processes_red_rooms_anyway(project: Path) -> None:
 
     flags = {args[0]: "--accept-quality" in args for args, _ in calls if args[0] in bench.STAGES}
     assert flags == {"ingest": True, "sfm": False, "recon": False, "compress": False}
+
+
+# ---------- KAN-96: phone scenes and the training cap ----------
+
+
+def test_variants_take_unnamed_values_from_the_profile() -> None:
+    """Given `VARIANTS=sh3,op0.002-sh2,cap1000000-sh1`
+    When the specs are parsed for low_vram_6gb
+    Then each names its own values and takes the rest from the profile's compress settings."""
+    base = load_settings("low_vram_6gb").compress
+
+    sh3, op, cap = bench.parse_variants("sh3, op0.002-sh2,cap1000000-sh1", "low_vram_6gb")
+
+    assert (sh3.name, sh3.sh_degree, sh3.min_opacity) == ("sh3", 3, base.min_opacity)
+    assert sh3.max_gaussians == base.max_gaussians
+    assert (op.min_opacity, op.sh_degree) == (0.002, 2)
+    assert (cap.max_gaussians, cap.sh_degree) == (1_000_000, 1)
+    assert bench.parse_variants("", "low_vram_6gb") == []
+
+
+@pytest.mark.parametrize("spec", ["sh4", "xy1", "sh1,sh1", "op-1"])
+def test_invalid_variants_are_refused(spec: str) -> None:
+    with pytest.raises(BenchError):
+        bench.parse_variants(spec, "low_vram_6gb")
+
+
+def test_bench_passes_variants_and_the_training_cap_to_recon(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given `make bench GAUSSIANS=2500000 VARIANTS=sh1,sh3`
+    When the bench runs
+    Then recon gets the cap and both variants, and the run records them."""
+    monkeypatch.setenv("DRONESCAN_GPU_DEVICE", "1")
+    cli, calls = fake_cli()
+
+    code = bench.main(
+        ["--root", str(project), "--gaussians", "2500000", "--variants", "sh1,sh3"], cli, smi()
+    )
+
+    assert code == 0
+    [env] = [env for args, env in calls if args[0] == "recon"]
+    assert env["DRONESCAN_SPLAT__MAX_GAUSSIANS"] == "2500000"
+    variants = json.loads(env["DRONESCAN_SPLAT__EVAL_VARIANTS"])
+    assert [(v["name"], v["sh_degree"]) for v in variants] == [("sh1", 1), ("sh3", 3)]
+    [run_dir] = (project / "workspace" / "bench").iterdir()
+    run = BenchRun.model_validate_json((run_dir / "bench.json").read_text())
+    assert run.max_gaussians == 2_500_000 and [v.name for v in run.variants] == ["sh1", "sh3"]
+
+
+def test_bench_refuses_an_invalid_variant_before_any_stage(project: Path) -> None:
+    cli, calls = fake_cli()
+
+    assert bench.main(["--root", str(project), "--variants", "sh9"], cli, smi()) == 1
+    assert calls == []
+
+
+def test_variant_results_are_collected_and_reported(tmp_path: Path) -> None:
+    """Given a recon manifest with two measured phone scenes
+    When the room is collected and the report written
+    Then both appear with Gaussians, SPZ size, PSNR and the difference to the trained model."""
+    write_manifests(tmp_path)
+    recon = load_manifest(tmp_path / "recon" / MANIFEST_NAME)
+    assert recon is not None
+    measured = [
+        {"name": "sh1", "gaussians": 538000, "spz_bytes": 30 * MIB, "psnr_db": 24.0, "ssim": 0.8},
+        {"name": "sh3", "gaussians": 538000, "spz_bytes": 60 * MIB, "psnr_db": 24.4, "ssim": 0.82},
+    ]
+    recon.metrics["variants"] = measured
+    (tmp_path / "recon" / MANIFEST_NAME).write_text(recon.model_dump_json())
+
+    result = collect(tmp_path, RoomResult(id="kurz", category="sample"), {})
+    run = run_with(result).model_copy(
+        update={"variants": bench.parse_variants("sh1,sh3", "low_vram_6gb")}
+    )
+    report = to_markdown(run, quality(), None)
+
+    assert [v.name for v in result.variants] == ["sh1", "sh3"]
+    assert "Handy-Szenen" in report
+    assert (
+        "| kurz | sh1 | 0.005 | 1,500,000 | 1 | 538,000 | 30.0 | 24.00 | -0.50 | 0.800 |" in report
+    )
+    assert "| kurz | sh3 |" in report and "| -0.10 |" in report
+
+
+def test_report_without_variants_has_no_phone_section() -> None:
+    assert "Handy-Szenen" not in to_markdown(run_with(room()), quality(), None)
+
+
+def test_previous_run_must_match_the_training_cap(tmp_path: Path) -> None:
+    """Given an earlier run with another Gaussian cap
+    When the previous run is looked up
+    Then it is not compared."""
+    now = datetime(2026, 12, 6, 12, tzinfo=UTC)
+    other = run_with(room(), started=now - timedelta(hours=1)).model_copy(
+        update={"max_gaussians": 2_500_000}
+    )
+    (tmp_path / other.run_id).mkdir()
+    (tmp_path / other.run_id / "bench.json").write_text(other.model_dump_json())
+
+    assert find_previous(tmp_path, run_with(room(), started=now)) is None
+
+
+def test_report_flags_an_oom_retry_and_a_failed_measurement(tmp_path: Path) -> None:
+    """Given a room whose training fell back to the OOM retry values and whose phone-scene
+    measurement ran out of memory after the first variant (vram-guard, KAN-96)
+    When the report is written
+    Then both are named, so the row is not read as a result of the requested cap."""
+    write_manifests(tmp_path)
+    recon = load_manifest(tmp_path / "recon" / MANIFEST_NAME)
+    assert recon is not None
+    recon.metrics.update(
+        oom_retry=True,
+        variants_error="out of memory",
+        variants=[{"name": "sh1", "gaussians": 7, "spz_bytes": MIB, "psnr_db": 24.0, "ssim": 0.8}],
+    )
+    (tmp_path / "recon" / MANIFEST_NAME).write_text(recon.model_dump_json())
+
+    result = collect(tmp_path, RoomResult(id="kurz", category="sample"), {})
+    report = to_markdown(run_with(result), quality(), None)
+
+    assert result.oom_retry and result.variants_error == "out of memory"
+    assert "kurz: Training mit den kleineren OOM-Ersatzwerten wiederholt" in report
+    assert "kurz: Messung abgebrochen (out of memory)." in report

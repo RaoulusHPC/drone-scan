@@ -137,10 +137,12 @@ class ReconStage(Stage):
         return [sfm / COLMAP_DIR / SPARSE_DIR] + [ingest / f.id / FRAMES_DIR for f in flights]
 
     def params(self, settings: Settings) -> dict[str, Any]:
-        # The timeout, the extra evaluations (eval_at) and the progress interval do not change
-        # the result; the VRAM limit can (OOM retry with less detail).
+        # The timeout, the extra evaluations (eval_at, eval_variants) and the progress interval
+        # do not change the result; the VRAM limit can (OOM retry with less detail).
         return {
-            **settings.splat.model_dump(exclude={"timeout_s", "eval_at", "progress_every"}),
+            **settings.splat.model_dump(
+                exclude={"timeout_s", "eval_at", "eval_variants", "progress_every"}
+            ),
             "vram_limit_gb": settings.vram_limit_gb,
         }
 
@@ -254,6 +256,7 @@ class ReconStage(Stage):
             sh_degree=cfg.sh_degree,
             holdout_every=cfg.holdout_every,
             eval_at=[step for step in cfg.eval_at if step <= cfg.max_iterations],
+            eval_variants=cfg.eval_variants,
             progress_every=cfg.progress_every,
         )
         try:
@@ -338,6 +341,10 @@ class ReconStage(Stage):
         )
         if result.curve:  # only with eval_at (make bench): held-out quality during training
             ctx.metrics["curve"] = [point.model_dump() for point in result.curve]
+        if result.variants:  # only with eval_variants (make bench, KAN-96): phone scenes
+            ctx.metrics["variants"] = [variant.model_dump() for variant in result.variants]
+        if result.variants_error:
+            ctx.metrics["variants_error"] = result.variants_error
         ctx.metrics.setdefault("oom_retry", False)
         held, train = result.psnr_db, result.train_psnr_db
         if held is not None and train is not None and train - held > cfg.overfit_warn_gap_db:

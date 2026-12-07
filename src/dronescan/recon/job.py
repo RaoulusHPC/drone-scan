@@ -23,6 +23,17 @@ class TrainExit:
     OOM = 30
 
 
+class SceneVariant(BaseModel):
+    """Settings of a phone scene (stage ``compress``) measured after training (KAN-96)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]{0,39}$")
+    min_opacity: float = Field(ge=0, lt=1)
+    max_gaussians: PositiveInt
+    sh_degree: int = Field(ge=0, le=3)
+
+
 class TrainJob(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -36,6 +47,8 @@ class TrainJob(BaseModel):
     packed: bool = False
     seed: int = 0
     eval_at: list[PositiveInt] = []  # extra held-out evaluations during training (quality curve)
+    # phone scenes (pruned, SH reduced, SPZ-quantised) evaluated on the held-out views (KAN-96)
+    eval_variants: list[SceneVariant] = []
     log_every: PositiveInt = 500
     progress_every: PositiveInt = 100  # progress file for the remaining time (KAN-93)
 
@@ -46,6 +59,16 @@ class Evaluation(BaseModel):
     ssim: float
     gaussians: int
     seconds: float
+
+
+class VariantEvaluation(BaseModel):
+    """Held-out quality of one phone scene as the viewer gets it (after SPZ decoding)."""
+
+    name: str
+    gaussians: int
+    spz_bytes: int
+    psnr_db: float
+    ssim: float
 
 
 class TrainResult(BaseModel):
@@ -75,3 +98,5 @@ class TrainResult(BaseModel):
     peak_allocated_mib: float | None = None
     peak_reserved_mib: float | None = None
     curve: list[Evaluation] = []
+    variants: list[VariantEvaluation] = []
+    variants_error: str | None = None  # measuring the phone scenes failed (model still ok)

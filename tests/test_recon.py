@@ -34,7 +34,7 @@ from dronescan.common.stage import (
     StageResult,
     run_stage,
 )
-from dronescan.recon.job import TrainJob
+from dronescan.recon.job import SceneVariant, TrainJob
 from dronescan.recon.scene import (
     SceneError,
     View,
@@ -932,3 +932,43 @@ def test_eval_at_reports_the_quality_curve_without_invalidating_the_cache(
     assert TrainJob.model_validate(run["job"]).eval_at == [5000, 10000]
     assert result.manifest.metrics["curve"] == curve
     assert recon(scan).skipped
+
+
+# ---------- KAN-96: phone scenes measured after training ----------
+
+
+def test_eval_variants_reach_the_trainer_and_the_manifest_without_invalidating_the_cache(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given a bench override splat.eval_variants with two phone scenes
+    When the stage runs
+    Then the trainer gets both variants, their held-out values land in the manifest, and a
+    former result without variants stays a cache hit (they only measure)."""
+    variants = [
+        SceneVariant(name="sh1", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=1),
+        SceneVariant(name="op0.002-sh3", min_opacity=0.002, max_gaussians=1_500_000, sh_degree=3),
+    ]
+    measured = [
+        {"name": "sh1", "gaussians": 900, "spz_bytes": 4000, "psnr_db": 24.1, "ssim": 0.8},
+        {"name": "op0.002-sh3", "gaussians": 950, "spz_bytes": 9000, "psnr_db": 24.9, "ssim": 0.82},
+    ]
+    docker.trainer((0, {"variants": measured}))
+
+    result = recon(scan, with_splat(eval_variants=variants))
+
+    [run] = docker.jobs()
+    assert TrainJob.model_validate(run["job"]).eval_variants == variants
+    assert "eval_variants" not in result.manifest.params
+    assert result.manifest.metrics["variants"] == measured
+    assert recon(scan).skipped
+
+
+def test_without_eval_variants_the_manifest_has_none(scan: Path, docker: FakeDocker) -> None:
+    """Given the profile default (no variants)
+    When the stage runs
+    Then the job has none and the manifest has no variants key."""
+    result = recon(scan)
+
+    [run] = docker.jobs()
+    assert TrainJob.model_validate(run["job"]).eval_variants == []
+    assert "variants" not in result.manifest.metrics

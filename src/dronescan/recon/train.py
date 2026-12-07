@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as functional
 from gsplat import rasterization
@@ -35,9 +36,19 @@ from dronescan.common.config import load_settings
 from dronescan.common.gpu import apply_vram_limit
 from dronescan.common.progress import write_progress
 from dronescan.common.stage import is_oom
-from dronescan.recon.job import PLY_NAME, RESULT_NAME, Evaluation, TrainExit, TrainJob, TrainResult
+from dronescan.recon.job import (
+    PLY_NAME,
+    RESULT_NAME,
+    Evaluation,
+    SceneVariant,
+    TrainExit,
+    TrainJob,
+    TrainResult,
+    VariantEvaluation,
+)
 from dronescan.recon.scene import (
     SceneError,
+    Splats,
     View,
     read_raw,
     read_scene,
@@ -321,6 +332,77 @@ def evaluate(
     return sum(scores_psnr) / len(scores_psnr), sum(scores_ssim) / len(scores_ssim)
 
 
+def to_splats(params: torch.nn.ParameterDict) -> Splats:
+    """The trained parameters as numpy splats (CPU copy)."""
+    with torch.no_grad():
+        arrays = {name: params[name].detach().float().cpu().numpy() for name in params}
+    return Splats(
+        means=arrays["means"],
+        sh0=arrays["sh0"],
+        sh_rest=arrays["shN"],
+        opacity_logits=arrays["opacities"],
+        log_scales=arrays["scales"],
+        quats_wxyz=arrays["quats"],
+    )
+
+
+def from_splats(splats: Splats, device: torch.device) -> torch.nn.ParameterDict:
+    """Render parameters of numpy splats (no gradients needed)."""
+    arrays = {
+        "means": splats.means,
+        "scales": splats.log_scales,
+        "quats": splats.quats_wxyz,
+        "opacities": splats.opacity_logits,
+        "sh0": splats.sh0,
+        "shN": splats.sh_rest,
+    }
+    return torch.nn.ParameterDict(
+        {
+            name: torch.nn.Parameter(
+                torch.from_numpy(np.ascontiguousarray(value, dtype=np.float32)).to(device),
+                requires_grad=False,
+            )
+            for name, value in arrays.items()
+        }
+    )
+
+
+def evaluate_variants(
+    params: torch.nn.ParameterDict,
+    data: Data,
+    indices: list[int],
+    variants: list[SceneVariant],
+    packed: bool,
+    result: TrainResult,
+) -> None:
+    """Held-out PSNR/SSIM of each phone scene as the viewer gets it: pruned and SH-reduced like
+    stage ``compress``, then SPZ-encoded and decoded again (8-bit quantisation, KAN-96).
+    Appends to ``result.variants`` one by one, so an error keeps the finished ones."""
+    from dronescan.export.prune import phone_scene  # numpy only
+    from dronescan.export.spz import decode, encode
+
+    device = params["means"].device
+    splats = to_splats(params)
+    for variant in variants:
+        scene = phone_scene(splats, variant.min_opacity, variant.max_gaussians, variant.sh_degree)
+        if len(scene) == 0:
+            raise SceneError(f"Variante {variant.name}: keine sichtbaren Gaussians.")
+        content = encode(scene)
+        decoded = from_splats(decode(content), device)
+        value_psnr, value_ssim = evaluate(decoded, data, indices, scene.sh_degree, packed)
+        del decoded
+        result.variants.append(
+            VariantEvaluation(
+                name=variant.name,
+                gaussians=len(scene),
+                spz_bytes=len(content),
+                psnr_db=round(value_psnr, 3),
+                ssim=round(value_ssim, 4),
+            )
+        )
+        print(result.variants[-1].model_dump_json(), flush=True)
+
+
 def save_ply(params: torch.nn.ParameterDict, path: Path) -> None:
     with torch.no_grad():
         arrays = {name: params[name].detach().float().cpu().numpy() for name in params}
@@ -444,6 +526,19 @@ def train(
     result.train_psnr_db = round(train_psnr, 3)
     result.gaussians = len(params["means"])
     save_ply(params, out / PLY_NAME)
+    if job.eval_variants:
+        # Only rendering follows: release the training state (the scheduler holds the means
+        # optimizer, `info` the rasteriser buffers of the last step; vram-guard KAN-96).
+        del optimizers, scheduler, state, strategy, info, prediction, target, loss
+        torch.cuda.empty_cache()
+        try:
+            evaluate_variants(params, data, holdout, job.eval_variants, job.packed, result)
+        except Exception as exc:
+            if not is_oom(exc):
+                raise
+            # the model is finished: a measurement must not repeat the training (exit 30)
+            result.variants_error = "out of memory"
+            torch.cuda.empty_cache()
     result.ok = True
 
 
