@@ -15,6 +15,7 @@ import { type SceneFrame, computeFrame } from "./frame";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "./loading";
 import { olderModelText } from "./model-view";
 import { type Mode, parseParams } from "./params";
+import { onPress } from "./press";
 import { renderQuality } from "./quality-panel";
 import { renderSettings } from "./render";
 import { FpsMeter } from "./stats";
@@ -25,8 +26,6 @@ registerServiceWorker(window, import.meta.env.PROD); // installable PWA (KAN-54)
 /** Upper bound of splat centres used for the floor map (stride sampling above). */
 const FLOOR_SAMPLES = 300_000;
 const FOV_DEGREES = 65;
-/** Longest frame time used for movement, in s (no jumps after a stalled tab). */
-const MAX_FRAME_SECONDS = 0.1;
 /** Camera counts as moving above this step (share of the room height) or turn (as OrbitControls). */
 const MOVE_EPSILON = 1e-4;
 const TURN_EPSILON = 1e-6;
@@ -188,8 +187,8 @@ function start(): void {
 
   const controls = new ViewerControls(camera, renderer.domElement, updateModeUi);
   updateModeUi("orbit");
-  ui.modeButton.addEventListener("click", () => controls.setMode(controls.mode === "orbit" ? "walk" : "orbit"));
-  ui.resetButton.addEventListener("click", () => controls.resetView());
+  onPress(ui.modeButton, () => controls.setMode(controls.mode === "orbit" ? "walk" : "orbit"));
+  onPress(ui.resetButton, () => controls.resetView());
 
   window.addEventListener("resize", () => {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -207,7 +206,7 @@ function start(): void {
     ui.statsButton.setAttribute("aria-pressed", String(on));
   };
   showStats(params.stats);
-  ui.statsButton.addEventListener("click", () => showStats(!statsOn));
+  onPress(ui.statsButton, () => showStats(!statsOn));
   let current: SplatMesh | null = null;
   let totalSplats = 0;
   let sceneUnit = 1;
@@ -217,7 +216,7 @@ function start(): void {
   const clock = new THREE.Clock();
   renderer.setAnimationLoop((time) => {
     const dt = clock.getDelta();
-    controls.update(Math.min(dt, MAX_FRAME_SECONDS));
+    controls.update(dt);
     if (bench) runBench(time);
     // adaptive resolution: only while the camera moves (KAN-87)
     if (adaptive) {
