@@ -238,3 +238,71 @@ test("explains why a flight cannot be removed while a job runs (KAN-83)", async 
   await expect(page.locator("#scans-error-hints li")).toHaveText(["Abhilfe: den laufenden Job abwarten oder abbrechen."]);
   await expect(office.locator(".flight-list li")).toHaveCount(2);
 });
+
+/** Cleanup of ``buero-og`` (KAN-64): GET is the dry run, POST cleans like the server (smaller
+ *  size, nothing left). ``busy`` answers POST with 409. */
+async function serveCleanup(page: Page, scans: ScanSummary[], log: string[], busy = false): Promise<void> {
+  const GB = 1024 ** 3;
+  let freed = false;
+  await page.route("**/api/scans/buero-og/cleanup", (route) => {
+    const request = route.request();
+    log.push(`${request.method()} cleanup`);
+    const json = (status: number, body: unknown) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    const scan = scans.find((s) => s.id === "buero-og") as ScanSummary;
+    const areas = freed ? {} : { ingest: 1.2 * GB, sfm: 0.1 * GB };
+    const amount = freed ? 0 : 1.3 * GB;
+    if (request.method() === "GET") return json(200, { freed_bytes: amount, areas, size_bytes: scan.size_bytes, dry_run: true });
+    if (busy) {
+      return json(409, { code: "server.job_conflict", cause: "Für diesen Scan wartet oder läuft bereits ein Job.", hints: ["Abhilfe: den laufenden Job abwarten oder abbrechen."] });
+    }
+    freed = true;
+    scan.size_bytes -= amount;
+    return json(200, { freed_bytes: amount, areas, size_bytes: scan.size_bytes, dry_run: false });
+  });
+}
+
+test("shows space and consequence first, then cleans and shows the freed space (KAN-64)", async ({ page }) => {
+  /** Given a processed scan, When "Speicher aufräumen" opens, Then the dry run shows the space per area;
+   *  When the cleanup is cancelled, Then nothing is sent; When it is confirmed, Then POST is sent once,
+   *  the card shows the freed space, the smaller size and still "Begehung bereit". */
+  const scans = [{ ...fixtures()[0], size_bytes: 3 * 1024 ** 3 } as ScanSummary];
+  const log = await serve(page, scans);
+  await serveCleanup(page, scans, log);
+  await page.goto("./scans.html");
+  const office = page.locator('li[data-scan="buero-og"]');
+
+  await office.getByText("Speicher aufräumen").click();
+  await expect(office.locator(".cleanup-plan")).toHaveText("Frei würden 1,30 GB (Einzelbilder 1,20 GB · COLMAP-Datenbank 102,4 MB).");
+  await office.getByRole("button", { name: "Zwischenstände löschen" }).click();
+  await expect(page.locator("#cleanup-text")).toContainText("Frei würden 1,30 GB");
+  await expect(page.locator("#cleanup-consequence")).toContainText("rechnet alle Stufen neu");
+  await page.locator("#cleanup-cancel").click();
+  expect(log.filter((l) => l.startsWith("POST"))).toEqual([]);
+
+  await office.getByRole("button", { name: "Zwischenstände löschen" }).click();
+  await page.locator("#cleanup-confirm").click();
+
+  await expect(office.locator(".cleanup-result")).toHaveText("1,30 GB freigegeben, der Scan belegt jetzt 1,70 GB.");
+  await expect(office.locator(".scan-meta")).toContainText("1,70 GB");
+  await expect(office.locator(".badge").first()).toHaveText("Begehung bereit");
+  await expect(office.locator(".cleanup-plan")).toHaveText("Keine Zwischenstände vorhanden.");
+  await expect(office.getByRole("button", { name: "Zwischenstände löschen" })).toBeHidden();
+  expect(log.filter((l) => l.startsWith("POST"))).toEqual(["POST cleanup"]);
+});
+
+test("explains why the cleanup is refused while a job runs (KAN-64)", async ({ page }) => {
+  /** Given a scan whose job started meanwhile (server answers 409), When the cleanup is confirmed,
+   *  Then cause and remedy are shown. */
+  const scans = fixtures();
+  const log = await serve(page, scans);
+  await serveCleanup(page, scans, log, true);
+  await page.goto("./scans.html");
+  const office = page.locator('li[data-scan="buero-og"]');
+
+  await office.getByText("Speicher aufräumen").click();
+  await office.getByRole("button", { name: "Zwischenstände löschen" }).click();
+  await page.locator("#cleanup-confirm").click();
+
+  await expect(page.locator("#scans-error-text")).toHaveText("Für diesen Scan wartet oder läuft bereits ein Job.");
+  await expect(page.locator("#scans-error-hints li")).toHaveText(["Abhilfe: den laufenden Job abwarten oder abbrechen."]);
+});
