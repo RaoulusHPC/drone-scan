@@ -110,6 +110,11 @@ export class BenchRun {
 
   constructor(private readonly scene: SceneFrame) {}
 
+  /** True once the warm-up is over (until the report). */
+  get measuring(): boolean {
+    return this.times.length > 0 && this.result === null;
+  }
+
   frame(now: number): BenchState {
     if (this.result) return { phase: "done", summary: this.result };
     if (this.start === null) this.start = now;
@@ -129,20 +134,23 @@ const de = (value: number, digits = 0): string =>
 
 export interface BenchContext {
   readonly splats: number;
-  /** Splat budget of the LoD, null without LoD. */
+  /** Lowest splat budget used during the flight, null = all splats throughout. */
   readonly budget: number | null;
   readonly render: string;
   /** Lowest and highest pixel ratio used during the flight. */
   readonly ratio: readonly [number, number];
+  /** Lowest and highest quality level (KAN-95, 0 = full quality). */
+  readonly levels: readonly [number, number];
   readonly version: string;
 }
 
 /** German report for the page (numbers only, the PO copies it from the phone). */
 export function benchReport(s: BenchSummary, c: BenchContext): string {
   const ratio = c.ratio[0] === c.ratio[1] ? de(c.ratio[0], 2) : `${de(c.ratio[0], 2)}–${de(c.ratio[1], 2)}`;
+  const levels = c.levels[0] === c.levels[1] ? `${c.levels[0]}` : `${c.levels[0]}–${c.levels[1]}`;
   return [
     `Messfahrt (${BENCH_SECONDS} s): fps ${de(s.fps, 1)} · min ${s.min === null ? "–" : de(s.min)} · p95 ${de(s.p95Ms)} ms`,
-    `Splats ${de(c.splats)} · Budget ${c.budget === null ? "alle" : de(c.budget)} · Pixel-Ratio ${ratio}`,
+    `Splats ${de(c.splats)} · Budget ${c.budget === null ? "alle" : de(c.budget)} · Pixel-Ratio ${ratio} · Stufe ${levels}`,
     `render=${c.render} · ${c.version}`,
   ].join("\n");
 }

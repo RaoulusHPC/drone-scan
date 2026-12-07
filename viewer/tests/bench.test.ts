@@ -78,15 +78,18 @@ describe("BenchRun", () => {
   it("warms up, measures 20 s and reports once", () => {
     const run = new BenchRun(frame);
     expect(run.frame(0).phase).toBe("warmup");
+    expect(run.measuring).toBe(false);
     const fps = 40;
     let state = run.frame(BENCH_WARMUP * 1000);
     expect(state.phase).toBe("running");
+    expect(run.measuring).toBe(true);
     let now = BENCH_WARMUP * 1000;
     while (state.phase !== "done") {
       now += 1000 / fps;
       state = run.frame(now);
     }
     expect(now / 1000).toBeCloseTo(BENCH_WARMUP + BENCH_SECONDS, 1);
+    expect(run.measuring).toBe(false); // KAN-95: the level range covers the measured flight only
     expect(state.summary.fps).toBeCloseTo(fps, 1);
     expect(run.frame(now + 1000)).toEqual(state); // finished: stays done
   });
@@ -94,10 +97,15 @@ describe("BenchRun", () => {
   it("writes a German numbers-only report", () => {
     const text = benchReport(
       { fps: 31.25, min: 24.4, p95Ms: 41.2, frames: 625 },
-      { splats: 538_000, budget: 350_000, render: "auto", ratio: [1.2, 2], version: "Version 0.1.0" },
+      { splats: 538_000, budget: 350_000, render: "auto", ratio: [1.2, 2], levels: [0, 6], version: "Version 0.1.0" },
     );
     expect(text).toContain("fps 31,3 · min 24 · p95 41 ms");
-    expect(text).toContain("Splats 538.000 · Budget 350.000 · Pixel-Ratio 1,20–2,00");
+    expect(text).toContain("Splats 538.000 · Budget 350.000 · Pixel-Ratio 1,20–2,00 · Stufe 0–6");
+    const full = benchReport(
+      { fps: 50, min: 37, p95Ms: 22, frames: 1000 },
+      { splats: 538_000, budget: null, render: "auto", ratio: [2, 2], levels: [0, 0], version: "Version 0.1.0" },
+    );
+    expect(full).toContain("Budget alle · Pixel-Ratio 2,00 · Stufe 0");
     expect(text).toContain("render=auto");
   });
 });
