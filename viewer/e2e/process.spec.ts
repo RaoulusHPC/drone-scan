@@ -41,6 +41,10 @@ class FakeJobs {
   ingestDone = false;
   /** Answer of GET /api/scans/{id}/model (KAN-91); null: 404. */
   model: PublishedModel | null = null;
+  /** The red ampel was accepted ("Trotzdem verarbeiten", KAN-99). */
+  accepted = false;
+  /** Bodies of POST /api/jobs, in order. */
+  posted: unknown[] = [];
 
   constructor() {
     this.job = {
@@ -131,8 +135,9 @@ async function serve(page: Page, fake: FakeJobs, onStart: (fake: FakeJobs) => vo
     if (url.pathname === `/api/scans/${SCAN.id}/flights`) return json(route, 200, fake.flights);
     if (url.pathname === `/api/scans/${SCAN.id}/model` && fake.model) return json(route, 200, fake.model);
     if (url.pathname === `/api/scans/${SCAN.id}/results/ingest` && fake.ingestDone) {
-      const quality = { overall: fake.light, flights: { f01: fake.light }, hints: fake.light === "rot" ? HINTS_RED : [] };
-      return json(route, 200, { stage: "ingest", status: fake.light === "rot" ? "quality_insufficient" : "ok", metrics: { quality } });
+      const quality = { overall: fake.light, flights: { f01: fake.light }, hints: fake.light === "rot" ? HINTS_RED : [], accepted: fake.accepted };
+      const failed = fake.light === "rot" && !fake.accepted;
+      return json(route, 200, { stage: "ingest", status: failed ? "quality_insufficient" : "ok", metrics: { quality } });
     }
     return json(route, 404, { code: "server.result_not_found", cause: "Für diese Stufe gibt es noch kein Ergebnis.", hints: [] });
   });
@@ -144,6 +149,7 @@ async function serve(page: Page, fake: FakeJobs, onStart: (fake: FakeJobs) => vo
       return json(route, 200, log.some((l) => l === "POST /api/jobs") ? [fake.job] : fake.history);
     }
     if (request.method() === "POST" && url.pathname === "/api/jobs") {
+      fake.posted.push(request.postDataJSON());
       fake.jobEvent(); // queued
       const queued = structuredClone(fake.job);
       onStart(fake);
@@ -288,6 +294,55 @@ test("exit 20 shows the cause, the hints and the way to a new video (AC 2)", asy
   await expect(page.locator("#quality summary")).toHaveText("Aufnahmequalität unzureichend");
   await expect(page.locator('#step-list li[data-stage="ingest"] .badge')).toHaveText("Aufnahme reicht nicht");
   await expect(page.getByRole("link", { name: "Begehung öffnen" })).toHaveCount(0);
+});
+
+test("a red ampel can be processed anyway after a confirmation (KAN-99)", async ({ page }) => {
+  /** Given an ingest stopped by the red ampel, When "Trotzdem verarbeiten" is tapped and confirmed,
+   *  Then a new job with accept_quality starts, runs to the end, and the ampel notes that the
+   *  recording was processed anyway. Cancelling the confirmation starts nothing. */
+  const fake = new FakeJobs();
+  fake.light = "rot";
+  await serve(page, fake, (f) => {
+    if (f.posted.length === 1) {
+      f.job.status = "running";
+      f.jobEvent();
+      f.stage(0, "running", 3000);
+      f.ingestDone = true;
+      f.stage(0, "quality_insufficient");
+      f.end("failed", { exit_code: 20, error: "Die Aufnahmequalität reicht nicht.", error_code: "ingest.quality_red", hints: HINTS_RED });
+      return;
+    }
+    // the second job: a new id, ingest only warns
+    f.events = [];
+    Object.assign(f.job, { id: "job0002", status: "running", exit_code: null, error: null, error_code: null, hints: [], stages_done: 0, progress: 0 });
+    f.accepted = true;
+    f.ingestDone = false;
+    f.jobEvent();
+    f.run(0, 4);
+    f.end("succeeded", { progress: 100, stages_done: 4 });
+  });
+  await page.goto(`./process.html?scan=${SCAN.id}`);
+  await page.getByRole("button", { name: "Verarbeiten" }).click();
+  const accept = page.getByRole("button", { name: "Trotzdem verarbeiten" });
+  await expect(accept).toBeVisible();
+  await expect(page.locator("#result-panel").getByRole("link", { name: "Neues Video hochladen" })).toBeVisible();
+
+  page.once("dialog", (dialog) => void dialog.dismiss());
+  await accept.click();
+  await expect(accept).toBeVisible();
+  expect(fake.posted).toHaveLength(1);
+
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toMatch(/^Die Aufnahmequalität ist rot\. Trotzdem verarbeiten\?/);
+    void dialog.accept();
+  });
+  await accept.click();
+
+  await expect(page.getByRole("link", { name: "Begehung öffnen" })).toBeVisible();
+  expect(fake.posted).toEqual([{ scan_id: SCAN.id }, { scan_id: SCAN.id, accept_quality: true }]);
+  await expect(accept).toBeHidden();
+  await expect(page.locator("#quality summary")).toHaveText("Aufnahmequalität unzureichend");
+  await expect(page.locator("#quality p.note")).toHaveText(/Trotz roter Ampel auf Wunsch verarbeitet/);
 });
 
 test("exit 30 after the automatic retry offers a retry that finishes the job (AC 2, 3)", async ({ page }) => {

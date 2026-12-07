@@ -151,6 +151,12 @@ body {
   gap: 0.4rem;
 }
 
+/* red ampel processed anyway (KAN-99) */
+#quality p.note {
+  margin: 0.4rem 0;
+  font-weight: 600;
+}
+
 .lamp {
   display: inline-block;
   width: 0.85rem;

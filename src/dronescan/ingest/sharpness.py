@@ -47,3 +47,32 @@ def similarity(first: Thumbnail, second: Thumbnail) -> float:
         return 1.0 if all(flat) else 0.0
     a, b = first - first.mean(), second - second.mean()
     return float((a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum()))
+
+
+def _box5(data: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Sum over the 5x5 window starting at each pixel (separable, only full windows)."""
+    rows = data[:, :-4] + data[:, 1:-3] + data[:, 2:-2] + data[:, 3:-1] + data[:, 4:]
+    total: NDArray[np.float32] = rows[:-4] + rows[1:-3] + rows[2:-2] + rows[3:-1] + rows[4:]
+    return total
+
+
+def texture_ratio(frame: Gray, cell_px: int, min_response: float) -> float:
+    """Share of grid cells (``cell_px`` square) that contain at least one corner (KAN-99).
+
+    Corner strength is the smaller eigenvalue of the structure tensor over a 5x5 window
+    (Shi-Tomasi), in grey levels² per pixel: high only where the image changes in two
+    directions, so a plain wall or a single straight edge counts as no texture. This is what
+    SIFT/COLMAP needs to find and match features.
+    """
+    data = frame.astype(np.float32)
+    half = np.float32(0.5)
+    gx = (data[1:-1, 2:] - data[1:-1, :-2]) * half
+    gy = (data[2:, 1:-1] - data[:-2, 1:-1]) * half
+    sxx, syy, sxy = _box5(gx * gx), _box5(gy * gy), _box5(gx * gy)
+    spread = (sxx - syy) * half
+    response = ((sxx + syy) * half - np.sqrt(spread * spread + sxy * sxy)) / np.float32(25)
+    rows, cols = response.shape[0] // cell_px, response.shape[1] // cell_px
+    if rows == 0 or cols == 0:
+        return 0.0
+    cells = response[: rows * cell_px, : cols * cell_px].reshape(rows, cell_px, cols, cell_px)
+    return float((cells.max(axis=(1, 3)) >= min_response).mean())

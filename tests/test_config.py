@@ -51,6 +51,19 @@ ingest:
   exposure_dark_warn: 70
   exposure_bright_warn: 190
   exposure_bright_bad: 230
+  texture_cell_px: 24
+  texture_min_response: 25
+  texture_min_ratio: 0.25
+  texture_warn_ratio: 0.1
+  texture_bad_ratio: 0.3
+  motion_edge_px: 240
+  default_fov_deg: 70
+  max_turn_deg_s: 30
+  min_overlap_peak: 0.07
+  fast_turn_warn_ratio: 0.1
+  fast_turn_bad_ratio: 0.3
+  passage_merge_gap_s: 1.0
+  max_listed_passages: 3
 sfm:
   max_image_edge_px: 800
   max_num_features: 2000
@@ -68,6 +81,11 @@ sfm:
   oom_retry_image_edge_px: 400
   oom_retry_num_features: 1000
   oom_retry_num_matches: 1000
+  min_link_matches: 15
+  min_link_pairs: 1
+  low_features_per_image: 500
+  min_gap_keyframes: 3
+  max_listed_passages: 3
 calibration:
   sample_fps: 1
   max_image_edge_px: 640
@@ -296,6 +314,8 @@ def test_keyframe_rate_above_analysis_rate_is_rejected(monkeypatch: pytest.Monke
         ("DRONESCAN_INGEST__DUPLICATE_WARN_RATIO", "0.9", "duplicate_warn_ratio"),
         ("DRONESCAN_INGEST__MIN_COVERAGE_RATIO", "0.9", "min_coverage_ratio"),
         ("DRONESCAN_INGEST__EXPOSURE_BRIGHT_WARN", "20", "exposure thresholds"),
+        ("DRONESCAN_INGEST__TEXTURE_WARN_RATIO", "0.9", "texture_warn_ratio"),
+        ("DRONESCAN_INGEST__FAST_TURN_WARN_RATIO", "0.9", "fast_turn_warn_ratio"),
     ],
 )
 def test_inconsistent_quality_thresholds_are_rejected(

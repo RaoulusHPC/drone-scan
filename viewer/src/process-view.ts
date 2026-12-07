@@ -17,6 +17,8 @@ export interface Job {
   current_stage: string | null;
   progress: number;
   oom_retried: boolean;
+  /** Red quality ampel accepted for this job (KAN-99); missing on servers before KAN-99. */
+  accept_quality?: boolean;
   exit_code: number | null;
   error: string | null;
   error_code: string | null;
@@ -194,6 +196,16 @@ export interface NextStep {
   text: string;
   /** Button label; empty for ``none``. */
   label: string;
+}
+
+export const ACCEPT_QUALITY_LABEL = "Trotzdem verarbeiten";
+export const ACCEPT_QUALITY_CONFIRM =
+  "Die Aufnahmequalität ist rot. Trotzdem verarbeiten? Das 3D-Modell kann scheitern oder Lücken haben, " +
+  "die Verarbeitung dauert trotzdem die volle Zeit. Besser ist meist, den Raum nach den Hinweisen neu zu filmen.";
+
+/** "Trotzdem verarbeiten" (KAN-99, PO decision 2026-12-06): only when a red ampel stopped ingest. */
+export function canAcceptQuality(job: Job): boolean {
+  return job.status === "failed" && job.error_code === "ingest.quality_red";
 }
 
 /** What the pilot should do after the job ended (exit 20/30 per stage contract). */

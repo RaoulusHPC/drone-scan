@@ -22,6 +22,12 @@ export function renderQuality(panel: HTMLDetailsElement, manifest: unknown): voi
   const summary = document.createElement("summary");
   summary.append(lamp(view.cssClass), view.title);
   const body = document.createElement("div");
+  if (view.note) {
+    const note = document.createElement("p");
+    note.className = "note";
+    note.textContent = view.note;
+    body.append(note);
+  }
   if (view.flights.length > 0) {
     const flights = document.createElement("ul");
     flights.className = "flights";
