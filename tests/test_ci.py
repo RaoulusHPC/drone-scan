@@ -69,6 +69,74 @@ def test_actions_are_pinned_to_commit_sha() -> None:
         assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), ref
 
 
+def e2e_shard_job(workflow: dict[Any, Any]) -> dict[str, Any]:
+    jobs = [job for job in workflow["jobs"].values() if "--shard" in str(job["steps"])]
+    assert len(jobs) == 1, "exactly one job runs the sharded Playwright tests"
+    job = jobs[0]
+    assert isinstance(job, dict)
+    return job
+
+
+def test_viewer_e2e_is_split_into_shards() -> None:
+    """Given the viewer e2e job,
+    When it runs,
+    Then the Playwright tests are split over at least two parallel shard jobs that all finish
+    even if one fails (KAN-104 AC 2).
+    """
+    job = e2e_shard_job(load_workflow())
+    shards = job["strategy"]["matrix"]["shard"]
+
+    assert len(shards) >= 2
+    assert job["strategy"]["fail-fast"] is False
+    run = next(step["run"] for step in job["steps"] if "--shard" in step.get("run", ""))
+    assert "--shard=${{ matrix.shard }}/" + str(len(shards)) in run
+    assert "${{ matrix.shard }}" in job["name"], "stable, distinct job name per shard"
+
+
+def test_playwright_tests_run_fully_parallel() -> None:
+    """Given the Playwright config,
+    When the tests are sharded,
+    Then single tests (not whole files) are distributed, so one slow file cannot block a shard
+    (KAN-104 AC 2).
+    """
+    config = (ROOT / "viewer" / "playwright.config.ts").read_text(encoding="utf-8")
+
+    assert re.search(r"fullyParallel:\s*true", config)
+
+
+def test_playwright_browsers_are_cached_per_version() -> None:
+    """Given the e2e shard job,
+    When the Playwright browsers are installed,
+    Then they come from a cache keyed on the Playwright version, and the download only runs
+    on a cache miss (KAN-104 AC 1).
+    """
+    steps = e2e_shard_job(load_workflow())["steps"]
+    cache = next(step for step in steps if step.get("uses", "").startswith("actions/cache@"))
+
+    assert "ms-playwright" in cache["with"]["path"]
+    assert "playwright" in cache["with"]["key"].lower()
+    assert "steps." in cache["with"]["key"], "key derived from the locked Playwright version"
+    download = next(step for step in steps if "install --with-deps" in step.get("run", ""))
+    assert download["if"] == f"steps.{cache['id']}.outputs.cache-hit != 'true'"
+
+
+def test_e2e_report_sums_all_shards() -> None:
+    """Given the sharded e2e run,
+    When all shards are done,
+    Then one job merges their reports, so passed/skipped counts over all shards stay readable
+    in one log (KAN-104 AC 3).
+    """
+    workflow = load_workflow()
+    jobs = workflow["jobs"]
+    shard_job_id = next(key for key, job in jobs.items() if "--shard" in str(job["steps"]))
+    report = next(job for job in jobs.values() if "merge-reports" in str(job["steps"]))
+
+    assert shard_job_id in report["needs"]
+    assert "always()" in report["if"] or "!cancelled()" in report["if"]
+    merge = next(step["run"] for step in report["steps"] if "merge-reports" in step.get("run", ""))
+    assert "--reporter=list" in merge
+
+
 SITL_TEST = """
 import pytest
 
