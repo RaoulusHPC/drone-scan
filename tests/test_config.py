@@ -88,6 +88,9 @@ sfm:
   low_features_per_image: 500
   min_gap_keyframes: 3
   max_listed_passages: 3
+  merge_edge_keyframes: 20
+  merge_stride: 5
+  merge_max_pairs: 20000
 calibration:
   sample_fps: 1
   max_image_edge_px: 640

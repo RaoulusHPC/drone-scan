@@ -180,6 +180,22 @@ elif command == "vocab_tree_builder":
 elif command == "sequential_matcher":
     if "--SequentialMatching.loop_detection" in options:
         assert host(options["--SequentialMatching.vocab_tree_path"]).is_file()
+elif command == "matches_importer":
+    assert options["--match_type"] == "pairs"
+    pairs = host(options["--match_list_path"]).read_text().splitlines()
+    assert pairs and all(len(line.split()) == 2 for line in pairs)
+    if config.get("database"):
+        import sqlite3
+        conn = sqlite3.connect(host(options["--database_path"]))
+        ids = dict((name, i) for i, name in conn.execute("SELECT image_id, name FROM images"))
+        for first, second, rows in config["database"]["merge"]:
+            a, b = sorted((ids[first], ids[second]))
+            conn.execute(
+                "INSERT OR REPLACE INTO two_view_geometries VALUES (?, ?, 2, NULL, 2)",
+                (a * 2147483647 + b, rows),
+            )
+        conn.commit()
+        conn.close()
 elif command == "mapper":
     names = (work / "image_list.txt").read_text().split()
     if not config["models"]:
@@ -230,6 +246,10 @@ if command.endswith("_matcher") and config.get("database"):
         conn.execute(
             "INSERT INTO two_view_geometries VALUES (?, ?, 2, NULL, 2)", (a * 2147483647 + b, rows)
         )
+    conn.execute("CREATE TABLE matches (pair_id INTEGER PRIMARY KEY, rows INT, cols INT, data)")
+    for first, second, rows in wanted.get("raw", []):
+        a, b = sorted((ids[first], ids[second]))
+        conn.execute("INSERT INTO matches VALUES (?, ?, 2, NULL)", (a * 2147483647 + b, rows))
     conn.commit()
     conn.close()
 """
@@ -256,9 +276,24 @@ class FakeDocker:
         self.config["models"] = [[size, 100] for size in sizes]
         self.save()
 
-    def database(self, keypoints: int, pairs: list[tuple[str, str, int]]) -> None:
-        """The matcher leaves a COLMAP database with these counts (KAN-99)."""
-        self.config["database"] = {"keypoints": keypoints, "pairs": pairs}
+    def database(
+        self,
+        keypoints: int,
+        pairs: list[tuple[str, str, int]],
+        raw: list[tuple[str, str, int]] | None = None,
+        merge: list[tuple[str, str, int]] | None = None,
+    ) -> None:
+        """The matcher leaves a COLMAP database with these counts (KAN-99).
+
+        ``raw``: matches before verification (table ``matches``); ``merge``: verified pairs the
+        matching between flights adds (`matches_importer`, KAN-38).
+        """
+        self.config["database"] = {
+            "keypoints": keypoints,
+            "pairs": pairs,
+            "raw": raw or [],
+            "merge": merge or [],
+        }
         self.save()
 
     def fail(self, command: str, output: str, code: int = 1, times: int = 1, skip: int = 0) -> None:
@@ -1044,7 +1079,8 @@ def test_no_model_exits_20_with_hints(
 def test_hint_names_the_flight_that_is_not_connected(tmp_path: Path, docker: FakeDocker) -> None:
     """Given two flights of which only the first is in the largest model,
     When the stage fails,
-    Then a hint names the second flight.
+    Then one hint names the second flight: a bridge flight from the end of f01 (no image pair
+    links them) to the start of f02 (KAN-38), not again as "nur 0 von 40 verortet".
     """
     scan_dir = make_scan(tmp_path / "scan", 60, 40)
     docker.models(60, 40)
@@ -1052,8 +1088,9 @@ def test_hint_names_the_flight_that_is_not_connected(tmp_path: Path, docker: Fak
     result = sfm(scan_dir)
 
     assert result.exit_code is ExitCode.QUALITY_INSUFFICIENT
-    flights = [hint for hint in result.manifest.hints if hint.startswith("Flug ")]
-    assert len(flights) == 1 and flights[0].startswith("Flug f02: nur 0 von 40")
+    named = [hint for hint in result.manifest.hints if "f02" in hint]
+    assert len(named) == 1 and named[0].startswith("Brückenflug für Flug f02: Kein Bildpaar")
+    assert "bei 0:30 aus Flug f01" in named[0] and "bei 0:00 aus Flug f02" in named[0]
 
 
 # ---------- AC 3: profile ----------

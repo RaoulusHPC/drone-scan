@@ -19,6 +19,8 @@ EXTRACT, MATCH, MAP = "extract", "match", "map"
 _EXTRACTED = re.compile(r"Processed file \[(\d+)/(\d+)\]")
 _MATCH_BLOCK = re.compile(r"Processing block \[(\d+)/(\d+), (\d+)/(\d+)\]")  # exhaustive
 _MATCH_IMAGE = re.compile(r"Processing image \[(\d+)/(\d+)\]")  # sequential
+_MATCH_PAIRS = re.compile(r"Processing block \[(\d+)/(\d+)\]")  # pair list (KAN-38)
+_WINDOW_STEPS = 1000  # resolution when two matchers share the phase
 _REGISTERED = re.compile(r"Registering image #\d+ \(num_reg_frames=(\d+)\)")
 
 
@@ -49,13 +51,29 @@ class SfmProgress:
 
         return on_line
 
-    def matcher(self) -> Callable[[str], None]:
+    def matcher(self, window: tuple[float, float] | None = None) -> Callable[[str], None]:
+        """Lines of one matcher call.
+
+        ``window``: share of the phase (start, end) when sequential matching and the pairs
+        between flights (KAN-38) follow each other, so the phase never runs backwards.
+        """
+
+        def report(done: int, total: int) -> None:
+            if window is None:
+                self._set(MATCH, done, total)
+            else:
+                start, end = window
+                share = start + (end - start) * min(done, total) / total
+                self._set(MATCH, round(share * _WINDOW_STEPS), _WINDOW_STEPS)
+
         def on_line(line: str) -> None:
             if block := _MATCH_BLOCK.search(line):
                 row, rows, column, columns = (int(value) for value in block.groups())
-                self._set(MATCH, (row - 1) * columns + column, max(1, rows * columns))
+                report((row - 1) * columns + column, max(1, rows * columns))
             elif image := _MATCH_IMAGE.search(line):
-                self._set(MATCH, int(image[1]), max(1, int(image[2])))
+                report(int(image[1]), max(1, int(image[2])))
+            elif pairs := _MATCH_PAIRS.search(line):
+                report(int(pairs[1]), max(1, int(pairs[2])))
 
         return on_line
 

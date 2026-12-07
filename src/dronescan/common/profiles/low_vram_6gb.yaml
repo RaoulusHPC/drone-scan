@@ -70,6 +70,10 @@ sfm: # values from spike-01 (sections 4, 5, 7), PO decision 2026-11-25 (KAN-36)
   low_features_per_image: 500
   min_gap_keyframes: 3
   max_listed_passages: 3
+  # Several flights (KAN-38): pairs between flights; provisional values
+  merge_edge_keyframes: 20 # first/last keyframes of a flight, usually the doorway
+  merge_stride: 5 # sample of the other flights
+  merge_max_pairs: 20000 # budget: sparser sample, then shorter edges above it
 calibration: # `drone-scan camera calibrate` (KAN-29), CPU only; provisional
   sample_fps: 2
   max_image_edge_px: 1920 # the profile is scaled to the keyframe size in `sfm`
