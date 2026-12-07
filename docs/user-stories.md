@@ -364,7 +364,7 @@ Als **Betrachtende (Interessent)** möchte ich die Szene im Browser mit Touch-Ge
 **Akzeptanzkriterien**
 
 - [ ] Splat-Rendering (three.js-basiert) mit Modi Orbit und Begehung (Augenhöhe, Bodenkollision grob).
-- [ ] Touch: Wischen = Blick, Zwei-Finger = Bewegung (der Raum folgt den Fingern wie im Orbit, KAN-94); Desktop: WASD + Maus.
+- [ ] Touch: Wischen = Blick, das Bild folgt dem Finger (KAN-101); Zwei-Finger = Bewegung (der Raum folgt den Fingern wie im Orbit, KAN-94); Desktop: WASD + Maus.
 - [ ] Ladeanzeige und Fallback-Meldung bei fehlender WebGL2-Unterstützung.
 - [ ] Der Qualitätsreport aus US-019 wird im Viewer als Ampel mit Hinweisen dargestellt.
 

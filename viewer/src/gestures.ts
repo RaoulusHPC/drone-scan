@@ -11,7 +11,8 @@ export interface PointerSample {
 }
 
 export interface GestureDelta {
-  /** Look change in CSS pixels (positive dx = turn right, positive dy = look down). */
+  /** Pointer movement for looking, in CSS pixels (right/down positive); `lookInput` in
+   *  sensitivity.ts turns it into a view change (on touch the image follows the finger, KAN-101). */
   readonly lookX: number;
   readonly lookY: number;
   /** Movement in CSS pixels (positive forward = move forward, positive strafe = right). */
