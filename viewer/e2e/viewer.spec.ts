@@ -271,6 +271,76 @@ test("turns 90-120 degrees per screen width when swiping in the walk mode (KAN-8
   expect(perWidth).toBeLessThanOrEqual(120);
 });
 
+/** One-finger swipe by (dx, dy) px from the screen centre in 8 steps (real touch events via CDP). */
+async function swipe(page: Page, dx: number, dy: number): Promise<void> {
+  const { width, height } = page.viewportSize()!;
+  const cdp = await page.context().newCDPSession(page);
+  const point = (i: number) => [{ x: Math.round(width / 2 + (dx * i) / 8), y: Math.round(height / 2 + (dy * i) / 8), id: 1 }];
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: point(0) });
+  for (let i = 1; i <= 8; i++) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: point(i) });
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+}
+
+/**
+ * Turn of the view since `before` in degrees once the glide has ended (no change over 3 frames):
+ * `right` > 0 = turned right, `down` > 0 = looks further down.
+ */
+async function settledTurn(page: Page, before: Pose): Promise<{ right: number; down: number }> {
+  const turn = async () => {
+    const after = await probe(page);
+    const yaw = (pose: Pose): number => Math.atan2(-pose.dir[0], -pose.dir[2]);
+    const pitch = (pose: Pose): number => Math.asin(pose.dir[1]);
+    const left = yaw(after) - yaw(before);
+    const deg = (rad: number): number => (rad * 180) / Math.PI;
+    return { right: -deg(Math.atan2(Math.sin(left), Math.cos(left))), down: deg(pitch(before) - pitch(after)) };
+  };
+  let last = { right: Number.NaN, down: Number.NaN };
+  const settled = async (): Promise<boolean> => {
+    await frames(page, 3);
+    const now = await turn();
+    const still = Math.abs(now.right - last.right) < 0.01 && Math.abs(now.down - last.down) < 0.01;
+    last = now;
+    return still && Math.hypot(now.right, now.down) > 1;
+  };
+  await expect.poll(settled, { timeout: 30_000 }).toBe(true);
+  return last;
+}
+
+for (const [dx, dy, swiped, expected] of [
+  [-150, 0, "left", "turns right"],
+  [0, -200, "up", "looks down"],
+] as const) {
+  test(`${expected} when one finger swipes ${swiped} in the walk mode (KAN-101 AC 1)`, async ({ page, isMobile }) => {
+    /** Given the walk mode on a phone, When one finger swipes left/up, Then the image follows the finger: the view turns right/looks down. */
+    test.skip(!isMobile, "touch only");
+    test.slow(); // gestures with software WebGL: a few fps, more under load
+    await page.goto(`./?mode=walk&stats=1${LIGHT}`);
+    await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
+    const before = await probe(page);
+    await swipe(page, dx, dy);
+    const turn = await settledTurn(page, before);
+    if (dx) {
+      expect(turn.right).toBeGreaterThan(10);
+      expect(Math.abs(turn.down)).toBeLessThan(1);
+    } else {
+      expect(turn.down).toBeGreaterThan(10);
+      expect(Math.abs(turn.right)).toBeLessThan(1);
+    }
+  });
+}
+
+test("keeps the orbit direction: swiping left turns left (KAN-101 AC 2)", async ({ page, isMobile }) => {
+  /** Given the orbit mode on a phone, When one finger swipes left, Then the camera orbits as before (the view turns left). */
+  test.skip(!isMobile, "touch only");
+  test.slow(); // gestures with software WebGL: a few fps, more under load
+  await page.goto(`./?stats=1${LIGHT}`);
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  const before = await probe(page);
+  await swipe(page, -150, 0);
+  const turn = await settledTurn(page, before);
+  expect(turn.right).toBeLessThan(-10);
+});
+
 test("resets the view with the button (KAN-86 AC 3)", async ({ page }) => {
   /** Given a moved camera, When "Ansicht zurücksetzen" is clicked, Then the start view is back. */
   test.slow(); // full rendering with software WebGL: a few fps, more under load

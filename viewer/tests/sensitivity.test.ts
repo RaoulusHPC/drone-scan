@@ -4,6 +4,9 @@ import {
   InputSmoother,
   MOUSE_DRAG_DISTANCE,
   ORBIT_DAMPING,
+  TOUCH_DEGREES_PER_WIDTH,
+  TOUCH_PITCH_DEGREES_PER_HEIGHT,
+  lookInput,
   lookRadiansPerPixel,
   moveUnitsPerPixel,
   orbitDamping,
@@ -18,6 +21,40 @@ const SCREENS: [number, number][] = [
   [915, 412],
   [998, 448],
 ];
+
+describe("one-finger look direction (KAN-101)", () => {
+  const radians = { yaw: 0.01, pitch: 0.02 };
+
+  it("turns right when one finger swipes left on touch (the image follows the finger)", () => {
+    /** Given the walk mode on a phone, When one finger swipes left, Then the view turns right (positive yaw input). */
+    const input = lookInput(-10, 0, true, radians);
+    expect(input.yaw).toBeCloseTo(0.1, 12);
+    expect(input.pitch).toBeCloseTo(0, 12);
+  });
+
+  it("looks down when one finger swipes up on touch", () => {
+    /** Given the walk mode on a phone, When one finger swipes up, Then the view tilts down (positive pitch input). */
+    const input = lookInput(0, -10, true, radians);
+    expect(input.pitch).toBeCloseTo(0.2, 12);
+    expect(input.yaw).toBeCloseTo(0, 12);
+  });
+
+  it("keeps the touch sensitivity of KAN-86 (only the sign changes)", () => {
+    /** Given a swipe over the full screen width, When it is mapped, Then it turns by TOUCH_DEGREES_PER_WIDTH. */
+    for (const [w, h] of SCREENS) {
+      const r = lookRadiansPerPixel(true, 65, w, h);
+      expect(deg(lookInput(-w, 0, true, r).yaw)).toBeCloseTo(TOUCH_DEGREES_PER_WIDTH, 9);
+      expect(deg(lookInput(0, -h, true, r).pitch)).toBeCloseTo(TOUCH_PITCH_DEGREES_PER_HEIGHT, 9);
+    }
+  });
+
+  it("keeps the mouse direction: dragging right turns right, dragging down looks down", () => {
+    /** Given a mouse in the walk mode, When it drags right and down, Then the view turns right and looks down (KAN-43). */
+    const input = lookInput(10, 10, false, radians);
+    expect(input.yaw).toBeCloseTo(0.1, 12);
+    expect(input.pitch).toBeCloseTo(0.2, 12);
+  });
+});
 
 describe("touch sensitivity (AC 2)", () => {
   it("turns the orbit 90-120 degrees per screen width", () => {

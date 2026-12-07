@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Camera navigation (KAN-43): "Orbit" (three.js OrbitControls: one finger/left mouse rotates,
-// two fingers/wheel zoom and pan) and "Begehung" (walk: swipe/mouse drag = look, two fingers
-// drag the room or wheel = move, eye height above the floor). WASD/arrow keys move in both modes.
+// two fingers/wheel zoom and pan) and "Begehung" (walk: one finger drags the image, mouse drag
+// = look, two fingers drag the room or wheel = move, eye height above the floor). WASD/arrow keys move in both modes.
 // Touch screens get their own sensitivity and smoothed walk gestures (KAN-86, sensitivity.ts).
 
 import * as THREE from "three";
@@ -15,6 +15,7 @@ import {
   TOUCH_PAN_SPEED,
   TOUCH_ZOOM_SPEED,
   type WalkInput,
+  lookInput,
   lookRadiansPerPixel,
   moveUnitsPerPixel,
   orbitDamping,
@@ -234,7 +235,7 @@ export class ViewerControls {
     const height = this.dom.clientHeight || 1;
     const radians = lookRadiansPerPixel(touch, this.camera.fov, width, height);
     const units = moveUnitsPerPixel(touch, this.frame?.unit ?? 1, height);
-    const input = { yaw: d.lookX * radians.yaw, pitch: d.lookY * radians.pitch, forward: d.forward * units, strafe: d.strafe * units };
+    const input = { ...lookInput(d.lookX, d.lookY, touch, radians), forward: d.forward * units, strafe: d.strafe * units };
     if (touch) this.smoother.add(input); // smoothed with a short glide in update()
     else this.applyInput(input); // mouse: direct, as before
   }

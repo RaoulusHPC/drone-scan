@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Touch sensitivity of the navigation (KAN-86). On a phone a swipe over the screen width turns
 // the view by TOUCH_DEGREES_PER_WIDTH, independent of the aspect ratio; two-finger movement is
-// slower than with the mouse and smoothed (short glide). Mouse and wheel stay as in KAN-43.
+// slower than with the mouse and smoothed (short glide). One finger drags the image along in the
+// walk mode (KAN-101): swiping left turns right. Mouse and wheel stay as in KAN-43.
 
 /** Swipe over the full screen width = this rotation on touch screens (AC: 90-120 degrees). */
 export const TOUCH_DEGREES_PER_WIDTH = 105;
@@ -60,6 +61,22 @@ export function lookRadiansPerPixel(
     yaw: degToRad(TOUCH_DEGREES_PER_WIDTH) / Math.max(width, 1),
     pitch: degToRad(TOUCH_PITCH_DEGREES_PER_HEIGHT) / Math.max(height, 1),
   };
+}
+
+/**
+ * Look change in radians for a one-finger/mouse drag of (dx, dy) CSS pixels in walk mode
+ * (positive yaw = turn right, positive pitch = look down). On touch screens the image follows
+ * the finger like the two-finger drag (KAN-101): swiping left turns right, swiping up looks
+ * down. The mouse keeps the first-person mapping of KAN-43 (dragging right turns right).
+ */
+export function lookInput(
+  dx: number,
+  dy: number,
+  touch: boolean,
+  radians: { yaw: number; pitch: number },
+): { yaw: number; pitch: number } {
+  const sign = touch ? -1 : 1;
+  return { yaw: sign * dx * radians.yaw, pitch: sign * dy * radians.pitch };
 }
 
 /** Walk distance per CSS pixel of a two-finger drag, in scene units. */
