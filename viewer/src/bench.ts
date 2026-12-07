@@ -7,9 +7,10 @@
 
 import type { SceneFrame, Vec3 } from "./frame";
 
-/** Warm-up before measuring, in s: long enough for the adaptive resolution to step from 2 down
- *  to 1 (about one step per second, adaptive.ts). Not part of the numbers. */
-export const BENCH_WARMUP = 6;
+/** Warm-up before measuring, in s: long enough for the adaptive quality to settle (KAN-95: each
+ *  step with its gain measurement takes about 2.5 s; the device models of adaptive.test.ts at
+ *  17-20 fps need up to about 12 s). Not part of the numbers. */
+export const BENCH_WARMUP = 12;
 /** Phases of the flight, in s: turn around, look up/down, circle from outside. */
 export const BENCH_TURN = 8;
 export const BENCH_TILT = 4;

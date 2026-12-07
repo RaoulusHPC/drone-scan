@@ -528,6 +528,27 @@ test("lowers the quality on a throttled phone along the axis that helps (KAN-95)
   }
 });
 
+test("switches Spark's LoD on when the budget is lowered (KAN-95)", async ({ page, isMobile }) => {
+  /** Given a throttled phone with a fixed pixel ratio (&dpr=1: the budget is the only axis), When the camera moves, Then LoD switches on and Spark draws fewer splats. */
+  test.skip(!isMobile, "phones only");
+  test.setTimeout(120_000);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+  await page.goto("./?stats=1&dpr=1");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 60_000 });
+  const start = await renderProbe(page);
+  expect(start.budget).toBeNull();
+  expect(start.rendered).toBe(start.splats);
+  await page.keyboard.down("KeyD");
+  try {
+    await expect.poll(async () => (await renderProbe(page)).budget, { timeout: 90_000 }).not.toBeNull();
+    await expect.poll(async () => (await renderProbe(page)).rendered, { timeout: 30_000 }).toBeLessThan(start.splats);
+    expect((await renderProbe(page)).ratio).toBe(1);
+  } finally {
+    await page.keyboard.up("KeyD");
+  }
+});
+
 test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page, isMobile }) => {
   /** Given &bench=1, When the 20 s flight ends, Then the page shows fps, min and p95 as text and input works again. */
   test.skip(isMobile, "same logic on both; heavy with software WebGL");

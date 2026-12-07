@@ -76,11 +76,12 @@ describe("AdaptiveQuality (KAN-95)", () => {
     expect(q.level).toBeGreaterThan(0);
   });
 
-  it("does not lower on a display capped at 30 Hz", () => {
-    /** Given frames at exactly 30 Hz with jitter whatever the quality, When the camera moves for 60 s, Then nothing is reduced. */
+  it("keeps full quality on a display capped at 30 Hz", () => {
+    /** Given frames at 30 Hz with jitter whatever the quality, When the camera moves for 60 s, Then full quality at the end and at most a try per axis. */
     const q = new AdaptiveQuality(phone(S));
-    run(q, () => 1 / 30, 60, (i) => (i % 2 === 0 ? 0.0015 : -0.0015));
+    run(q, () => 1 / 30, 60, (i) => (i % 2 === 0 ? 0.0015 : -0.0015 + (i % 7 === 0 ? 0.002 : 0)));
     expect(q.level).toBe(0);
+    expect(q.changes).toBeLessThanOrEqual(3);
   });
 
   it("lowers the pixel ratio on a pixel-bound device and keeps all splats", () => {
@@ -105,12 +106,12 @@ describe("AdaptiveQuality (KAN-95)", () => {
   });
 
   it("settles within the warm-up of the measurement flight", () => {
-    /** Given a splat-bound, a pixel-bound and a mixed device at 17-20 fps (PO test 07.12.: about 20 fps), When BENCH_WARMUP seconds pass, Then the target is held already; a mixed device at 14 fps within 10 s. */
+    /** Given a splat-bound, a pixel-bound and a mixed device at 17-20 fps (PO test 07.12.: about 20 fps), When BENCH_WARMUP seconds pass, Then the target is held already; a mixed device at 14 fps 4 s later. */
     const devices: [string, Device, QualityAxes, number][] = [
       ["splat-bound", device(BIG, 0.01, 0.002, 0.035), phone(BIG), BENCH_WARMUP],
       ["pixel-bound", device(S, 0.006, 0.011, 0.002), phone(S), BENCH_WARMUP],
       ["mixed", device(BIG, 0.008, 0.006, 0.025), phone(BIG), BENCH_WARMUP],
-      ["mixed, 14 fps", device(BIG, 0.008, 0.008, 0.03), phone(BIG), 10],
+      ["mixed, 14 fps", device(BIG, 0.008, 0.008, 0.03), phone(BIG), BENCH_WARMUP + 4],
     ];
     for (const [name, d, axes, seconds] of devices) {
       const q = new AdaptiveQuality(axes);
@@ -121,12 +122,78 @@ describe("AdaptiveQuality (KAN-95)", () => {
   });
 
   it("stays at full quality when neither axis helps", () => {
-    /** Given 3 fps whatever the quality (e.g. a stalled renderer), When the camera moves for 30 s, Then the tried steps are taken back and nothing more is tried. */
+    /** Given 3 fps whatever the quality (e.g. a stalled renderer), When the camera moves for 60 s, Then the tried steps are taken back and nothing more is tried. */
     const q = new AdaptiveQuality(phone(S));
-    run(q, () => 0.33, 30);
+    run(q, () => 0.33, 60);
     expect(q.level).toBe(0);
     expect(q.bottleneck).toEqual({ ratio: false, budget: false });
-    expect(q.changes).toBeLessThanOrEqual(4);
+    expect(q.changes).toBeLessThanOrEqual(3);
+  });
+
+  it("finds the helping axis when the load rises after a long good phase (warm device)", () => {
+    /** Given 60 s at 38 fps, then the device gets twice as slow (pixel bound), When the camera moves on, Then the pixel ratio drops and >= 30 fps. */
+    const fast = device(S, 0.003, 0.0055, 0.001);
+    const slow = device(S, 0.006, 0.011, 0.002);
+    const q = new AdaptiveQuality(phone(S));
+    run(q, fast, 60);
+    expect(q.level).toBe(0);
+    run(q, slow, 20);
+    expect(q.bottleneck.ratio).toBe(true);
+    expect(q.ratio).toBeLessThan(2);
+    expect(1 / slow(q)).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
+  });
+
+  it("tries an axis again once the frame rate has changed (verdict expires)", () => {
+    /** Given a splat-bound device (pixel ratio judged useless), When it becomes pixel bound and slow, Then the pixel ratio is lowered after all. */
+    const q = new AdaptiveQuality(phone(BIG));
+    const splatBound = device(BIG, 0.01, 0.002, 0.035);
+    run(q, splatBound, 20);
+    expect(q.bottleneck.ratio).toBe(false);
+    const pixelBound = (a: AdaptiveQuality): number => splatBound(a) + 0.03 * a.ratio * a.ratio;
+    run(q, pixelBound, 30);
+    expect(q.ratio).toBeLessThan(2);
+  });
+
+  it("judges the gain robustly under view-dependent jitter", () => {
+    /** Given a splat-bound device whose frame time drifts by +-10 % with the view plus frame noise (seeded), When the camera moves for 30 s, 20 times, Then the target is held in every run and at most one pixel ratio step is lost in almost all. */
+    let held = 0;
+    let sharp = 0;
+    for (let seed = 1; seed <= 20; seed++) {
+      let x = seed;
+      const random = (): number => ((x = (x * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+      const base = device(BIG, 0.01, 0.002, 0.035);
+      // slow drift with the view (period about 4 s) plus frame noise
+      let t = 0;
+      const d: Device = (a) => {
+        const dt = base(a) * (1 + 0.1 * Math.sin(t / 0.6 + seed) + 0.05 * (random() - 0.5));
+        t += dt;
+        return dt;
+      };
+      const q = new AdaptiveQuality(phone(BIG));
+      run(q, d, 30);
+      if (1 / base(q) >= DEFAULT_ADAPTIVE.targetFps) held++;
+      if (q.ratio >= 1.7) sharp++;
+    }
+    expect(held).toBe(20);
+    expect(sharp).toBeGreaterThanOrEqual(18);
+  });
+
+  it("goes back along the raised axis when a raise fails, not into a locked state", () => {
+    /** Given a device at 46 fps with the budget and 26 fps without, whose pixel ratio does not help, When a raise to all splats fails, Then the budget is taken again (no pixel ratio step). */
+    const axes: QualityAxes = { ratios: [2, 1.7], budgets: [null, 350_000] };
+    const d: Device = (q) => (q.budget === null ? 1 / 26 : 1 / 46);
+    const q = new AdaptiveQuality(axes);
+    const ratios = new Set<number>();
+    for (let t = 0; t < 120; ) {
+      const dt = d(q);
+      q.update(dt, true);
+      ratios.add(q.ratio);
+      t += dt;
+    }
+    expect(q.budget).toBe(350_000);
+    // the pixel ratio was tried at most once (no gain), never after a failed raise
+    expect(q.changes).toBeLessThanOrEqual(2 + 1 + 2 * 3);
+    expect(q.bottleneck.ratio).toBe(false);
   });
 
   it("takes several steps at once on an axis that has helped", () => {

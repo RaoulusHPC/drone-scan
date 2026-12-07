@@ -30,13 +30,15 @@ export interface AdaptiveOptions {
    *  lowers the cost by stepCost, so a step down from just below targetFps lands at about
    *  targetFps / stepCost: raiseFps must lie above that (hysteresis). */
   readonly raiseFps: number;
-  /** Lower only below targetFps x this: a display capped at the target (30 Hz) is not too slow. */
+  /** Lower only below targetFps x this (1: the target itself; a display capped at 30 Hz is
+   *  handled by the gain check: a step there brings nothing and is taken back). */
   readonly meanTolerance: number;
   /** Cost factor of one pixel ratio step (RATIO_STEP^2): the largest gain of a step, for the
    *  hysteresis check. */
   readonly stepCost: number;
-  /** A step down that raises the frame rate by less than this factor shows that its axis is not
-   *  the bottleneck. */
+  /** A step down (or several at once) that raises the frame rate by less than this factor in all
+   *  (measured over the windows that triggered it and meanWindows windows after) shows that its
+   *  axis is not the bottleneck for now. */
   readonly gainMin: number;
   /** Measurement window, in s, and the frames it needs at least (a median needs a few). */
   readonly windowSeconds: number;
@@ -68,14 +70,23 @@ export const MIN_FPS = 24;
 export const RAISE_FPS = 45;
 /** Pixel ratio step (render.ts): one step changes the pixel count by 0.72. */
 export const RATIO_STEP = 0.85;
+/** Several steps at once on an axis that has helped, as many as its measured gain per step needs;
+ *  below this gain (it may partly be noise of the view) at most WEAK_STEPS. */
+const MIN_STEP_GAIN = 1.2;
+const WEAK_STEPS = 2;
+/** Raising needs the frame rate above target x the step's gain x this. */
+const RAISE_MARGIN = 1.1;
+/** A change of the frame rate by more than this factor without a change of the quality counts as
+ *  a change of the load (ends the "no gain" verdicts). */
+const LOAD_CHANGE = 1.2;
 
 export const DEFAULT_ADAPTIVE: AdaptiveOptions = {
   targetFps: TARGET_FPS,
   minFps: MIN_FPS,
   raiseFps: RAISE_FPS,
-  meanTolerance: 0.95,
+  meanTolerance: 1,
   stepCost: RATIO_STEP ** 2,
-  gainMin: 1.08,
+  gainMin: 1.1,
   windowSeconds: 0.5,
   windowFrames: 3,
   outlierFactor: 4,
@@ -126,12 +137,15 @@ export class AdaptiveQuality {
   private step: Record<Axis, number> = { ratio: 0, budget: 0 };
   /** Steps down in order (raising undoes the last one first). */
   private taken: Axis[] = [];
-  /** Whether an axis may help: false once one of its steps brought less than gainMin. */
-  private helps: Record<Axis, boolean> = { ratio: true, budget: true };
-  /** Measured gain per step of an axis (fps factor), once it has shown to help: only then several
-   *  steps at once, as many as that gain needs to reach the target. */
+  /** Axes whose step brought less than gainMin, left alone until the load changes: the bottleneck
+   *  may change (a warm device, energy saving, another part of the scene). */
+  private noGain: Record<Axis, boolean> = { ratio: false, budget: false };
+  /** First full mean on the current state: if the frame rate moves away from it by more than
+   *  LOAD_CHANGE without a change of the state, the load has changed and the verdicts end. */
+  private reference: number | null = null;
+  /** Measured gain per step of an axis (fps factor), once it has shown to help. */
   private gain: Record<Axis, number | null> = { ratio: null, budget: null };
-  /** Last step down and the frame rate before it, until its gain is measured. */
+  /** Last step down and the frame rate measured just before it, until its gain is measured. */
   private pending: { axis: Axis; fps: number; count: number } | null = null;
   private now = 0;
   private window: number[] = [];
@@ -140,9 +154,9 @@ export class AdaptiveQuality {
   private settle = 0;
   private stillFor = 0;
   private _changes = 0;
-  /** State on probation after a raise and the windows measured on it since; until when (and how
-   *  often) each state is locked. */
-  private probation: { state: string; windows: number } | null = null;
+  /** State on probation after a raise (and the axis raised), the windows measured on it since;
+   *  until when (and how often) each state is locked. */
+  private probation: { state: string; axis: Axis; windows: number } | null = null;
   private lockedUntil = new Map<string, number>();
   private locks = new Map<string, number>();
 
@@ -178,9 +192,9 @@ export class AdaptiveQuality {
     return this.axes.budgets[this.step.budget] as number | null;
   }
 
-  /** Whether the pixel ratio and the budget have shown to help (tests, stats). */
+  /** Whether lowering the pixel ratio and the budget may help (false: no gain lately). */
   get bottleneck(): Readonly<Record<Axis, boolean>> {
-    return this.helps;
+    return { ratio: this.helps("ratio"), budget: this.helps("budget") };
   }
 
   /** Number of changes (tests: no oscillation). */
@@ -199,7 +213,9 @@ export class AdaptiveQuality {
     }
     if (this.stillFor >= o.stillSeconds) {
       // movement after a real stop: the pixel ratio changes back, measure afresh (short pauses,
-      // e.g. a resting finger, keep the running measurement)
+      // e.g. a resting finger, keep the running measurement); the view has changed, so the gain
+      // of a pending step can no longer be measured fairly
+      this.pending = null;
       this.restart();
     }
     this.stillFor = 0;
@@ -211,6 +227,7 @@ export class AdaptiveQuality {
     this.windowTime += dt;
     if (this.windowTime < o.windowSeconds || this.window.length < o.windowFrames) return;
     this.results.push(robustWindow(this.window, o.outlierFactor, o.maxOutliers));
+    if (this.results.length > Math.max(o.meanWindows, o.raiseWindows)) this.results.shift();
     this.window = [];
     this.windowTime = 0;
     this.decide();
@@ -223,21 +240,36 @@ export class AdaptiveQuality {
     const below = last(o.lowerWindows);
     const recent = last(o.meanWindows);
     const mean = recent.length > 0 ? fpsOf(sum(recent)) : Infinity;
-    // gain of the last step down, once there is a measurement on the new state: a step that did
-    // not help is taken back (it would cost detail for nothing), its axis is left alone from now on
-    let undone = false;
-    if (this.pending && below.length > 0) {
+    if (recent.length > 0 && !this.pending) {
+      if (this.reference === null) this.reference = mean;
+      else if (Math.abs(Math.log(mean / this.reference)) > Math.log(LOAD_CHANGE)) {
+        // the load has changed: verdicts end, and the windows (partly of the old load) are no
+        // reference for a decision, so measure afresh first
+        this.noGain = { ratio: false, budget: false };
+        this.reference = null;
+        this.results = [];
+        return;
+      }
+    }
+    if (this.pending) {
+      // gain of the last step down: as long as the measurement before it (meanWindows windows
+      // each, next to each other in time); until then nothing else is decided
+      if (recent.length === 0) return;
       const { axis, fps, count } = this.pending;
       this.pending = null;
-      const gain = fpsOf(sum(r)) / fps;
+      const gain = mean / fps;
       if (gain < o.gainMin) {
-        this.helps[axis] = false;
+        // no gain: take the step back (it costs detail for nothing), leave the axis alone for a
+        // while, and try the other axis at once from the state measured before (fps)
+        this.noGain[axis] = true;
         this.step[axis] -= count;
         this.taken.splice(-count);
-        undone = true;
-      } else {
-        this.gain[axis] = gain ** (1 / count);
+        const next = this.axisDown();
+        if (next !== null) this.lowerAlong(next, 1, fps);
+        else this.changed();
+        return;
       }
+      this.gain[axis] = gain ** (1 / count);
     }
     const lower = (below.length > 0 && below.every((w) => fpsOf(w) < o.minFps)) || mean < o.targetFps * o.meanTolerance;
     // probation counts only windows in which both checks could run (enough history)
@@ -245,31 +277,33 @@ export class AdaptiveQuality {
       this.probation = null;
     }
     if (lower) {
-      const axis = this.axisDown();
-      if (axis === null) {
-        if (undone) this.changed();
+      const fps = Math.min(mean, ...below.map(fpsOf));
+      const failed = this.lockIfProbe();
+      if (failed !== null) {
+        // the raise just failed: back along the same axis, its gain is known
+        this.step[failed]++;
+        this.taken.push(failed);
+        this.changed();
         return;
       }
-      const fps = Math.min(mean, ...below.map(fpsOf));
-      // far too slow: several steps at once on an axis that has helped, as many as its measured
-      // gain per step needs to reach the target
+      const axis = this.axisDown();
+      if (axis === null) return;
+      // far too slow: several steps at once on an axis that has helped
       const perStep = this.gain[axis];
-      const steps = perStep === null ? 1 : Math.max(1, Math.ceil(Math.log(o.targetFps / fps) / Math.log(perStep)));
-      this.lockIfProbe();
-      const count = Math.min(steps, this.room(axis));
-      this.pending = { axis, fps: fpsOf(sum(r)), count };
-      this.step[axis] += count;
-      for (let i = 0; i < count; i++) this.taken.push(axis);
-      this.changed();
-      return;
-    }
-    if (undone) {
-      this.changed();
+      const need = perStep === null ? 1 : Math.ceil(Math.log(o.targetFps / fps) / Math.log(Math.max(perStep, 1.01)));
+      const steps = Math.max(1, perStep !== null && perStep < MIN_STEP_GAIN ? Math.min(need, WEAK_STEPS) : need);
+      // reference for the gain: the windows that triggered the lowering (older ones may stem from
+      // another load, e.g. before the device got warm)
+      const trigger = below.length > 0 && below.every((w) => fpsOf(w) < o.minFps) ? sum(below) : sum(recent);
+      this.lowerAlong(axis, steps, fpsOf(trigger));
       return;
     }
     const above = last(o.raiseWindows);
     const axis = this.taken[this.taken.length - 1];
-    if (axis && above.length > 0 && above.every((w) => fpsOf(w) > o.raiseFps)) {
+    // hysteresis: undoing a step costs its measured gain, the frame rate must stay above the
+    // target after it
+    const raiseAt = axis ? Math.max(o.raiseFps, o.targetFps * (this.gain[axis] ?? 1) * RAISE_MARGIN) : Infinity;
+    if (axis && above.length > 0 && above.every((w) => fpsOf(w) > raiseAt)) {
       this.step[axis]--;
       const state = this.state();
       if ((this.lockedUntil.get(state) ?? -Infinity) > this.now) {
@@ -278,8 +312,21 @@ export class AdaptiveQuality {
       }
       this.taken.pop();
       this.changed();
-      this.probation = { state, windows: 0 };
+      this.probation = { state, axis, windows: 0 };
     }
+  }
+
+  /** Lowers `axis` by up to `steps` and waits for the gain against `fps` (measured before). */
+  private lowerAlong(axis: Axis, steps: number, fps: number): void {
+    const count = Math.min(steps, this.room(axis));
+    this.pending = { axis, fps, count };
+    this.step[axis] += count;
+    for (let i = 0; i < count; i++) this.taken.push(axis);
+    this.changed();
+  }
+
+  private helps(axis: Axis): boolean {
+    return !this.noGain[axis];
   }
 
   /** Steps left on an axis. */
@@ -291,25 +338,28 @@ export class AdaptiveQuality {
   /** Axis for the next step down: the pixel ratio first, never one that did not help; null at the
    *  bottom or when neither helps (lowering would cost detail for nothing). */
   private axisDown(): Axis | null {
-    return (["ratio", "budget"] as const).find((a) => this.room(a) > 0 && this.helps[a]) ?? null;
+    return (["ratio", "budget"] as const).find((a) => this.room(a) > 0 && this.helps(a)) ?? null;
   }
 
   private state(): string {
     return `${this.step.ratio},${this.step.budget}`;
   }
 
-  /** Leaving a state on probation: lock it (doubling on repeats). */
-  private lockIfProbe(): void {
+  /** Leaving a state on probation: lock it (doubling on repeats); returns the axis raised into it,
+   *  null if the current state is not on probation. */
+  private lockIfProbe(): Axis | null {
     const probe = this.probation;
     this.probation = null;
-    if (probe?.state !== this.state()) return;
+    if (probe?.state !== this.state()) return null;
     const n = (this.locks.get(probe.state) ?? 0) + 1;
     this.locks.set(probe.state, n);
     this.lockedUntil.set(probe.state, this.now + this.options.lockSeconds * 2 ** (n - 1));
+    return probe.axis;
   }
 
   private changed(): void {
     this._changes++;
+    this.reference = null;
     this.restart();
   }
 
