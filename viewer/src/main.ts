@@ -17,7 +17,7 @@ import { viewerNote } from "./model-view";
 import { type Mode, parseParams } from "./params";
 import { onPress } from "./press";
 import { renderQuality } from "./quality-panel";
-import { qualityLevels, renderSettings } from "./render";
+import { qualityAxes, renderSettings } from "./render";
 import { FpsMeter } from "./stats";
 import { hasWebGL2 } from "./webgl";
 
@@ -170,6 +170,8 @@ function start(): void {
   // (KAN-95) starts with full quality once the scene is shown
   const settings = renderSettings(params, { touch: isTouch, devicePixelRatio: window.devicePixelRatio });
   const maxRatio = settings.pixelRatio[1];
+  const renderText =
+    params.renderUnknown === null ? params.render : `${params.render} (unbekannter Wert „${params.renderUnknown}“)`;
   let adaptive: AdaptiveQuality | null = null;
   const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
   renderer.setPixelRatio(maxRatio);
@@ -210,6 +212,7 @@ function start(): void {
   onPress(ui.statsButton, () => showStats(!statsOn));
   let current: SplatMesh | null = null;
   let totalSplats = 0;
+  let sceneBytes = 0;
   let sceneUnit = 1;
   let info = "";
   let bench: { run: BenchRun; ratios: [number, number]; levels: [number, number]; budget: number | null } | null = null;
@@ -244,9 +247,10 @@ function start(): void {
       meter.frame(time);
       const ratio = `Pixel-Ratio: ${renderer.getPixelRatio().toFixed(2)}`;
       const level = adaptive
-        ? `\nStufe ${adaptive.level}/${adaptive.levels.length - 1} · Budget ${adaptive.budget?.toLocaleString("de-DE") ?? "alle"}`
+        ? `\nStufe ${adaptive.level}/${adaptive.levels - 1} · Budget ${adaptive.budget?.toLocaleString("de-DE") ?? "alle"}`
         : "";
-      ui.stats.textContent = `${meter.summary()}\n${info}\n${ratio}${level}`;
+      const unknown = params.renderUnknown === null ? "" : `\nrender=${renderText}`;
+      ui.stats.textContent = `${meter.summary()}\n${info}\n${ratio}${level}${unknown}`;
     }
   });
 
@@ -257,10 +261,17 @@ function start(): void {
     if (state.phase === "done") {
       const report = benchReport(state.summary, {
         splats: totalSplats,
+        fileBytes: sceneBytes,
         budget: adaptive ? bench.budget : settings.budget,
-        render: params.render,
+        render: renderText,
         ratio: adaptive ? bench.ratios : [renderer.getPixelRatio(), renderer.getPixelRatio()],
         levels: adaptive ? bench.levels : [0, 0],
+        noEffect: adaptive
+          ? [
+              ...(adaptive.bottleneck.ratio ? [] : ["Pixel-Ratio"]),
+              ...(adaptive.bottleneck.budget ? [] : ["Budget"]),
+            ]
+          : [],
         version: aboutView(__BUILD_INFO__).versionText,
       });
       ui.bench.textContent = report;
@@ -295,6 +306,7 @@ function start(): void {
     // with LoD, Spark sets numSplats to the splats rendered in the last frame: keep the total
     const total = mesh.numSplats;
     totalSplats = total;
+    sceneBytes = bytes.byteLength;
     const frame = sceneFrame(mesh); // from the full scene, before the LoD tree exists
     sceneUnit = frame.unit;
     if (settings.lod) {
@@ -302,8 +314,8 @@ function start(): void {
       await mesh.createLodSplats();
       if (current !== mesh) return; // another scene was loaded meanwhile
     }
-    const levels = qualityLevels(settings, total);
-    adaptive = levels.length > 1 ? new AdaptiveQuality(levels, optionsForTarget(params.target)) : null;
+    const axes = qualityAxes(settings, total);
+    adaptive = axes.ratios.length + axes.budgets.length > 2 ? new AdaptiveQuality(axes, optionsForTarget(params.target)) : null;
     renderer.setPixelRatio(maxRatio);
     controls.setScene(frame);
     controls.setMode(params.mode);
@@ -340,7 +352,8 @@ function start(): void {
         lod: settings.lod,
         budget: () => (adaptive ? adaptive.budget : settings.budget),
         level: () => adaptive?.level ?? 0,
-        levels: adaptive?.levels.length ?? 1,
+        levels: adaptive?.levels ?? 1,
+        bottleneck: () => adaptive?.bottleneck ?? null,
         pixelRatio: () => renderer.getPixelRatio(),
         renderedSplats: () => mesh.numSplats,
       },

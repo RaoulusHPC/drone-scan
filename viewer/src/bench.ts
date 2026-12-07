@@ -7,9 +7,10 @@
 
 import type { SceneFrame, Vec3 } from "./frame";
 
-/** Warm-up before measuring, in s: long enough for the adaptive resolution to step from 2 down
- *  to 1 (about one step per second, adaptive.ts). Not part of the numbers. */
-export const BENCH_WARMUP = 6;
+/** Warm-up before measuring, in s: long enough for the adaptive quality to settle (KAN-95: each
+ *  step with its gain measurement takes about 2.5 s; the device models of adaptive.test.ts at
+ *  17-20 fps need up to about 12 s). Not part of the numbers. */
+export const BENCH_WARMUP = 12;
 /** Phases of the flight, in s: turn around, look up/down, circle from outside. */
 export const BENCH_TURN = 8;
 export const BENCH_TILT = 4;
@@ -134,6 +135,8 @@ const de = (value: number, digits = 0): string =>
 
 export interface BenchContext {
   readonly splats: number;
+  /** Size of the scene file in bytes (KAN-95: compare models), null if unknown. */
+  readonly fileBytes?: number | null;
   /** Lowest splat budget used during the flight, null = all splats throughout. */
   readonly budget: number | null;
   readonly render: string;
@@ -141,6 +144,8 @@ export interface BenchContext {
   readonly ratio: readonly [number, number];
   /** Lowest and highest quality level (KAN-95, 0 = full quality). */
   readonly levels: readonly [number, number];
+  /** Axes of the adaptive quality whose step brought no gain (KAN-95), e.g. ["Pixel-Ratio"]. */
+  readonly noEffect?: readonly string[];
   readonly version: string;
 }
 
@@ -150,7 +155,7 @@ export function benchReport(s: BenchSummary, c: BenchContext): string {
   const levels = c.levels[0] === c.levels[1] ? `${c.levels[0]}` : `${c.levels[0]}–${c.levels[1]}`;
   return [
     `Messfahrt (${BENCH_SECONDS} s): fps ${de(s.fps, 1)} · min ${s.min === null ? "–" : de(s.min)} · p95 ${de(s.p95Ms)} ms`,
-    `Splats ${de(c.splats)} · Budget ${c.budget === null ? "alle" : de(c.budget)} · Pixel-Ratio ${ratio} · Stufe ${levels}`,
+    `Splats ${de(c.splats)}${c.fileBytes ? ` (${de(c.fileBytes / 1024 / 1024, 1)} MB)` : ""} · Budget ${c.budget === null ? "alle" : de(c.budget)} · Pixel-Ratio ${ratio} · Stufe ${levels}${c.noEffect?.length ? ` · ohne Wirkung: ${c.noEffect.join(", ")}` : ""}`,
     `render=${c.render} · ${c.version}`,
   ].join("\n");
 }
