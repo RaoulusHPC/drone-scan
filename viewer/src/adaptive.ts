@@ -5,9 +5,9 @@
 // with hysteresis. Pure logic.
 //
 // Single long frames (sorting, LoD switches, a stalled software renderer: once 12 s in CI) are not
-// load: per window of about one second, frames longer than OUTLIER_FACTOR x the median are left
-// out, and lowering needs two windows in a row below the minimum (or a mean below the target over
-// several windows). The frame rate is measured only while the camera moves; standing still shows
+// load: per window of about one second, the longest frame is left out if it took more than
+// outlierFactor x the median (one only: recurring hitches are load), and lowering needs two
+// windows in a row below the minimum (or a mean below the target over several windows). The frame rate is measured only while the camera moves; standing still shows
 // the full pixel ratio (the splat budget stays, switching it costs a frame of its own).
 
 export interface QualityLevel {
@@ -25,13 +25,17 @@ export interface AdaptiveOptions {
    *  lowers the cost by stepCost, so a step down from just below targetFps lands at about
    *  targetFps / stepCost: raiseFps must lie above that (hysteresis). */
   readonly raiseFps: number;
-  /** Cost factor of one pixel ratio step (0.85^2); used to skip several levels when far too slow. */
+  /** Lower only below targetFps x this: a display capped at the target (30 Hz) is not too slow. */
+  readonly meanTolerance: number;
+  /** Cost factor of one pixel ratio step (RATIO_STEP^2); used to skip several levels when far too slow. */
   readonly stepCost: number;
   /** Measurement window, in s, and the frames it needs at least (a median needs a few). */
   readonly windowSeconds: number;
   readonly windowFrames: number;
-  /** Frames longer than this multiple of the window's median are outliers, not load. */
+  /** Frames longer than this multiple of the window's median are outliers, not load ... */
   readonly outlierFactor: number;
+  /** ... at most this many per window (the longest). */
+  readonly maxOutliers: number;
   /** Lower after this many windows in a row below minFps, or when the mean of the last
    *  meanWindows windows is below targetFps. */
   readonly lowerWindows: number;
@@ -43,30 +47,35 @@ export interface AdaptiveOptions {
   readonly settleSeconds: number;
   /** Standing still this long shows the full pixel ratio, in s. */
   readonly stillSeconds: number;
-  /** A level that is left again right after it was reached from below (within probeSeconds) is
-   *  locked for lockSeconds, doubled on every repeat: no pendulum, e.g. between LoD on and off. */
-  readonly probeSeconds: number;
+  /** A level reached from below is on probation until probeWindows windows were measured on it
+   *  (counted while moving, pauses do not end it). Left during probation, it is locked for
+   *  lockSeconds, doubled on every repeat: no pendulum, e.g. between LoD on and off. */
+  readonly probeWindows: number;
   readonly lockSeconds: number;
 }
 
 export const TARGET_FPS = 30;
 export const MIN_FPS = 24;
 export const RAISE_FPS = 45;
+/** Pixel ratio step of the quality ladder (render.ts): one step changes the pixel count by 0.72. */
+export const RATIO_STEP = 0.85;
 
 export const DEFAULT_ADAPTIVE: AdaptiveOptions = {
   targetFps: TARGET_FPS,
   minFps: MIN_FPS,
   raiseFps: RAISE_FPS,
-  stepCost: 0.85 ** 2,
+  meanTolerance: 0.95,
+  stepCost: RATIO_STEP ** 2,
   windowSeconds: 1,
   windowFrames: 3,
   outlierFactor: 4,
+  maxOutliers: 1,
   lowerWindows: 2,
   meanWindows: 3,
   raiseWindows: 3,
   settleSeconds: 1,
   stillSeconds: 0.5,
-  probeSeconds: 5,
+  probeWindows: 4,
   lockSeconds: 30,
 };
 
@@ -87,11 +96,14 @@ interface WindowResult {
   readonly seconds: number;
 }
 
-/** Frames and time of `times` (frame durations in s) without frames above factor x median. */
-export function robustWindow(times: readonly number[], outlierFactor: number): WindowResult {
+/** Frames and time of `times` (frame durations in s) without the longest `maxOutliers` frames
+ *  above factor x median. */
+export function robustWindow(times: readonly number[], outlierFactor: number, maxOutliers: number): WindowResult {
   const sorted = [...times].sort((a, b) => a - b);
   const median = sorted[Math.floor((sorted.length - 1) / 2)] as number;
-  const kept = times.filter((t) => t <= outlierFactor * median);
+  let drop = 0;
+  while (drop < maxOutliers && (sorted[sorted.length - 1 - drop] as number) > outlierFactor * median) drop++;
+  const kept = sorted.slice(0, sorted.length - drop);
   return { frames: kept.length, seconds: kept.reduce((s, t) => s + t, 0) };
 }
 
@@ -106,8 +118,9 @@ export class AdaptiveQuality {
   private settle = 0;
   private stillFor = 0;
   private _changes = 0;
-  /** When each level was last reached from below, and until when (and how often) it is locked. */
-  private raisedAt = new Map<number, number>();
+  /** Level on probation after a raise and the windows measured on it since; until when (and how
+   *  often) each level is locked. */
+  private probation: { level: number; windows: number } | null = null;
   private lockedUntil = new Map<number, number>();
   private locks = new Map<number, number>();
 
@@ -169,7 +182,7 @@ export class AdaptiveQuality {
     this.window.push(dt);
     this.windowTime += dt;
     if (this.windowTime < o.windowSeconds || this.window.length < o.windowFrames) return;
-    this.results.push(robustWindow(this.window, o.outlierFactor));
+    this.results.push(robustWindow(this.window, o.outlierFactor, o.maxOutliers));
     this.window = [];
     this.windowTime = 0;
     this.decide();
@@ -182,7 +195,8 @@ export class AdaptiveQuality {
     const below = last(o.lowerWindows);
     const recent = last(o.meanWindows);
     const mean = recent.length > 0 ? fpsOf(recent.reduce((a, w) => ({ frames: a.frames + w.frames, seconds: a.seconds + w.seconds }))) : Infinity;
-    const lower = (below.length > 0 && below.every((w) => fpsOf(w) < o.minFps)) || mean < o.targetFps;
+    const lower = (below.length > 0 && below.every((w) => fpsOf(w) < o.minFps)) || mean < o.targetFps * o.meanTolerance;
+    if (this.probation && !lower && ++this.probation.windows >= o.probeWindows) this.probation = null;
     if (lower && this._level < this.levels.length - 1) {
       // far too slow (e.g. software rendering): several levels at once, one per factor stepCost
       const fps = Math.min(mean, ...below.map(fpsOf));
@@ -195,15 +209,16 @@ export class AdaptiveQuality {
     if (above.length > 0 && above.every((w) => fpsOf(w) > o.raiseFps) && this._level > 0) {
       const next = this._level - 1;
       if ((this.lockedUntil.get(next) ?? -Infinity) > this.now) return;
-      this.raisedAt.set(next, this.now);
       this.change(next);
+      this.probation = { level: next, windows: 0 };
     }
   }
 
-  /** Leaving a level soon after it was reached from below: lock it (doubling on repeats). */
+  /** Leaving a level on probation: lock it (doubling on repeats). */
   private lockIfProbe(): void {
-    const at = this.raisedAt.get(this._level);
-    if (at === undefined || this.now - at > this.options.probeSeconds) return;
+    const probe = this.probation;
+    this.probation = null;
+    if (probe?.level !== this._level) return;
     const n = (this.locks.get(this._level) ?? 0) + 1;
     this.locks.set(this._level, n);
     this.lockedUntil.set(this._level, this.now + this.options.lockSeconds * 2 ** (n - 1));

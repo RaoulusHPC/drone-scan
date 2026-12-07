@@ -37,6 +37,8 @@ describe("qualityLevels (KAN-95)", () => {
     const ratios = levels.filter((l) => l.budget === null).map((l) => l.ratio);
     expect(ratios.at(-1)).toBe(1);
     for (let i = 1; i < ratios.length; i++) expect(ratios[i]).toBeLessThan(ratios[i - 1] as number);
+    // no wasted level: every step lowers the pixel ratio by at least 5 % (2 -> 1.7 -> ... -> 1)
+    for (let i = 1; i < ratios.length; i++) expect((ratios[i] as number) / (ratios[i - 1] as number)).toBeLessThan(0.96);
     // budgets at or above the scene size would change nothing
     expect(levels.filter((l) => l.budget !== null).map((l) => l.budget)).toEqual([350_000]);
   });
@@ -75,6 +77,20 @@ describe("AdaptiveQuality (KAN-95)", () => {
     run(q, () => 1 / 31, 60, hitch);
     expect(q.level).toBe(0);
     expect(q.changes).toBe(0);
+  });
+
+  it("treats recurring hitches as load, not as outliers", () => {
+    /** Given 16 ms frames with a 100 ms hitch every third frame (about 23 fps), When the camera moves for 10 s, Then the level drops. */
+    const q = new AdaptiveQuality(phoneLevels());
+    run(q, () => 0.016, 10, (i) => (i % 3 === 2 ? 0.084 : 0));
+    expect(q.level).toBeGreaterThan(0);
+  });
+
+  it("does not walk down the ladder on a display capped at 30 Hz", () => {
+    /** Given frames at exactly 30 Hz with jitter whatever the level, When the camera moves for 60 s, Then nothing is reduced. */
+    const q = new AdaptiveQuality(phoneLevels());
+    run(q, () => 1 / 30, 60, (i) => (i % 2 === 0 ? 0.0015 : -0.0015));
+    expect(q.level).toBe(0);
   });
 
   it("lowers the quality on a slow device until the target is held", () => {
@@ -150,6 +166,22 @@ describe("AdaptiveQuality (KAN-95)", () => {
     expect(q.level).toBe(1);
   });
 
+  it("keeps the pendulum lock when the camera pauses between tries", () => {
+    /** Given the same device moving 6 s and standing 3 s in turn, When 300 s pass, Then full quality is tried rarely. */
+    const levels: QualityLevel[] = [
+      { ratio: 1, budget: null },
+      { ratio: 1, budget: 350_000 },
+    ];
+    const d: Device = ({ budget }) => (budget === null ? 1 / 26 : 1 / 46);
+    const q = new AdaptiveQuality(levels);
+    for (let i = 0; i < 300 / 9; i++) {
+      run(q, d, 6);
+      run(q, d, 3, () => 0, false);
+    }
+    // locks of 30, 60, 120 s: at most 4 tries (2 changes each) plus the first drop
+    expect(q.changes).toBeLessThanOrEqual(1 + 2 * 4);
+  });
+
   it("shows the full pixel ratio while still and measures afresh after moving again", () => {
     /** Given a lowered level, When the camera stands still for 0.5 s, Then the full ratio and the same budget; When it moves, Then the learned level. */
     const q = new AdaptiveQuality(phoneLevels());
@@ -192,10 +224,12 @@ describe("AdaptiveQuality (KAN-95)", () => {
 
 describe("robustWindow (KAN-95)", () => {
   it("leaves out frames far above the median", () => {
-    const w = robustWindow([0.02, 0.02, 12, 0.02, 0.5], 4);
-    expect(w.frames).toBe(3);
-    expect(w.seconds).toBeCloseTo(0.06);
+    const w = robustWindow([0.02, 0.02, 12, 0.02, 0.02], 4, 1);
+    expect(w.frames).toBe(4);
+    expect(w.seconds).toBeCloseTo(0.08);
+    // at most maxOutliers: a second long frame counts
+    expect(robustWindow([0.02, 0.02, 12, 0.02, 0.5], 4, 1).seconds).toBeCloseTo(0.56);
     // slow throughout: nothing is an outlier
-    expect(robustWindow([1, 1.2, 0.9], 4).frames).toBe(3);
+    expect(robustWindow([1, 1.2, 0.9], 4, 1).frames).toBe(3);
   });
 });

@@ -421,11 +421,11 @@ test("keeps full quality on a phone that meets the target (KAN-95)", async ({ pa
   expect(start.levels).toBeGreaterThan(1);
   expect(start.budget).toBeNull();
   const report = await benchDone(page);
-  expect(report).toContain("Budget alle");
-  expect(report).toContain("Stufe 0\n");
+  // during the measured flight: all splats at the full pixel ratio (Pixel 7: 2)
+  const full = Math.min(dpr, 2).toFixed(2).replace(".", ",");
+  expect(report).toContain(`Budget alle · Pixel-Ratio ${full} · Stufe 0\n`);
   const r = await renderProbe(page);
   expect(r.level).toBe(0);
-  expect(r.ratio).toBe(Math.min(dpr, 2));
   expect(r.rendered).toBe(r.splats);
 });
 
@@ -442,12 +442,15 @@ test("lowers pixel ratio and splat budget on a throttled phone (KAN-95)", async 
   // the rule measures only while the camera moves: a held key moves it in every frame (orbit
   // mode, no collision); it needs a few frames per window, so wait for the state, not for a time
   await page.keyboard.down("KeyD");
-  await expect.poll(async () => (await renderProbe(page)).level, { timeout: 90_000 }).toBe(levels - 1);
-  const r = await renderProbe(page);
-  expect(r.ratio).toBe(1);
-  expect(r.budget).not.toBeNull();
-  await expect.poll(async () => (await renderProbe(page)).rendered, { timeout: 30_000 }).toBeLessThan(r.splats);
-  await page.keyboard.up("KeyD");
+  try {
+    await expect.poll(async () => (await renderProbe(page)).level, { timeout: 90_000 }).toBe(levels - 1);
+    const r = await renderProbe(page);
+    expect(r.ratio).toBe(1);
+    expect(r.budget).not.toBeNull();
+    await expect.poll(async () => (await renderProbe(page)).rendered, { timeout: 30_000 }).toBeLessThan(r.splats);
+  } finally {
+    await page.keyboard.up("KeyD");
+  }
 });
 
 test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page, isMobile }) => {

@@ -5,7 +5,7 @@
 // near the camera, coarser far away). `render=max`: as before KAN-87 (pixel ratio up to 2, all
 // splats), the baseline for before/after measurements. `budget` and `dpr` override for tests.
 
-import type { QualityLevel } from "./adaptive";
+import { type QualityLevel, RATIO_STEP } from "./adaptive";
 import { DPR_RANGE, type ViewerParams } from "./params";
 
 /** Highest pixel ratio (phones report 3; splat cost grows with the pixel count). */
@@ -50,19 +50,19 @@ export function renderSettings(
   };
 }
 
-/** Pixel ratio step of the adaptive quality (one step changes the pixel count by 0.72). */
-export const RATIO_STEP = 0.85;
-
 /**
  * Quality ladder for a scene of `splats` splats, best first: the pixel ratio from the highest
- * down to the lowest in steps of RATIO_STEP, then (at the lowest ratio) the budgets below the
+ * down to the lowest in steps of RATIO_STEP (a last step of under 5 % merges into the lowest),
+ * then (at the lowest ratio) the budgets below the
  * scene size. A scene smaller than every budget still gets the smallest one: LoD then only
  * drops splats below LOD_RENDER_SCALE pixels.
  */
+const MERGE_LAST = 1.05;
+
 export function qualityLevels(settings: RenderSettings, splats: number): QualityLevel[] {
   const [lo, hi] = settings.pixelRatio;
   const ratios = [hi];
-  for (let r = hi * RATIO_STEP; ratios[ratios.length - 1] as number > lo; r *= RATIO_STEP) ratios.push(Math.max(lo, r));
+  for (let r = hi * RATIO_STEP; ratios[ratios.length - 1] as number > lo; r *= RATIO_STEP) ratios.push(r < lo * MERGE_LAST ? lo : r);
   const levels: QualityLevel[] = ratios.map((ratio) => ({ ratio, budget: settings.budget }));
   if (settings.budgets.length > 0) {
     const below = settings.budgets.filter((b) => b < splats);
