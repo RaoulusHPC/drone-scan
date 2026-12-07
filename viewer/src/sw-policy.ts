@@ -6,7 +6,7 @@
 export const CACHE_PREFIX = "drone-scan-shell-";
 
 /** Pages and files cached on install so the installed app starts without the server. */
-export const SHELL = ["./", "./index.html", "./upload.html", "./scans.html", "./process.html", "./manifest.webmanifest", "./icon.svg"];
+export const SHELL = ["./", "./index.html", "./upload.html", "./scans.html", "./process.html", "./guide.html", "./manifest.webmanifest", "./icon.svg"];
 
 const PRIVATE_PATHS = /\/(api|scan)\/|\/pair$|\/ca\.crt$|\.(spz|ply)$/;
 

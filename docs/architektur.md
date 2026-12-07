@@ -366,6 +366,7 @@ flowchart LR
 
 ### 8.2 Aufnahmequalität (Capture Guidance)
 - Vor dem Flug zeigt der Viewer eine Checkliste: Licht an, Türen offen, Spiegel/Glas notieren, 2–4 AprilTags auslegen, langsam fliegen (≤ 0,5 m/s), Wände in 1–1,5 m Abstand, jeden Raum einmal umrunden, Türdurchgänge doppelt.
+- Umsetzung (KAN-66, US-051): Die PWA-Seite `guide.html` („Vor dem Flug“, verlinkt von Upload und Scan-Übersicht) zeigt die Checkliste zum Abhaken (Licht, Türen, AprilTags, Propellerschutz, Akku, langsam fliegen) und eine Flugmuster-Grafik (Raum umrunden, Türdurchgang hin und zurück). Texte und Grenzwerte liefert `GET /api/capture-guide` (`ingest.guide`) aus denselben Sätzen (`ingest.hints`) und Profilwerten (`ingest.max_turn_deg_s`), die auch die Ampel nach dem Upload verwendet. So widersprechen sich Rat und Warnung nie. Häkchen und die letzte Antwort bleiben auf dem Gerät (localStorage), damit die Checkliste in der Wohnung auch ohne Server funktioniert. Drohnenspezifische Punkte werden nach US-050 (KAN-65) nachgeschärft.
 - Nach dem Upload bewertet `ingest` je Flug Schärfe, Belichtung, Bewegungsgeschwindigkeit, Abdeckung (grob), Textur und Drehgeschwindigkeit (KAN-99) in `ingest/<flight_id>/quality.json` (Ampel grün/gelb/rot je Kriterium, Handlungsempfehlungen auf Deutsch). `ingest/manifest.json` (`metrics.quality`) fasst alle Flüge eines Scans zu einer Gesamtampel zusammen; der Viewer zeigt sie als Ampel mit Hinweisen an (US-019/KAN-34, Darstellung KAN-43).
 
 ### 8.3 Reproduzierbarkeit & Caching

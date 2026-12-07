@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#101418" />
+    <meta name="description" content="Checkliste und Flugmuster vor dem Flug" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <title>drone-scan Vor dem Flug</title>
+  </head>
+  <body class="upload-page guide-page" data-state="loading">
+    <main>
+      <h1>Vor dem Flug</h1>
+      <p class="lead">Mit dieser Checkliste gelingt die Aufnahme meist beim ersten Versuch. Die Werte sind dieselben, die der Server nach dem Upload prüft.</p>
+
+      <p id="guide-loading" role="status">Checkliste wird geladen …</p>
+      <p id="guide-saved" class="saved-note" role="status" hidden></p>
+
+      <div id="guide-error" role="alert" hidden>
+        <p id="guide-error-text"></p>
+        <ul id="guide-error-hints"></ul>
+      </div>
+
+      <section id="guide-content" hidden>
+        <h2>Checkliste</h2>
+        <ul id="checklist" aria-label="Checkliste"></ul>
+        <p id="guide-progress" role="status" aria-live="polite"></p>
+        <p class="actions"><button id="reset-button" type="button" class="button">Alle Häkchen entfernen</button></p>
+
+        <h2>Flugmuster</h2>
+        <figure id="pattern">
+          <svg id="pattern-graphic" viewBox="0 0 340 220" role="img" aria-labelledby="pattern-title">
+            <title id="pattern-title">Flugmuster: jeden Raum einmal umrunden, Türdurchgang hin und zurück</title>
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 0 L10 5 L0 10 z" class="arrow-head" />
+              </marker>
+            </defs>
+            <!-- two rooms sharing a wall with a doorway -->
+            <path class="wall" d="M10 10 H330 V210 H10 Z M180 10 V90 M180 130 V210" />
+            <!-- path around each room at wall distance -->
+            <rect class="route" x="35" y="35" width="120" height="150" rx="14" />
+            <path class="route" d="M95 35 H45" marker-end="url(#arrow)" />
+            <rect class="route" x="205" y="35" width="100" height="150" rx="14" />
+            <path class="route" d="M255 185 H295" marker-end="url(#arrow)" />
+            <!-- doorway twice: there and back -->
+            <path class="door" d="M150 104 H210" marker-end="url(#arrow)" />
+            <path class="door" d="M150 116 H210" marker-start="url(#arrow)" />
+            <!-- wall distance -->
+            <path class="measure" d="M10 160 H35" />
+            <text id="label-wall" class="label" x="40" y="164"></text>
+            <text id="label-speed" class="label" x="45" y="60"></text>
+            <text id="label-turn" class="label" x="45" y="76"></text>
+            <text class="label" x="183" y="150">2×</text>
+          </svg>
+          <figcaption>
+            <ol id="pattern-steps"></ol>
+          </figcaption>
+        </figure>
+      </section>
+
+      <p class="back"><a href="./upload.html">Video hochladen</a> · <a href="./scans.html">Alle Scans</a></p>
+
+      <footer id="about">
+        <p id="about-license">drone-scan steht unter der GNU Affero General Public License, Version 3 oder neuer (AGPL-3.0-or-later).</p>
+        <p id="about-version"></p>
+        <p><a id="source-link" href="https://github.com/RaoulusHPC/drone-scan" rel="noopener noreferrer">Quellcode ansehen</a></p>
+      </footer>
+    </main>
+
+    <noscript>Für die Checkliste wird JavaScript benötigt. Abhilfe: JavaScript im Browser aktivieren.</noscript>
+    <script type="module" src="./src/guide.ts"></script>
+  </body>
+</html>
