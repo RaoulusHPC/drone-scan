@@ -178,11 +178,15 @@ codes:
     cause: >-
       Mehrere Flüge haben keinen gemeinsamen Bereich (kein Bildpaar zweier Flüge passt
       zusammen), und die größte verbundene Gruppe erreicht nicht die nötigen 80 % der
-      Einzelbilder. Die Stufe bricht vor dem Mapper ab (Messwerte unter metrics.flight_groups).
+      Einzelbilder. Die Stufe bricht vor dem Mapper ab (Messwerte unter metrics.flight_groups,
+      Stelle für den Brückenflug unter metrics.bridges).
     hints:
       - >-
         Den Türbereich zwischen den Flügen doppelt aufnehmen (der nächste Flug beginnt, wo der
         vorige endete) oder dort einen AprilTag anbringen, der in beiden Flügen zu sehen ist.
+      - >-
+        Brückenflug: einen kurzen weiteren Flug durch die Tür aufnehmen, die die Meldung mit
+        der Zeit in beiden Videos nennt, ihn als weiteren Flug hinzufügen und neu verarbeiten.
   - id: sfm.no_model
     exit_code: 20
     scope: sfm

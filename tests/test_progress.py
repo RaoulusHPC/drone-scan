@@ -97,6 +97,17 @@ def test_sfm_counts_matching_blocks_and_sequential_images(tmp_path: Path) -> Non
     assert read(path) == (MATCH, 30, 200)
 
 
+def test_sfm_matchers_share_the_match_phase_without_running_backwards(tmp_path: Path) -> None:
+    """Given sequential matching followed by the pairs between flights (KAN-38),
+    Then each matcher fills its share of the phase, so the phase only grows."""
+    path = tmp_path / "progress.json"
+    progress = SfmProgress(path, keyframes=200)
+    progress.matcher((0.0, 0.8))("Processing image [100/200]")
+    assert read(path) == (MATCH, 400, 1000)
+    progress.matcher((0.8, 1.0))("I20261207 pairing.cc:10] Processing block [1/4]")
+    assert read(path) == (MATCH, 850, 1000)
+
+
 def test_sfm_sums_registered_keyframes_over_the_models(tmp_path: Path) -> None:
     """Given COLMAP building a second model after the first one (counter starts again),
     Then the map phase counts the keyframes of both models."""
