@@ -79,3 +79,23 @@
   background: rgb(229 72 77 / 12%);
   border-radius: 0.5rem;
 }
+
+/* "Vorschau (schnell)" / "Volle Qualität" (KAN-100) */
+.quality-choice {
+  margin: 0.8rem 0 0;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid var(--muted);
+  border-radius: 0.5rem;
+}
+
+.quality-choice label {
+  display: block;
+  min-height: 2.75rem; /* touch target */
+  padding: 0.3rem 0;
+}
+
+.quality-choice small {
+  display: block;
+  margin-left: 1.6rem;
+  color: var(--muted);
+}

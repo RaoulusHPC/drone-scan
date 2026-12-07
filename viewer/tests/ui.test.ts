@@ -63,6 +63,7 @@ describe("URL parameters", () => {
       target: null,
       asOf: null,
       state: "",
+      preview: false,
     });
   });
 

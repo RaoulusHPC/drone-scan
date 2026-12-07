@@ -26,7 +26,7 @@ import {
   uploadHref,
   walkthroughHref,
 } from "./scans-view";
-import { isOlderModel, modelHref, olderModelText } from "./model-view";
+import { isOlderModel, modelBadge, modelHref, olderModelText } from "./model-view";
 import { processHref } from "./process-view";
 import { UploadError, apiError } from "./upload-client";
 
@@ -135,7 +135,15 @@ function card(scan: ScanSummary): HTMLLIElement {
   remove.addEventListener("click", () => confirmDelete(scan));
   actions.append(remove);
 
-  item.append(node("header", {}, node("h2", { textContent: scan.name }), badge), meta, notes, modelLine, actions, editor(scan), flightsPanel(scan));
+  const header = node("header", {}, node("h2", { textContent: scan.name }), badge);
+  const previewText = modelBadge(scan.model);
+  if (previewText) {
+    // the model in the walkthrough is a quick preview (KAN-100)
+    const preview = node("span", { className: "badge preview-badge", textContent: previewText });
+    preview.dataset["tone"] = "idle";
+    header.append(preview);
+  }
+  item.append(header, meta, notes, modelLine, actions, editor(scan), flightsPanel(scan));
   return item;
 }
 

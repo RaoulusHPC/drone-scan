@@ -7,7 +7,14 @@
 export interface PublishedModel {
   version: string;
   finished: string;
+  /** Computed with the quick preview profile (KAN-100); missing on servers before KAN-100. */
+  preview?: boolean;
 }
+
+/** Badge of a preview model in the overview and on the processing page (KAN-100). */
+export const PREVIEW_BADGE = "Vorschau";
+/** Note of a preview model in the viewer. */
+export const PREVIEW_TEXT = "Vorschau: schnell berechnet, mit weniger Details als die volle Qualität.";
 
 /** Scan states the "Stand vom" note distinguishes (subset of ScanStatus). */
 export type ModelState = "ready" | "queued" | "running" | "failed" | "cancelled" | "interrupted" | "uploaded" | "empty";
@@ -21,6 +28,7 @@ export function modelHref(scanId: string, model: PublishedModel, state: ModelSta
     params.set("asof", model.finished);
     params.set("state", state);
   }
+  if (model.preview) params.set("preview", "1");
   return `./?${params.toString()}`;
 }
 
@@ -50,4 +58,15 @@ export function modelNote(state: string): string {
 /** One line for the overview, the processing page and the viewer. */
 export function olderModelText(finished: string, state: string, timeZone?: string): string {
   return `${asOfText(finished, timeZone)} · ${modelNote(state)}`;
+}
+
+/** The note of the viewer: preview mark and/or the "Stand vom" of an older model; null: none. */
+export function viewerNote(asOf: string | null, state: string, preview: boolean, timeZone?: string): string | null {
+  if (asOf) return `${preview ? `${PREVIEW_BADGE} · ` : ""}${olderModelText(asOf, state, timeZone)}`;
+  return preview ? PREVIEW_TEXT : null;
+}
+
+/** Badge text next to the scan status in the overview; null for a full model or none. */
+export function modelBadge(model: PublishedModel | null | undefined): string | null {
+  return model?.preview ? PREVIEW_BADGE : null;
 }
