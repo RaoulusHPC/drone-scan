@@ -59,6 +59,7 @@ class Job(BaseModel):
     scan_id: str
     stages: list[str]
     profile: str | None = Field(description="Profile of the stages; None: the server's profile.")
+    preview: bool = Field(default=False, description="Started as a quick preview (KAN-100).")
     force: bool
     accept_quality: bool = Field(
         default=False,

@@ -424,3 +424,47 @@ def test_model_file_rejects_every_version_that_is_not_the_fixed_form(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"x")
     assert published.model_file(tmp_path, version, "scene.spz") is None
+
+
+# --- KAN-100: preview marking ----------------------------------------------------------------
+def test_preview_model_is_marked_and_replaced_by_the_full_one(
+    client: TestClient, workspace: Path
+) -> None:
+    """Given a scan computed as a quick preview
+    When the scans are listed, then the full quality is computed
+    Then the first model is marked as preview; the full run publishes a new version without
+    the mark, while the preview version stays served (an open viewer keeps it).
+    """
+    scan_id = new_scan(client, workspace, fake("vorschau"))
+    add_fake_flight(workspace, scan_id)
+    assert wait_for(client, submit(client, scan_id, preview=True)["id"])["status"] == "succeeded"
+    preview = model_of(client, scan_id)
+    assert preview is not None and preview["preview"] is True
+    assert client.get(f"/api/scans/{scan_id}/model").json()["preview"] is True
+
+    set_fake(workspace, scan_id, fake("voll"))
+    assert wait_for(client, submit(client, scan_id)["id"])["status"] == "succeeded"
+
+    full = model_of(client, scan_id)
+    assert full is not None and full["preview"] is False
+    assert full["version"] != preview["version"]
+    assert scene_of(client, scan_id, full["version"]) == b"voll"
+    assert scene_of(client, scan_id, preview["version"]) == b"vorschau"
+
+
+def test_model_without_preview_field_reads_as_full(tmp_path: Path) -> None:
+    """Given a current.json written before KAN-100 (no preview field)
+    When it is read
+    Then the model counts as full quality.
+    """
+    version = "v20261206T000000000000Z-0000aaaa"
+    models = tmp_path / MODEL_DIR
+    (models / version).mkdir(parents=True)
+    (models / version / "scene.spz").write_bytes(b"x")
+    (models / CURRENT).write_text(
+        json.dumps({"version": version, "finished": "2026-12-06T00:00:00Z"})
+    )
+
+    model = current_model(tmp_path)
+
+    assert model is not None and model.preview is False

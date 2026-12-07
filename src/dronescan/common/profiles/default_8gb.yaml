@@ -113,6 +113,7 @@ server: # `drone-scan serve` (KAN-52): REST API + job queue; LAN only with --lan
   lan_session_days: 30 # a paired phone stays paired this long
   lan_pair_failures_per_min: 5 # then /pair answers 429
   oom_retry_profile: low_vram_6gb # exit 30: the queue retries the stage once with it
+  preview_profile: preview_8gb # "Vorschau (schnell)" in the PWA (KAN-100, ADR-0015)
   # Remaining time (KAN-53, KAN-93): start estimate per stage on the GTX 1060, then
   # extrapolated from the progress file of the running stage.
   eta_min_fraction: 0.03 # before: start estimate only (too few samples)

@@ -60,8 +60,10 @@ describe("URL parameters", () => {
       budget: null,
       dpr: null,
       bench: false,
+      target: null,
       asOf: null,
       state: "",
+      preview: false,
     });
   });
 
@@ -82,6 +84,8 @@ describe("URL parameters", () => {
     });
     expect(parseParams("?render=fast&budget=abc&dpr=9", BASE)).toMatchObject({ render: "auto", budget: null, dpr: 3 });
     expect(parseParams("?budget=10&dpr=0.1", BASE)).toMatchObject({ budget: 10_000, dpr: 0.5 });
+    expect(parseParams("?target=60", BASE).target).toBe(60);
+    expect(parseParams("?target=0", BASE).target).toBe(0.1); // KAN-95, clamped to 0.1-120
     // the bench shows its numbers, so it switches the fps overlay on as well
     expect(parseParams("?bench=1", BASE).stats).toBe(true);
   });

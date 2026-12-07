@@ -420,7 +420,9 @@ test("resets the orbit while it still glides (KAN-86 AC 3)", async ({ page, isMo
 
 interface RenderProbe {
   lod: boolean;
-  budget: number | null;
+  budget: () => number | null;
+  level: () => number;
+  levels: number;
   splats: number;
   pixelRatio: () => number;
   renderedSplats: () => number;
@@ -429,8 +431,23 @@ interface RenderProbe {
 const renderProbe = (page: Page) =>
   page.evaluate(() => {
     const v = (window as unknown as { __viewer: RenderProbe }).__viewer;
-    return { lod: v.lod, budget: v.budget, splats: v.splats, ratio: v.pixelRatio(), rendered: v.renderedSplats() };
+    return {
+      lod: v.lod,
+      budget: v.budget(),
+      level: v.level(),
+      levels: v.levels,
+      splats: v.splats,
+      ratio: v.pixelRatio(),
+      rendered: v.renderedSplats(),
+    };
   });
+
+/** Result of the measurement flight (`&bench=1`) once it is done. */
+async function benchDone(page: Page): Promise<string> {
+  const report = page.locator("#bench");
+  await expect(report).toHaveAttribute("data-state", "done", { timeout: 90_000 });
+  return (await report.textContent()) ?? "";
+}
 
 test("limits the rendered splats with &budget= (KAN-87)", async ({ page, isMobile }) => {
   /** Given a splat budget far below the scene size, When the scene renders, Then Spark draws at most about that many splats. */
@@ -458,13 +475,52 @@ test("renders as before KAN-87 with &render=max", async ({ page, isMobile }) => 
   if (isMobile) expect(dpr).toBeGreaterThan(2); // Pixel 7: the old cap of 2 applies
 });
 
-test("uses the splat budget on phones by default (KAN-87)", async ({ page, isMobile }) => {
+test("keeps full quality on a phone that meets the target (KAN-95)", async ({ page, isMobile }) => {
+  /** Given a phone and a target its renderer meets (&target=0.1), When the measurement flight runs, Then all splats at the full pixel ratio throughout. */
   test.skip(!isMobile, "phones only");
-  await page.goto("./?stats=1");
+  test.setTimeout(120_000);
+  // software WebGL under load renders well below 1 fps (CI, parallel runs: 0.8 fps even on a
+  // small canvas), so a "fast phone" is one whose target lies below that; single stalls of
+  // seconds are outliers and must not count
+  await page.setViewportSize({ width: 160, height: 160 });
+  await page.goto("./?bench=1&target=0.1");
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 30_000 });
+  const dpr = await page.evaluate(() => window.devicePixelRatio);
+  const start = await renderProbe(page);
+  expect(start.lod).toBe(true); // prepared for a reduction
+  expect(start.levels).toBeGreaterThan(1);
+  expect(start.budget).toBeNull();
+  const report = await benchDone(page);
+  // during the measured flight: all splats at the full pixel ratio (Pixel 7: 2)
+  const full = Math.min(dpr, 2).toFixed(2).replace(".", ",");
+  expect(report).toContain(`Budget alle · Pixel-Ratio ${full} · Stufe 0\n`);
   const r = await renderProbe(page);
-  expect(r.lod).toBe(true);
-  expect(r.budget).toBe(350_000);
+  expect(r.level).toBe(0);
+  expect(r.rendered).toBe(r.splats);
+});
+
+test("lowers pixel ratio and splat budget on a throttled phone (KAN-95)", async ({ page, isMobile }) => {
+  /** Given a phone with 4x CPU throttling (software WebGL: far below 30 fps), When the camera moves, Then the quality steps down to the splat budget. */
+  test.skip(!isMobile, "phones only");
+  test.setTimeout(120_000);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+  await page.goto("./?stats=1");
+  await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 60_000 });
+  const { levels, level } = await renderProbe(page);
+  expect(level).toBe(0);
+  // the rule measures only while the camera moves: a held key moves it in every frame (orbit
+  // mode, no collision); it needs a few frames per window, so wait for the state, not for a time
+  await page.keyboard.down("KeyD");
+  try {
+    await expect.poll(async () => (await renderProbe(page)).level, { timeout: 90_000 }).toBe(levels - 1);
+    const r = await renderProbe(page);
+    expect(r.ratio).toBe(1);
+    expect(r.budget).not.toBeNull();
+    await expect.poll(async () => (await renderProbe(page)).rendered, { timeout: 30_000 }).toBeLessThan(r.splats);
+  } finally {
+    await page.keyboard.up("KeyD");
+  }
 });
 
 test("runs the measurement flight and shows the numbers (KAN-87)", async ({ page, isMobile }) => {

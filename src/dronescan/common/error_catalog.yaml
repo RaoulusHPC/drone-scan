@@ -410,6 +410,12 @@ codes:
     cause: Das für den Job angegebene Profil gibt es nicht.
     hints:
       - "Abhilfe: ein vorhandenes Profil wählen, z. B. low_vram_6gb (`drone-scan config`)."
+  - id: server.preview_unavailable
+    exit_code: 2
+    scope: server
+    cause: Der Server hat kein Vorschau-Profil (Schlüssel `preview_profile` im Abschnitt `server` des Profils fehlt oder nennt kein vorhandenes Profil).
+    hints:
+      - "Abhilfe: „Volle Qualität“ wählen oder im Serverprofil unter `server:` die Zeile `preview_profile: preview_6gb` eintragen und den Server neu starten."
   - id: server.scan_not_found
     exit_code: 10
     scope: server
