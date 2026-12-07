@@ -25,6 +25,7 @@ from dronescan.common.stage import (
     StageContext,
     StageError,
     load_manifest,
+    require_uncleaned,
 )
 from dronescan.recon.job import PLY_NAME
 from dronescan.recon.stage import SPLAT_DIR, ReconStage
@@ -46,6 +47,8 @@ class CompressStage(Stage):
         recon = scan_dir / ReconStage.name
         manifest = load_manifest(recon / MANIFEST_NAME)
         ply = recon / SPLAT_DIR / PLY_NAME
+        if manifest is not None:
+            require_uncleaned(manifest)  # the cleanup removed the PLY (KAN-64)
         if manifest is None or manifest.status != "ok" or not ply.is_file():
             raise InputMissingError(
                 "Die Szene fehlt: Stufe 'recon' ist nicht erfolgreich gelaufen.",

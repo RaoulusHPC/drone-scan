@@ -26,6 +26,9 @@ export interface ViewerParams {
   /** The model is a quick preview (KAN-100, `preview=1`). */
   readonly preview: boolean;
   readonly render: RenderQuality;
+  /** `render=` value that is neither `auto` nor `max` (shortened; the viewer uses `auto`), so a
+   *  typo shows in the measurement report (KAN-95); null if absent or valid. */
+  readonly renderUnknown: string | null;
   /** Splat budget (Spark LoD) overriding the default; null = default of the render quality. */
   readonly budget: number | null;
   /** Fixed pixel ratio overriding the adaptive one; null = default. */
@@ -81,6 +84,7 @@ export function parseParams(search: string, base: string): ViewerParams {
     mode: q.get("mode") === "walk" ? "walk" : "orbit",
     stats: flagOn(q.get("stats")) || bench,
     render: q.get("render") === "max" ? "max" : "auto",
+    renderUnknown: ["auto", "max", null].includes(q.get("render")) ? null : (q.get("render") as string).slice(0, 20),
     budget: budget === null ? null : Math.round(budget),
     dpr: clampedNumber(q.get("dpr"), DPR_RANGE),
     bench,

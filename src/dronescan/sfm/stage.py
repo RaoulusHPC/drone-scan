@@ -10,6 +10,11 @@ common area stop before the mapper (``sfm.flights_disconnected``) when the large
 group cannot reach the registration minimum; ``sfm.no_model`` names features per image,
 matched pairs and the passages of each video that are not in the model.
 
+Several flights (KAN-38): with sequential matching, pairs between flights (their edges against
+the other flights, `sfm.merge`) are matched in addition, so flights that meet anywhere end up
+in one model. A flight that still stays separate gets a hint for a bridge flight that names
+the place in both videos where they come closest.
+
 The camera model of a flight comes from its camera profile in ``scan.yaml`` (KAN-29), without
 one from ``sfm.camera_model``. Intrinsics of a profile are start values that COLMAP refines.
 The estimated intrinsics are stored per flight as a camera profile in ``sfm/cameras/``.
@@ -46,8 +51,9 @@ from dronescan.common.stage import (
     StageContext,
     StageError,
     load_manifest,
+    require_uncleaned,
 )
-from dronescan.ingest.hints import format_ranges
+from dronescan.ingest.hints import format_ranges, format_time
 from dronescan.ingest.stage import (
     FRAMES_DIR,
     FRAMES_TABLE,
@@ -67,13 +73,16 @@ from dronescan.sfm.colmap import (
     image_id,
 )
 from dronescan.sfm.diagnosis import (
+    Bridge,
     MatchStats,
+    find_bridge,
     flight_groups,
     join_flights,
     pairs_text,
     read_match_stats,
     unregistered_passages,
 )
+from dronescan.sfm.merge import Pair, merge_pairs, pair_list
 from dronescan.sfm.model import ModelReport, SparseModel, list_models, read_cameras, read_report
 from dronescan.sfm.progress import EXTRACT, MAP, MATCH, SfmProgress
 
@@ -83,6 +92,7 @@ CAMERAS_DIR = "cameras"
 _MODELS_DIR = "models"
 _DATABASE = "database.db"
 _IMAGE_LIST = "image_list.txt"
+_MERGE_PAIRS = "merge_pairs.txt"
 _VOCAB_TREE = "vocab_tree.bin"
 _NO_MODEL = "failed to create any sparse model"
 
@@ -127,6 +137,22 @@ LOW_FEATURES_HINT = (
 FEW_PAIRS_HINT = (
     "Nur {pairs} mit genug Übereinstimmungen bei {images} Einzelbildern: "
     "aufeinanderfolgende Bilder überlappen kaum. Langsamer drehen und bewegen."
+)
+BRIDGE_HINT = (
+    "Brückenflug für Flug {flights}: Am ehesten passen Flug {main} bei {main_time} und Flug "
+    "{other} bei {other_time} zusammen (vermutlich dieselbe Tür). Dort einen kurzen weiteren "
+    "Flug aufnehmen: bei {main_time} aus Flug {main} beginnen und langsam durch die Tür bis zur "
+    "Stelle bei {other_time} aus Flug {other} fliegen, dann zurück. Ihn als weiteren Flug "
+    "hinzufügen und neu verarbeiten."
+)
+BRIDGE_ORDER_HINT = (
+    "Brückenflug für Flug {flights}: Kein Bildpaar {verbindet} mit den übrigen Flügen. Einen "
+    "kurzen weiteren Flug aufnehmen, der die Stelle bei {main_time} aus Flug {main} mit der "
+    "Stelle bei {other_time} aus Flug {other} verbindet (vermutlich die Tür dazwischen), "
+    "langsam hin und zurück. Ihn als weiteren Flug hinzufügen und neu verarbeiten."
+)
+BRIDGE_WARNING = (
+    "Flug {flights} {verb} keine Verbindung zum Rest des Modells und {fehlt} {share}darin."
 )
 PASSAGE_HINT = (
     "Flug {flight}: nicht verortet bei {ranges} (Zeit im Video). Diese Stellen langsamer und "
@@ -173,7 +199,8 @@ class _Limits:
 
 class SfmStage(Stage):
     name: ClassVar[str] = "sfm"
-    version: ClassVar[str] = "3"  # 2: camera profiles (KAN-29); 3: diagnosis (KAN-99)
+    # 2: camera profiles (KAN-29); 3: diagnosis (KAN-99); 4: pairs between flights (KAN-38)
+    version: ClassVar[str] = "4"
     uses_gpu: ClassVar[bool] = True
     applies_vram_limit: ClassVar[bool] = False  # COLMAP runs in its own container
 
@@ -199,6 +226,7 @@ class SfmStage(Stage):
                 [INPUT_MISSING_HINT],
                 code="sfm.frames_missing",
             )
+        require_uncleaned(manifest)
         # scan.yaml holds the camera profiles: a changed profile invalidates the result.
         return [scan_file] + [
             ingest / flight.id / part for flight in flights for part in (FRAMES_TABLE, FRAMES_DIR)
@@ -283,14 +311,17 @@ class _Reconstruction:
         self._images = list(times)
         self._groups = groups
         self._stats: MatchStats | None = None
-        self._disconnected: set[str] = set()
+        self._disconnected: set[str] = set()  # named before the mapper
+        self._bridged: set[str] = set()  # in a separate model after the mapper
         self._exhaustive = len(times) <= self._cfg.exhaustive_max_keyframes
+        self._merge = [] if self._exhaustive else _merge_pairs(self._cfg, self._images)
         self._seconds: dict[str, float] = {}
         self._progress = SfmProgress(progress_file(ctx.out_dir), len(times))
 
     def run(self) -> None:
         self._ctx.metrics["keyframes"] = len(self._images)
         self._ctx.metrics["matcher"] = "exhaustive" if self._exhaustive else "sequential+loop"
+        self._ctx.metrics["merge_pairs"] = len(self._merge)
         self._ctx.metrics["seconds"] = self._seconds
         self._ctx.metrics["oom_retry"] = False
         self._features_and_matches()
@@ -326,7 +357,10 @@ class _Reconstruction:
         if len(groups) == 1:
             return
         main = groups[0]
-        hints = [_disconnected(DISCONNECTED_HINT, group, main) for group in groups[1:]]
+        hints = []
+        for group in groups[1:]:
+            hints.append(_disconnected(DISCONNECTED_HINT, group, main))
+            hints += self._bridge(main, group)
         share = sum(keyframes[flight] for flight in main) / len(self._images)
         if share < cfg.min_registration_ratio:
             parts = "; ".join(join_flights(group) for group in groups)
@@ -434,17 +468,47 @@ class _Reconstruction:
             "FeatureMatching.max_num_matches": limits.num_matches,
         }
         self._progress.start(MATCH)
-        on_line = self._progress.matcher()
         if self._exhaustive:
+            on_line = self._progress.matcher()
             result = self._colmap.run("exhaustive_matcher", options, gpu=True, on_line=on_line)
-        else:
-            options["SequentialMatching.overlap"] = self._cfg.sequential_overlap
-            if self._build_vocab_tree():
-                options["SequentialMatching.loop_detection"] = 1
-                options["SequentialMatching.vocab_tree_path"] = f"/sfm/{_VOCAB_TREE}"
-            result = self._colmap.run("sequential_matcher", options, gpu=True, on_line=on_line)
-            (self._work / _VOCAB_TREE).unlink(missing_ok=True)
+            self._record("matching", result)
+            return
+        options["SequentialMatching.overlap"] = self._cfg.sequential_overlap
+        if self._build_vocab_tree():
+            options["SequentialMatching.loop_detection"] = 1
+            options["SequentialMatching.vocab_tree_path"] = f"/sfm/{_VOCAB_TREE}"
+        # Both matchers share the phase in proportion to their pairs (an estimate: the pairs of
+        # the loop detection are not counted).
+        sequential = len(self._images) * self._cfg.sequential_overlap
+        split = sequential / (sequential + len(self._merge))
+        on_line = self._progress.matcher((0.0, split) if self._merge else None)
+        result = self._colmap.run("sequential_matcher", options, gpu=True, on_line=on_line)
+        (self._work / _VOCAB_TREE).unlink(missing_ok=True)
         self._record("matching", result)
+        if self._merge:
+            self._match_between_flights(limits, split)
+
+    def _match_between_flights(self, limits: _Limits, start: float) -> None:
+        """Pairs between flights that sequential matching never compares (KAN-38)."""
+        try:
+            (self._work / _MERGE_PAIRS).write_text(pair_list(self._merge), encoding="utf-8")
+        except OSError as exc:
+            raise StageError(
+                "Ergebnisse konnten nicht geschrieben werden.",
+                [WRITE_HINT],
+                code="common.write_failed",
+            ) from exc
+        options: dict[str, str | int | float] = {
+            "database_path": f"/sfm/{_DATABASE}",
+            "match_list_path": f"/sfm/{_MERGE_PAIRS}",
+            "match_type": "pairs",
+            "FeatureMatching.use_gpu": 1,
+            "FeatureMatching.gpu_index": 0,
+            "FeatureMatching.max_num_matches": limits.num_matches,
+        }
+        on_line = self._progress.matcher((start, 1.0))
+        result = self._colmap.run("matches_importer", options, gpu=True, on_line=on_line)
+        self._record("merge_matching", result)
 
     def _build_vocab_tree(self) -> bool:
         """Vocabulary tree from the scan's own features: no download, no foreign weights."""
@@ -511,6 +575,7 @@ class _Reconstruction:
         total, registered = len(self._images), len(report.image_names)
         ratio = registered / total
         flights = self._per_flight(report)
+        bridge_hints = self._separate_flights(models, report)
         self._ctx.metrics.update(
             registered_images=registered,
             registration_ratio=math.floor(ratio * 10000 + 1e-9) / 10000,
@@ -524,7 +589,7 @@ class _Reconstruction:
                 f"Nur {registered} von {total} Einzelbildern ({_percent(ratio)}) konnten im "
                 "größten Teilmodell verortet werden"
             )
-            hints = self._hints(len(models), flights, report.image_names)
+            hints = bridge_hints + self._hints(len(models), flights, report.image_names)
             if ratio < self._cfg.min_registration_ratio:
                 shutil.rmtree(text_dir)
                 needed = _percent(self._cfg.min_registration_ratio)
@@ -535,10 +600,78 @@ class _Reconstruction:
             self._ctx.warn(f"{message} (Ziel: {goal}). Teile des Modells können fehlen.")
             for hint in hints:
                 self._ctx.hint(hint)
+        else:  # a small flight may be missing although the ratio is reached
+            for hint in bridge_hints:
+                self._ctx.hint(hint)
         sparse = self._work / SPARSE_DIR
         sparse.parent.mkdir()
         text_dir.rename(sparse)
         self._store_cameras(report, sparse)
+
+    def _bridge(self, main: list[str], group: list[str]) -> list[str]:
+        """Hint for a bridge flight from the flights ``main`` to the separate ``group``."""
+        main_images = [image for image in self._images if _flight(image) in main]
+        return self._bridge_between(main_images, group)
+
+    def _bridge_between(self, main_images: list[str], group: list[str]) -> list[str]:
+        """The hint as a list: empty if no keyframe of another flight is on the main side."""
+        other = [image for image in self._images if _flight(image) in group]
+        cross = self._stats.cross_matches if self._stats is not None else {}
+        bridge = find_bridge(cross, self._times, main_images, other)
+        if bridge is None:
+            return []
+        self._ctx.metrics.setdefault("bridges", []).append(
+            {
+                "flights": [bridge.main[0], bridge.other[0]],
+                "times_s": [bridge.main[1], bridge.other[1]],
+                "matches": bridge.matches,
+            }
+        )
+        return [_bridge_hint(bridge, group)]
+
+    def _separate_flights(self, models: list[SparseModel], report: ModelReport) -> list[str]:
+        """Flights that mostly ended up in another partial model than the largest one.
+
+        Each of them gets a warning and a bridge hint; the other models are read as text for
+        their image names only (small models with fewer than ``min_gap_keyframes`` images are
+        skipped: they cannot hold a flight worth naming).
+        """
+        keyframes = Counter(_flight(image) for image in self._images)
+        if len(keyframes) < 2 or len(models) < 2:
+            return []
+        main = Counter(_flight(image) for image in report.image_names)
+        parts = [main]
+        for model in models[1:]:
+            if model.images >= self._cfg.min_gap_keyframes:
+                parts.append(Counter(_flight(image) for image in self._model_images(model)))
+        self._ctx.metrics["model_flights"] = [dict(sorted(part.items())) for part in parts]
+        owners: dict[int, list[str]] = {}
+        for flight in keyframes:
+            if flight in self._disconnected:
+                continue  # already named before the mapper
+            index = max(range(len(parts)), key=lambda i: (parts[i][flight], -i))
+            if index > 0 and parts[index][flight] > 0:
+                owners.setdefault(index, []).append(flight)
+        hints: list[str] = []
+        for group in owners.values():
+            self._bridged.update(group)
+            share = "größtenteils " if any(main[flight] for flight in group) else ""
+            self._ctx.warn(BRIDGE_WARNING.format(share=share, **_flight_words(group)))
+            hints += self._bridge_between(report.image_names, group)
+        return hints
+
+    def _model_images(self, model: SparseModel) -> list[str]:
+        text_dir = self._work / f"part_{model.path.name}"
+        text_dir.mkdir()
+        options: dict[str, str | int | float] = {
+            "input_path": f"/sfm/{_MODELS_DIR}/{model.path.name}",
+            "output_path": f"/sfm/{text_dir.name}",
+            "output_type": "TXT",
+        }
+        self._colmap.run("model_converter", options)
+        names = read_report(text_dir).image_names
+        shutil.rmtree(text_dir)
+        return names
 
     def _store_cameras(self, report: ModelReport, sparse: Path) -> None:
         """Estimated intrinsics per flight as camera profiles (reusable with --camera)."""
@@ -590,7 +723,7 @@ class _Reconstruction:
                 FLIGHT_HINT.format(flight=flight, **counts)
                 for flight, counts in flights.items()
                 if counts["registered"] < cfg.min_registration_ratio * counts["keyframes"]
-                and flight not in self._disconnected  # already named by its own hint
+                and flight not in self._disconnected | self._bridged  # named by their own hints
             ]
         passages = unregistered_passages(self._times, registered, cfg.min_gap_keyframes)
         self._ctx.metrics["unregistered_passages"] = {
@@ -602,19 +735,44 @@ class _Reconstruction:
             )
             for flight, ranges in passages.items()
             # a flight missing as a whole is named by FLIGHT_HINT or its disconnection hint
-            if flight not in self._disconnected and flights[flight]["registered"] > 0
+            if flight not in self._disconnected | self._bridged
+            and flights[flight]["registered"] > 0
         ]
         return hints
 
 
-def _disconnected(template: str, group: list[str], main: list[str]) -> str:
+def _flight_words(group: list[str]) -> dict[str, str]:
     many = len(group) > 1
+    return {
+        "flights": join_flights(group),
+        "verb": "haben" if many else "hat",
+        "fehlt": "fehlen" if many else "fehlt",
+        "verbindet": "verbindet sie" if many else "verbindet ihn",
+    }
+
+
+def _disconnected(template: str, group: list[str], main: list[str]) -> str:
+    others = f"{'den Flügen' if len(main) > 1 else 'Flug'} {join_flights(main)}"
+    return template.format(others=others, **_flight_words(group))
+
+
+def _bridge_hint(bridge: Bridge, group: list[str]) -> str:
+    (main, main_time), (other, other_time) = bridge.main, bridge.other
+    template = BRIDGE_HINT if bridge.matches else BRIDGE_ORDER_HINT
     return template.format(
-        flights=join_flights(group),
-        others=f"{'den Flügen' if len(main) > 1 else 'Flug'} {join_flights(main)}",
-        verb="haben" if many else "hat",
-        fehlt="fehlen" if many else "fehlt",
+        main=main,
+        main_time=format_time(main_time),
+        other=other,
+        other_time=format_time(other_time),
+        **_flight_words(group),
     )
+
+
+def _merge_pairs(cfg: SfmSettings, images: list[str]) -> list[Pair]:
+    flights: dict[str, list[str]] = {}
+    for image in images:
+        flights.setdefault(_flight(image), []).append(image)
+    return merge_pairs(flights, cfg.merge_edge_keyframes, cfg.merge_stride, cfg.merge_max_pairs)
 
 
 def _group_list(index: int) -> str:

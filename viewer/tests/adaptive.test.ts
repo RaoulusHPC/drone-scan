@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from "vitest";
-import { AdaptiveQuality, DEFAULT_ADAPTIVE, type QualityLevel, optionsForTarget, robustWindow } from "../src/adaptive";
-import { qualityLevels, renderSettings } from "../src/render";
+import { AdaptiveQuality, DEFAULT_ADAPTIVE, type QualityAxes, optionsForTarget, robustWindow } from "../src/adaptive";
+import { BENCH_WARMUP } from "../src/bench";
+import { qualityAxes, renderSettings } from "../src/render";
 
-const SPLATS = 538_000;
-/** Ladder of a phone (pixel ratio 2 down to 1, then budgets 350 k at 538 k splats). */
-const phoneLevels = (): QualityLevel[] =>
-  qualityLevels(renderSettings({ render: "auto", budget: null, dpr: null }, { touch: true, devicePixelRatio: 3 }), SPLATS);
+const touch = { touch: true, devicePixelRatio: 3 };
+const auto = { render: "auto", budget: null, dpr: null } as const;
+/** Steps of a phone: pixel ratio 2 down to 1, budgets below the scene size. */
+const phone = (splats: number): QualityAxes => qualityAxes(renderSettings(auto, touch), splats);
 
-/** Frame time (s) of a device: base + perPixelSplat x ratio^2 x share of splats drawn. */
-type Device = (level: QualityLevel) => number;
-function device(base: number, perPixelSplat: number): Device {
-  return ({ ratio, budget }) => base + perPixelSplat * ratio * ratio * (budget === null ? 1 : Math.min(budget, SPLATS) / SPLATS);
+/** Frame time (s) of a device: base + fill x ratio^2 + splat x share of the splats drawn. */
+type Device = (q: AdaptiveQuality) => number;
+function device(splats: number, base: number, fill: number, splat: number): Device {
+  return (q) => base + fill * q.ratio * q.ratio + splat * (q.budget === null ? 1 : Math.min(q.budget, splats) / splats);
 }
+/** 538 k splats (Pixel 8 Pro scene of KAN-87); 1.5 M: a larger scene with all three budgets. */
+const S = 538_000;
+const BIG = 1_500_000;
 
-/** Runs `seconds` of moving frames; `extra(i)` adds time to frame i (hitches). Returns the levels seen. */
+/** Runs `seconds` of frames; `extra(i)` adds time to frame i (hitches). Returns the levels seen. */
 function run(q: AdaptiveQuality, d: Device, seconds: number, extra: (i: number) => number = () => 0, moving = true): number[] {
   const seen: number[] = [];
   for (let t = 0, i = 0; t < seconds; i++) {
-    const dt = d(q.levels[q.level] as QualityLevel) + extra(i);
+    const dt = d(q) + extra(i);
     q.update(dt, moving);
     seen.push(q.level);
     t += dt;
@@ -26,45 +30,34 @@ function run(q: AdaptiveQuality, d: Device, seconds: number, extra: (i: number) 
   return seen;
 }
 
-const fpsAt = (q: AdaptiveQuality, d: Device): number => 1 / d(q.levels[q.level] as QualityLevel);
-
-describe("qualityLevels (KAN-95)", () => {
-  it("starts with full quality and ends with the smallest budget", () => {
-    /** Given a phone, When the ladder is built, Then level 0 is all splats at ratio 2, the pixel ratio falls first, the budget last. */
-    const levels = phoneLevels();
-    expect(levels[0]).toEqual({ ratio: 2, budget: null });
-    expect(levels.at(-1)).toEqual({ ratio: 1, budget: 350_000 });
-    const ratios = levels.filter((l) => l.budget === null).map((l) => l.ratio);
+describe("qualityAxes (KAN-95)", () => {
+  it("starts with full quality and steps the pixel ratio and the budgets below the scene size", () => {
+    /** Given a phone, When the steps are built, Then ratio 2 down to 1 (at least 5 % per step) and all splats down to the budgets below the scene size. */
+    const { ratios, budgets } = phone(S);
+    expect(ratios[0]).toBe(2);
     expect(ratios.at(-1)).toBe(1);
-    for (let i = 1; i < ratios.length; i++) expect(ratios[i]).toBeLessThan(ratios[i - 1] as number);
-    // no wasted level: every step lowers the pixel ratio by at least 5 % (2 -> 1.7 -> ... -> 1)
     for (let i = 1; i < ratios.length; i++) expect((ratios[i] as number) / (ratios[i - 1] as number)).toBeLessThan(0.96);
-    // budgets at or above the scene size would change nothing
-    expect(levels.filter((l) => l.budget !== null).map((l) => l.budget)).toEqual([350_000]);
+    expect(budgets).toEqual([null, 350_000, 200_000]);
+    expect(phone(BIG).budgets).toEqual([null, 1_000_000, 600_000, 350_000, 200_000]);
+    expect(phone(100_000).budgets).toEqual([null, 200_000]); // small scene: LoD drops tiny splats only
   });
 
   it("adapts only the pixel ratio with a fixed budget or on the desktop, only the budget with a fixed dpr", () => {
-    const touch = { touch: true, devicePixelRatio: 3 };
-    const fixed = qualityLevels(renderSettings({ render: "auto", budget: 200_000, dpr: null }, touch), SPLATS);
-    expect(fixed.every((l) => l.budget === 200_000)).toBe(true);
-    const desktop = qualityLevels(renderSettings({ render: "auto", budget: null, dpr: null }, { touch: false, devicePixelRatio: 2 }), SPLATS);
-    expect(desktop.every((l) => l.budget === null)).toBe(true);
-    const dpr = qualityLevels(renderSettings({ render: "auto", budget: null, dpr: 1.5 }, touch), 2_000_000);
-    expect(dpr).toEqual([
-      { ratio: 1.5, budget: null },
-      { ratio: 1.5, budget: 1_000_000 },
-      { ratio: 1.5, budget: 600_000 },
-      { ratio: 1.5, budget: 350_000 },
-    ]);
-    expect(qualityLevels(renderSettings({ render: "max", budget: null, dpr: null }, touch), SPLATS)).toEqual([{ ratio: 2, budget: null }]);
+    expect(qualityAxes(renderSettings({ ...auto, budget: 200_000 }, touch), S).budgets).toEqual([200_000]);
+    expect(qualityAxes(renderSettings(auto, { touch: false, devicePixelRatio: 2 }), S).budgets).toEqual([null]);
+    expect(qualityAxes(renderSettings({ ...auto, dpr: 1.5 }, touch), BIG)).toEqual({
+      ratios: [1.5],
+      budgets: [null, 1_000_000, 600_000, 350_000, 200_000],
+    });
+    expect(qualityAxes(renderSettings({ ...auto, render: "max" }, touch), S)).toEqual({ ratios: [2], budgets: [null] });
   });
 });
 
 describe("AdaptiveQuality (KAN-95)", () => {
   it("keeps full quality on a fast device", () => {
-    /** Given 50 fps at full quality (Pixel 8 Pro, render=max), When the camera moves for 30 s, Then nothing is reduced. */
-    const q = new AdaptiveQuality(phoneLevels());
-    run(q, device(0.004, 0.004), 30); // 20 ms
+    /** Given 50 fps at full quality (Pixel 8 Pro on 06.12., render=max), When the camera moves for 30 s, Then nothing is reduced. */
+    const q = new AdaptiveQuality(phone(S));
+    run(q, () => 0.02, 30);
     expect(q.level).toBe(0);
     expect(q.changes).toBe(0);
     expect(q.budget).toBeNull();
@@ -72,108 +65,217 @@ describe("AdaptiveQuality (KAN-95)", () => {
 
   it("keeps full quality at 31 fps with single long frames (no reaction to outliers)", () => {
     /** Given 31 fps and a 12 s frame plus a 300 ms hitch every 2 s, When the camera moves for 60 s, Then nothing is reduced. */
-    const q = new AdaptiveQuality(phoneLevels());
-    const hitch = (i: number): number => (i === 200 ? 12 : i % 62 === 30 ? 0.3 : 0);
-    run(q, () => 1 / 31, 60, hitch);
-    expect(q.level).toBe(0);
+    const q = new AdaptiveQuality(phone(S));
+    run(q, () => 1 / 31, 60, (i) => (i === 200 ? 12 : i % 62 === 30 ? 0.3 : 0));
     expect(q.changes).toBe(0);
   });
 
   it("treats recurring hitches as load, not as outliers", () => {
-    /** Given 16 ms frames with a 100 ms hitch every third frame (about 23 fps), When the camera moves for 10 s, Then the level drops. */
-    const q = new AdaptiveQuality(phoneLevels());
-    run(q, () => 0.016, 10, (i) => (i % 3 === 2 ? 0.084 : 0));
+    /** Given 16 ms frames with a 100 ms hitch every third frame at ratio 2 (about 23 fps, pixel bound), When the camera moves for 10 s, Then the quality drops. */
+    const q = new AdaptiveQuality(phone(S));
+    run(q, (a) => 0.004 * a.ratio * a.ratio, 10, (i) => (i % 3 === 2 ? 0.021 * q.ratio * q.ratio : 0));
     expect(q.level).toBeGreaterThan(0);
   });
 
-  it("does not walk down the ladder on a display capped at 30 Hz", () => {
-    /** Given frames at exactly 30 Hz with jitter whatever the level, When the camera moves for 60 s, Then nothing is reduced. */
-    const q = new AdaptiveQuality(phoneLevels());
-    run(q, () => 1 / 30, 60, (i) => (i % 2 === 0 ? 0.0015 : -0.0015));
+  it("keeps full quality on a display capped at 30 Hz", () => {
+    /** Given frames at 30 Hz with jitter whatever the quality, When the camera moves for 60 s, Then full quality at the end, a try per axis and at most one more after 30 s. */
+    const q = new AdaptiveQuality(phone(S));
+    run(q, () => 1 / 30, 60, (i) => (i % 2 === 0 ? 0.0015 : -0.0015 + (i % 7 === 0 ? 0.002 : 0)));
     expect(q.level).toBe(0);
+    expect(q.changes).toBeLessThanOrEqual(3 + 3); // both axes tried, once more after 30 s
   });
 
-  it("lowers the quality on a slow device until the target is held", () => {
-    /** Given 20 fps at full quality, When the camera moves for 20 s, Then the level drops and the device reaches >= 30 fps. */
-    const slow = device(0.006, 0.011); // ratio 2: 50 ms, ratio 1: 17 ms
-    const q = new AdaptiveQuality(phoneLevels());
+  it("lowers the pixel ratio on a pixel-bound device and keeps all splats", () => {
+    /** Given 20 fps at ratio 2, cost mostly per pixel, When the camera moves for 20 s, Then the ratio drops, all splats stay and >= 30 fps. */
+    const d = device(S, 0.006, 0.011, 0.002);
+    const q = new AdaptiveQuality(phone(S));
+    run(q, d, 20);
+    expect(q.ratio).toBeLessThan(2);
+    expect(q.budget).toBeNull();
+    expect(1 / d(q)).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
+  });
+
+  it("lowers the budget on a splat-bound device and keeps the full pixel ratio (PO test 07.12.)", () => {
+    /** Given about 19 fps that hardly changes with the pixel ratio (a larger scene), When the camera moves for 20 s, Then the ratio step is taken back, the budget drops and >= 30 fps. */
+    const d = device(BIG, 0.01, 0.002, 0.035);
+    const q = new AdaptiveQuality(phone(BIG));
+    run(q, d, 20);
+    expect(q.bottleneck).toEqual({ ratio: false, budget: true });
+    expect(q.ratio).toBe(2);
+    expect(q.budget).not.toBeNull();
+    expect(1 / d(q)).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
+  });
+
+  it("settles within the warm-up of the measurement flight", () => {
+    /** Given a splat-bound, a pixel-bound and a mixed device at 17-20 fps (PO test 07.12.: about 20 fps), When BENCH_WARMUP seconds pass, Then the target is held already; a mixed device at 14 fps 4 s later. */
+    const devices: [string, Device, QualityAxes, number][] = [
+      ["splat-bound", device(BIG, 0.01, 0.002, 0.035), phone(BIG), BENCH_WARMUP],
+      ["pixel-bound", device(S, 0.006, 0.011, 0.002), phone(S), BENCH_WARMUP],
+      ["mixed", device(BIG, 0.008, 0.006, 0.025), phone(BIG), BENCH_WARMUP],
+      ["mixed, 14 fps", device(BIG, 0.008, 0.008, 0.03), phone(BIG), BENCH_WARMUP + 4],
+    ];
+    for (const [name, d, axes, seconds] of devices) {
+      const q = new AdaptiveQuality(axes);
+      expect(1 / d(q), name).toBeLessThan(21);
+      run(q, d, seconds);
+      expect(1 / d(q), name).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
+    }
+  });
+
+  it("stays at full quality when neither axis helps", () => {
+    /** Given 3 fps whatever the quality (e.g. a stalled renderer), When the camera moves for 60 s, Then the tried steps are taken back and tried again only after 30 s. */
+    const q = new AdaptiveQuality(phone(S));
+    run(q, () => 0.33, 60);
+    expect(q.level).toBe(0);
+    expect(q.changes).toBeLessThanOrEqual(3 + 3); // both axes tried, once more after 30 s
+  });
+
+  it("finds the helping axis when the load rises after a long good phase (warm device)", () => {
+    /** Given 60 s at 38 fps, then the device gets twice as slow (pixel bound), When the camera moves on, Then the pixel ratio drops and >= 30 fps. */
+    const fast = device(S, 0.003, 0.0055, 0.001);
+    const slow = device(S, 0.006, 0.011, 0.002);
+    const q = new AdaptiveQuality(phone(S));
+    run(q, fast, 60);
+    expect(q.level).toBe(0);
     run(q, slow, 20);
-    expect(q.level).toBeGreaterThan(0);
-    expect(q.budget).toBeNull(); // the pixel ratio alone is enough here
-    expect(fpsAt(q, slow)).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
+    expect(q.bottleneck.ratio).toBe(true);
+    expect(q.ratio).toBeLessThan(2);
+    expect(1 / slow(q)).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
   });
 
-  it("uses the splat budget when the pixel ratio is not enough", () => {
-    /** Given 22 fps even at pixel ratio 1 with all splats, When the camera moves, Then the budget applies and the target is held. */
-    const heavy = device(0.008, 0.037); // ratio 1, all splats: 45 ms; 350 k: 32 ms
-    const q = new AdaptiveQuality(phoneLevels());
-    run(q, heavy, 30);
+  it("tries an axis again once the frame rate has changed (verdict expires)", () => {
+    /** Given a splat-bound device (pixel ratio judged useless), When it becomes pixel bound and slow, Then the pixel ratio is lowered after all. */
+    const q = new AdaptiveQuality(phone(BIG));
+    const splatBound = device(BIG, 0.01, 0.002, 0.035);
+    run(q, splatBound, 20);
+    expect(q.bottleneck.ratio).toBe(false);
+    const pixelBound = (a: AdaptiveQuality): number => splatBound(a) + 0.03 * a.ratio * a.ratio;
+    run(q, pixelBound, 30);
+    expect(q.ratio).toBeLessThan(2);
+  });
+
+  it("does not retry a useless axis again and again when the view changes the load", () => {
+    /** Given a splat-bound device that misses the target even at the lowest budget, with the load swinging +-30 % with the view (period 8 s), When the camera moves for 120 s, Then the number of changes stays small. */
+    let t = 0;
+    const base = device(BIG, 0.02, 0.002, 0.06);
+    const d: Device = (a) => {
+      const dt = base(a) * (1 + 0.3 * Math.sin((2 * Math.PI * t) / 8));
+      t += dt;
+      return dt;
+    };
+    const q = new AdaptiveQuality(phone(BIG));
+    run(q, d, 120);
+    // way down the budget and a try of the pixel ratio (about 6 changes), then retries only after
+    // 30 s and 60 s more (2 changes each); without the expiry times a retry every few seconds
+    expect(q.changes).toBeLessThanOrEqual(14);
+  });
+
+  it("judges the gain robustly under view-dependent jitter", () => {
+    /** Given a splat-bound device whose frame time drifts by +-10 % with the view plus frame noise (seeded), When the camera moves for 30 s, 20 times, Then the target is held in every run and at most one pixel ratio step is lost in almost all. */
+    let held = 0;
+    let sharp = 0;
+    for (let seed = 1; seed <= 20; seed++) {
+      let x = seed;
+      const random = (): number => ((x = (x * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+      const base = device(BIG, 0.01, 0.002, 0.035);
+      // slow drift with the view (period about 4 s) plus frame noise
+      let t = 0;
+      const d: Device = (a) => {
+        const dt = base(a) * (1 + 0.1 * Math.sin(t / 0.6 + seed) + 0.05 * (random() - 0.5));
+        t += dt;
+        return dt;
+      };
+      const q = new AdaptiveQuality(phone(BIG));
+      run(q, d, 30);
+      if (1 / base(q) >= DEFAULT_ADAPTIVE.targetFps) held++;
+      if (q.ratio >= 1.7) sharp++;
+    }
+    expect(held).toBe(20);
+    expect(sharp).toBeGreaterThanOrEqual(18);
+  });
+
+  it("goes back along the raised axis when a raise fails, not into a locked state", () => {
+    /** Given a device at 46 fps with the budget and 26 fps without, whose pixel ratio does not help, When a raise to all splats fails, Then the budget is taken again (no pixel ratio step). */
+    const axes: QualityAxes = { ratios: [2, 1.7], budgets: [null, 350_000] };
+    const d: Device = (q) => (q.budget === null ? 1 / 26 : 1 / 46);
+    const q = new AdaptiveQuality(axes);
+    let ratioChanges = 0;
+    let last = q.ratio;
+    for (let t = 0; t < 120; ) {
+      const dt = d(q);
+      q.update(dt, true);
+      if (q.ratio !== last) ratioChanges++;
+      last = q.ratio;
+      t += dt;
+    }
     expect(q.budget).toBe(350_000);
-    expect(fpsAt(q, heavy)).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
+    // the pixel ratio was tried once at the start (down and back), never after a failed raise
+    expect(ratioChanges).toBe(2);
+    expect(q.changes).toBeLessThanOrEqual(2 + 1 + 2 * 3);
   });
 
-  it("drops several levels at once when far too slow", () => {
-    /** Given 3 fps (software rendering), When the camera moves for 5 s, Then the lowest level is reached. */
-    const q = new AdaptiveQuality(phoneLevels());
-    run(q, () => 0.33, 5);
-    expect(q.level).toBe(q.levels.length - 1);
+  it("takes several steps at once on an axis that has helped", () => {
+    /** Given about 8 fps, pixel bound, When the camera moves for 6 s, Then the lowest ratio is reached in fewer changes than steps. */
+    const d = device(S, 0.003, 0.03, 0.001);
+    const q = new AdaptiveQuality(phone(S));
+    run(q, d, 6);
+    expect(q.ratio).toBe(1);
+    expect(q.changes).toBeLessThan(phone(S).ratios.length - 1);
   });
 
   it("reacts to a lasting dip below the minimum, not to a single slow window", () => {
-    /** Given 40 fps with one second at 15 fps, When it passes, Then nothing changes; When 15 fps lasts, Then the level drops. */
-    const q = new AdaptiveQuality(phoneLevels());
-    run(q, () => 1 / 40, 5);
-    run(q, () => 1 / 15, 1.05);
-    run(q, () => 1 / 40, 5);
+    /** Given 40 fps with half a second at 15 fps, When it passes, Then nothing changes; When 15 fps lasts, Then the quality drops. */
+    const q = new AdaptiveQuality(phone(S));
+    const at = (fps: number): Device => (a) => (1 / fps) * (a.ratio / 2) ** 2;
+    run(q, at(40), 5);
+    run(q, at(15), 0.55);
+    run(q, at(40), 5);
     expect(q.level).toBe(0);
-    run(q, () => 1 / 15, 4);
+    run(q, at(15), 4);
     expect(q.level).toBeGreaterThan(0);
   });
 
   it("raises the quality again with hysteresis when the load goes away", () => {
-    /** Given a lowered level, When the device gets fast, Then the quality rises step by step back to full. */
-    const q = new AdaptiveQuality(phoneLevels());
-    run(q, () => 1 / 20, 5);
+    /** Given a lowered quality, When the device gets fast, Then it rises step by step back to full. */
+    const q = new AdaptiveQuality(phone(S));
+    run(q, device(S, 0.006, 0.011, 0.002), 10);
     expect(q.level).toBeGreaterThan(0);
     run(q, () => 1 / 60, 60);
     expect(q.level).toBe(0);
   });
 
   it("does not oscillate under constant load", () => {
-    /** Given constant load, When the camera moves for 60 s after settling, Then the level does not change any more. */
-    for (const perPixelSplat of [0.006, 0.009, 0.011, 0.02, 0.03, 0.037, 0.05]) {
-      const q = new AdaptiveQuality(phoneLevels());
-      const load = device(0.005, perPixelSplat);
-      run(q, load, 30);
+    /** Given constant load (pixel-, splat-bound), When the camera moves for 60 s after settling, Then the quality stays, apart from at most one try of a useless axis (down and back). */
+    const cases: [Device, QualityAxes][] = [];
+    for (const fill of [0.006, 0.009, 0.011, 0.02, 0.03]) cases.push([device(S, 0.005, fill, 0.002), phone(S)]);
+    for (const splat of [0.02, 0.035, 0.05, 0.08]) cases.push([device(BIG, 0.005, 0.002, splat), phone(BIG)]);
+    for (const [d, axes] of cases) {
+      const q = new AdaptiveQuality(axes);
+      run(q, d, 30);
       const settled = q.changes;
-      const later = run(q, load, 60);
-      expect(q.changes - settled, `perPixelSplat ${perPixelSplat}`).toBe(0);
-      expect(new Set(later).size).toBe(1);
+      const level = q.level;
+      run(q, d, 60);
+      expect(q.changes - settled).toBeLessThanOrEqual(2);
+      expect(q.level).toBe(level);
     }
   });
 
-  it("locks a level that fails right after a raise (no pendulum between budget levels)", () => {
-    /** Given a device at 46 fps with LoD that drops below 30 without it, When 120 s pass, Then it tries full quality rarely, not every few seconds. */
-    const levels: QualityLevel[] = [
-      { ratio: 1, budget: null },
-      { ratio: 1, budget: 350_000 },
-    ];
-    const d: Device = ({ budget }) => (budget === null ? 1 / 26 : 1 / 46);
-    const q = new AdaptiveQuality(levels);
+  it("locks a state that fails right after a raise (no pendulum between LoD on and off)", () => {
+    /** Given 46 fps with LoD and 26 fps without, When 120 s pass, Then full quality is tried rarely, not every few seconds. */
+    const axes: QualityAxes = { ratios: [1], budgets: [null, 350_000] };
+    const d: Device = (q) => (q.budget === null ? 1 / 26 : 1 / 46);
+    const q = new AdaptiveQuality(axes);
     run(q, d, 120);
-    // without the lock: one try every ~8 s (15 tries); with 30 s, 60 s, ... at most 3
+    // locks of 30 s and 60 s: at most 3 tries (2 changes each) plus the first drop
     expect(q.changes).toBeLessThanOrEqual(1 + 2 * 3);
-    expect(q.level).toBe(1);
+    expect(q.budget).toBe(350_000);
   });
 
   it("keeps the pendulum lock when the camera pauses between tries", () => {
     /** Given the same device moving 6 s and standing 3 s in turn, When 300 s pass, Then full quality is tried rarely. */
-    const levels: QualityLevel[] = [
-      { ratio: 1, budget: null },
-      { ratio: 1, budget: 350_000 },
-    ];
-    const d: Device = ({ budget }) => (budget === null ? 1 / 26 : 1 / 46);
-    const q = new AdaptiveQuality(levels);
+    const axes: QualityAxes = { ratios: [1], budgets: [null, 350_000] };
+    const d: Device = (q) => (q.budget === null ? 1 / 26 : 1 / 46);
+    const q = new AdaptiveQuality(axes);
     for (let i = 0; i < 300 / 9; i++) {
       run(q, d, 6);
       run(q, d, 3, () => 0, false);
@@ -182,11 +284,10 @@ describe("AdaptiveQuality (KAN-95)", () => {
     expect(q.changes).toBeLessThanOrEqual(1 + 2 * 4);
   });
 
-  it("shows the full pixel ratio while still and measures afresh after moving again", () => {
-    /** Given a lowered level, When the camera stands still for 0.5 s, Then the full ratio and the same budget; When it moves, Then the learned level. */
-    const q = new AdaptiveQuality(phoneLevels());
-    run(q, () => 1 / 20, 5);
-    const level = q.level;
+  it("shows the full pixel ratio while still and keeps the learned state", () => {
+    /** Given a lowered ratio, When the camera stands still for 0.5 s, Then the full ratio; When it moves, Then the learned ratio at once. */
+    const q = new AdaptiveQuality(phone(S));
+    run(q, device(S, 0.006, 0.011, 0.002), 10);
     const lowered = q.ratio;
     expect(lowered).toBeLessThan(2);
     run(q, () => 0.1, 0.3, () => 0, false);
@@ -195,15 +296,16 @@ describe("AdaptiveQuality (KAN-95)", () => {
     expect(q.ratio).toBe(2);
     q.update(0.02, true);
     expect(q.ratio).toBe(lowered);
-    expect(q.level).toBe(level);
   });
 
   it("still adapts when movement pauses briefly", () => {
-    /** Given slow walking with a still frame every 5 frames (resting finger), When 15 s pass, Then the level drops all the same. */
-    const q = new AdaptiveQuality(phoneLevels());
+    /** Given slow walking with a still frame every 5 frames (resting finger), When 15 s pass, Then the quality drops all the same. */
+    const q = new AdaptiveQuality(phone(S));
+    const d = device(S, 0.006, 0.011, 0.002);
     for (let t = 0, i = 0; t < 15; i++) {
-      q.update(0.05, i % 5 !== 0);
-      t += 0.05;
+      const dt = d(q);
+      q.update(dt, i % 5 !== 0);
+      t += dt;
     }
     expect(q.level).toBeGreaterThan(0);
   });
@@ -212,18 +314,18 @@ describe("AdaptiveQuality (KAN-95)", () => {
     expect(optionsForTarget(null)).toBe(DEFAULT_ADAPTIVE);
     const o = optionsForTarget(60);
     expect([o.targetFps, o.minFps, o.raiseFps]).toEqual([60, 48, 90]);
-    const q = new AdaptiveQuality(phoneLevels(), optionsForTarget(1));
+    const q = new AdaptiveQuality(phone(S), optionsForTarget(1));
     run(q, () => 0.33, 20); // 3 fps meets a target of 1 fps
-    expect(q.level).toBe(0);
+    expect(q.changes).toBe(0);
   });
 
   it("rejects options without hysteresis", () => {
-    expect(() => new AdaptiveQuality(phoneLevels(), { ...DEFAULT_ADAPTIVE, raiseFps: 40 })).toThrow(/hysteresis/);
+    expect(() => new AdaptiveQuality(phone(S), { ...DEFAULT_ADAPTIVE, raiseFps: 40 })).toThrow(/hysteresis/);
   });
 });
 
 describe("robustWindow (KAN-95)", () => {
-  it("leaves out frames far above the median", () => {
+  it("leaves out the longest frame if far above the median", () => {
     const w = robustWindow([0.02, 0.02, 12, 0.02, 0.02], 4, 1);
     expect(w.frames).toBe(4);
     expect(w.seconds).toBeCloseTo(0.08);

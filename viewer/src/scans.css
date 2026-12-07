@@ -141,6 +141,7 @@
 
 #delete-dialog,
 #flight-dialog,
+#cleanup-dialog,
 #replace-dialog {
   max-width: min(28rem, calc(100vw - 2rem));
   color: var(--text);
@@ -151,12 +152,14 @@
 
 #delete-dialog::backdrop,
 #flight-dialog::backdrop,
+#cleanup-dialog::backdrop,
 #replace-dialog::backdrop {
   background: rgb(0 0 0 / 60%);
 }
 
 #delete-dialog h2,
 #flight-dialog h2,
+#cleanup-dialog h2,
 #replace-dialog h2 {
   margin-top: 0;
   font-size: 1.2rem;
@@ -180,6 +183,11 @@
 
 .flight-name {
   overflow-wrap: anywhere;
+}
+
+/* storage cleanup (KAN-64) */
+.cleanup p {
+  margin: 0.5rem 0;
 }
 
 /* pairing a phone (KAN-54) */

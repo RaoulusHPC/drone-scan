@@ -22,7 +22,15 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    ValidationError,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     EnvSettingsSource,
@@ -259,6 +267,17 @@ class SfmSettings(_Section):
     max_listed_passages: PositiveInt = Field(
         description="Passages named per flight in a hint; further ones are only counted."
     )
+    # Several flights in one model (KAN-38): pairs between flights in addition to sequential
+    # matching (exhaustive matching compares them anyway).
+    merge_edge_keyframes: PositiveInt = Field(
+        description="First and last keyframes of a flight (doorways) matched against the others."
+    )
+    merge_stride: PositiveInt = Field(
+        description="Every n-th keyframe of the other flights is matched against the edges."
+    )
+    merge_max_pairs: NonNegativeInt = Field(
+        description="Budget of pairs between flights (matching time); 0 switches it off."
+    )
 
     @model_validator(mode="after")
     def _consistent_limits(self) -> Self:
@@ -471,6 +490,11 @@ class ServerSettings(_Section):
         pattern=r"^[a-z0-9_]+$",
         description="Profile of a job started as a quick preview (KAN-100, ADR-0015; "
         "None: no preview).",
+    )
+    cleanup_after_job: bool = Field(
+        default=False,
+        description="Remove intermediate results (frames, COLMAP database, training data) after "
+        "every successful job (KAN-64); the next job then recomputes all stages.",
     )
     lan_ca_days: int = Field(gt=0, description="Validity of the local LAN CA (days).")
     lan_cert_days: int = Field(

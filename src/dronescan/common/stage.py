@@ -5,7 +5,8 @@
 writes ``<scan>/<stage>/`` plus ``manifest.json`` and exits with
 0 ok · 10 input missing · 20 quality insufficient · 30 OOM · 1 other error.
 A stage is skipped when its manifest is valid: status ok and the same stage
-version, input hashes, parameters and tool versions.
+version, input hashes, parameters and tool versions, and its intermediate results were not
+removed by a cleanup (``cleaned``, KAN-64).
 """
 
 from __future__ import annotations
@@ -131,6 +132,9 @@ class Manifest(BaseModel):
     warnings: list[str] = []
     hints: list[str] = []
     metrics: dict[str, Any] = {}  # measured results of the stage (no image content)
+    # Set when a cleanup (KAN-64) removed intermediate results of this stage: the manifest
+    # still describes the result (status, metrics), but it is never a cache hit again.
+    cleaned: datetime | None = None
 
 
 @dataclass
@@ -267,6 +271,27 @@ def _write_manifest(manifest: Manifest, path: Path) -> None:
         raise
 
 
+def mark_cleaned(path: Path, when: datetime) -> bool:
+    """Record a cleanup (KAN-64) in the manifest at ``path`` (atomic). False if there is no
+    readable manifest or it is marked already."""
+    manifest = load_manifest(path)
+    if manifest is None or manifest.cleaned is not None:
+        return False
+    _write_manifest(manifest.model_copy(update={"cleaned": when}), path)
+    return True
+
+
+def require_uncleaned(manifest: Manifest) -> None:
+    """Raise exit 10 if a cleanup removed the intermediate results of an input stage: a
+    following stage cannot run alone, the whole pipeline has to run again (KAN-64)."""
+    if manifest.cleaned is not None:
+        raise InputMissingError(
+            f"Die Zwischenstände der Stufe '{manifest.stage}' wurden beim Aufräumen gelöscht.",
+            catalog.hints("common.input_cleaned"),
+            code="common.input_cleaned",
+        )
+
+
 class _OutsideScanError(Exception):
     pass
 
@@ -335,6 +360,7 @@ def _is_cache_hit(previous: Manifest | None, run: _Run) -> bool:
     return (
         previous is not None
         and previous.status == "ok"
+        and previous.cleaned is None
         and previous.version == run.stage.version
         and previous.inputs == run.inputs
         and previous.params == run.params
