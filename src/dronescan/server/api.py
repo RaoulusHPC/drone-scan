@@ -61,6 +61,7 @@ from dronescan.capture.scan import (
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import Settings, available_profiles, is_preview_profile
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
+from dronescan.ingest.guide import CaptureGuide, capture_guide
 from dronescan.server import is_loopback
 from dronescan.server.lan import FailureLimiter, LanAccess, LanState, pairing_url, qr_svg
 from dronescan.server.published import (
@@ -426,6 +427,14 @@ def create_app(
     @app.get(f"{API_PREFIX}/health", tags=["system"])
     def health() -> Health:
         return Health(version=__version__, lan=lan is not None)
+
+    # --- pre-flight capture guide (KAN-66) -------------------------------------------
+    guide = capture_guide(settings.ingest)
+
+    @app.get(f"{API_PREFIX}/capture-guide", tags=["system"])
+    def get_capture_guide() -> CaptureGuide:
+        """Checklist and flight pattern before the flight, with the limits of the quality ampel."""
+        return guide
 
     # --- LAN pairing (KAN-54, ADR-0013) -----------------------------------------------
     def lan_mode() -> tuple[LanAccess, LanState]:

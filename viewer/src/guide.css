@@ -1,0 +1,110 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Pre-flight capture guide (KAN-66): reuses the page layout of the upload page (upload.css). */
+.guide-page .lead,
+.guide-page .saved-note {
+  color: var(--muted);
+}
+
+.guide-page .saved-note {
+  border-left: 3px solid var(--yellow);
+  padding-left: 0.6rem;
+}
+
+#checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+#checklist > li {
+  background: var(--panel);
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 0.75rem;
+  padding: 0.5rem 0.9rem;
+}
+
+#checklist label {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  min-height: 44px; /* touch target */
+  cursor: pointer;
+}
+
+#checklist input[type="checkbox"] {
+  width: 1.4rem;
+  height: 1.4rem;
+  accent-color: var(--green);
+  flex: none;
+}
+
+#checklist .item-title {
+  font-weight: 600;
+}
+
+#checklist li:has(input:checked) .item-title {
+  color: var(--green);
+}
+
+#checklist ul {
+  margin: 0 0 0.3rem 2.1rem;
+  padding-left: 1rem;
+  color: var(--muted);
+}
+
+body[data-ready="true"] #guide-progress {
+  color: var(--green);
+  font-weight: 600;
+}
+
+#pattern {
+  margin: 0;
+}
+
+#pattern-graphic {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--panel);
+  border-radius: 0.75rem;
+}
+
+#pattern-graphic .wall {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 4;
+}
+
+#pattern-graphic .route {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  stroke-dasharray: 8 5;
+}
+
+#pattern-graphic .door {
+  fill: none;
+  stroke: var(--green);
+  stroke-width: 2.5;
+}
+
+#pattern-graphic .arrow-head {
+  fill: var(--accent);
+}
+
+#pattern-graphic .measure {
+  stroke: var(--yellow);
+  stroke-width: 2;
+}
+
+#pattern-graphic .label {
+  fill: var(--text);
+  font-size: 12px;
+}
+
+#pattern figcaption ol {
+  padding-left: 1.4rem;
+}
