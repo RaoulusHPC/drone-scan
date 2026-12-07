@@ -27,6 +27,7 @@ from pydantic import ValidationError
 from dronescan.capture.scan import ScanError, load_scan
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import Settings, SplatSettings
+from dronescan.common.progress import PROGRESS_NAME, progress_file
 from dronescan.common.stage import (
     GPU_OOM_HINT,
     INPUT_MISSING_HINT,
@@ -70,6 +71,7 @@ from dronescan.sfm.stage import COLMAP_DIR, SPARSE_DIR, SfmStage
 
 SPLAT_DIR = "splat"
 WORK_DIR = "work"
+_PROGRESS_MOUNT = "/progress"
 _LOGS = "logs"
 _UNDISTORTED = "undistorted"
 _SCENE = f"{_UNDISTORTED}/sparse"  # undistorted model (COLMAP binary)
@@ -130,10 +132,10 @@ class ReconStage(Stage):
         return [sfm / COLMAP_DIR / SPARSE_DIR] + [ingest / f.id / FRAMES_DIR for f in flights]
 
     def params(self, settings: Settings) -> dict[str, Any]:
-        # The timeout and the extra evaluations (eval_at) do not change the result; the VRAM limit
-        # can (OOM retry with less detail).
+        # The timeout, the extra evaluations (eval_at) and the progress interval do not change
+        # the result; the VRAM limit can (OOM retry with less detail).
         return {
-            **settings.splat.model_dump(exclude={"timeout_s", "eval_at"}),
+            **settings.splat.model_dump(exclude={"timeout_s", "eval_at", "progress_every"}),
             "vram_limit_gb": settings.vram_limit_gb,
         }
 
@@ -232,7 +234,12 @@ class ReconStage(Stage):
         ctx.metrics["images_holdout"] = len(held_out)
 
     def _train(self, ctx: StageContext, work: Path, cfg: SplatSettings) -> _Attempt:
-        worker = Worker(mounts=[Mount(work, "/recon")], gpu_device=ctx.settings.gpu_device)
+        progress = progress_file(ctx.out_dir)
+        progress.parent.mkdir(exist_ok=True)
+        worker = Worker(
+            mounts=[Mount(work, "/recon"), Mount(progress.parent, _PROGRESS_MOUNT)],
+            gpu_device=ctx.settings.gpu_device,
+        )
         job = TrainJob(
             profile=ctx.settings.profile,
             vram_limit_gb=ctx.settings.vram_limit_gb,
@@ -242,6 +249,7 @@ class ReconStage(Stage):
             sh_degree=cfg.sh_degree,
             holdout_every=cfg.holdout_every,
             eval_at=[step for step in cfg.eval_at if step <= cfg.max_iterations],
+            progress_every=cfg.progress_every,
         )
         try:
             first = self._attempt(ctx, worker, work, job, 1)
@@ -289,7 +297,8 @@ class ReconStage(Stage):
         code = worker.run(
             _TRAIN_MODULE,
             ["--scene", f"/recon/{_SCENE}", "--raw", f"/recon/{_RAW}"]
-            + ["--job", f"/recon/{job_file.name}", "--out", out],
+            + ["--job", f"/recon/{job_file.name}", "--out", out]
+            + ["--progress", f"{_PROGRESS_MOUNT}/{PROGRESS_NAME}"],
             log_file=work / _LOGS / f"train-{attempt}.log",
             timeout_s=ctx.settings.splat.timeout_s,
         )
@@ -318,6 +327,7 @@ class ReconStage(Stage):
             peak_allocated_mib=result.peak_allocated_mib,
             peak_reserved_mib=result.peak_reserved_mib,
             device=result.device,
+            gpu=result.device,  # same key as sfm: history of the remaining time (KAN-93)
             init_points=result.init_points,
             init_points_used=result.init_points_used,
         )

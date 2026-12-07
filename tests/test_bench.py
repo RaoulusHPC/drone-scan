@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,10 @@ from dronescan.common.bench import (
     to_csv,
     to_markdown,
 )
+from dronescan.common.progress import progress_file, write_progress
 from dronescan.common.stage import MANIFEST_NAME, Manifest
+from dronescan.server.eta import EtaTrace, StageTrace
+from tests.test_server_eta import flight, write_manifest, write_scan
 
 ROOT = Path(__file__).resolve().parent.parent
 PRIVATE_CLIP = "Wohnung_Mueller_Kueche.mp4"  # a name that must never show up in reports
@@ -647,3 +651,57 @@ def test_two_runs_in_the_same_second_get_their_own_folders(
 
     names = sorted(p.name for p in (project / "workspace" / "bench").iterdir())
     assert names == ["20261206-120000", "20261206-120000-2"]
+
+
+# ---------- KAN-93: accuracy of the remaining time ----------
+
+
+def test_progress_recorder_keeps_each_new_state_with_its_time(tmp_path: Path) -> None:
+    """Given a stage that writes its progress file while it runs
+    When the bench records it
+    Then every new state is kept once, with the seconds since the stage start; numbers only."""
+    path = progress_file(tmp_path / "recon")
+    with bench.ProgressRecorder(path, interval_s=0.02) as recorder:
+        for done in (100, 200):
+            write_progress(path, "train", done, 1000)
+            deadline = datetime.now(UTC) + timedelta(seconds=5)
+            while (not recorder.samples or recorder.samples[-1].done != done) and (
+                datetime.now(UTC) < deadline
+            ):
+                time.sleep(0.005)
+    assert [(s.phase, s.done, s.total) for s in recorder.samples] == [
+        ("train", 100, 1000),
+        ("train", 200, 1000),
+    ]
+    assert recorder.samples[0].t <= recorder.samples[1].t
+
+
+def test_report_shows_the_accuracy_of_the_remaining_time() -> None:
+    """Given a room whose replayed remaining time was off by at most 12 % (AC 4: in the bench
+    report), Then the report has the section with the value and the target ±25 %."""
+    trace = EtaTrace(profile="low_vram_6gb", gpu="GTX 1060", video_s=30, iterations=100, stages=[])
+    report = to_markdown(run_with(room(eta_trace=trace, eta_max_deviation=0.12)), quality(), None)
+    assert "## Restzeit-Genauigkeit (KAN-93)" in report
+    assert "| kueche-1 | 12% | ✅ |" in report and "±25%" in report
+
+
+def test_eta_trace_of_a_room_takes_flights_keyframes_and_stage_times(tmp_path: Path) -> None:
+    """Given a finished room (30 s video, 64 keyframes, 15 000 iterations)
+    Then its trace for the replay holds these numbers and the measured stage times."""
+    scan = write_scan(tmp_path, "kurz", flight(1, 30))
+    write_manifest(scan, "ingest", 10, metrics={"keyframes": 64})
+    result = room(
+        iterations=15000,
+        stages={
+            s: bench.StageMeasure(status="ok", seconds=10.0 * (i + 1))
+            for i, s in enumerate(bench.STAGES)
+        },
+    )
+    traces = [StageTrace(stage=s, seconds=0.0) for s in bench.STAGES]
+
+    trace = bench.eta_trace(scan, result, "low_vram_6gb", traces)
+
+    assert trace is not None
+    assert (trace.video_s, trace.keyframes, trace.iterations) == (30.0, 64, 15000)
+    assert [s.seconds for s in trace.stages] == [10.0, 20.0, 30.0, 40.0]
+    assert bench.eta_accuracy(trace) is not None

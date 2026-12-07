@@ -275,6 +275,11 @@ class SplatSettings(_Section):
         description="Extra held-out evaluations at these iterations (quality curve for `make "
         "bench`, KAN-27); empty: none. They only measure and do not change the result."
     )
+    progress_every: PositiveInt = Field(
+        default=100,
+        description="The trainer writes its progress every this many iterations (KAN-93); "
+        "does not change the result.",
+    )
 
     @model_validator(mode="after")
     def _smaller_retry(self) -> Self:
@@ -309,10 +314,49 @@ class SearchSettings(_Section):
 
 
 class StageEta(_Section):
-    """Start estimate of one stage's runtime (KAN-53): ``fixed_s + per_video_s * video seconds``."""
+    """Start estimate of one stage's runtime on the reference GPU (GTX 1060; KAN-53, KAN-93).
 
-    fixed_s: float = Field(ge=0, description="Seconds independent of the video length.")
-    per_video_s: float = Field(ge=0, description="Seconds per second of flight video.")
+    ``fixed_s + per_video_s * video seconds + per_keyframe_s * keyframes + per_pair_s * matched
+    image pairs + per_iteration_s * training iterations``. Keyframes come from ``ingest`` (before
+    it ran: video seconds x ``ingest.keyframes_per_s``), pairs from the matcher of ``sfm``,
+    iterations from ``splat.max_iterations``.
+    """
+
+    fixed_s: float = Field(ge=0, description="Seconds independent of the input.")
+    per_video_s: float = Field(default=0, ge=0, description="Seconds per second of video.")
+    per_keyframe_s: float = Field(default=0, ge=0, description="Seconds per keyframe.")
+    per_pair_s: float = Field(
+        default=0,
+        ge=0,
+        description="Seconds per image pair the matcher compares (exhaustive: K(K-1)/2, "
+        "sequential: K x sequential_overlap).",
+    )
+    per_iteration_s: float = Field(default=0, ge=0, description="Seconds per training iteration.")
+    phases: dict[str, float] = Field(
+        default_factory=dict,
+        description="Share of the stage's runtime per phase of its progress file, in order "
+        "(sum 1). Empty: the stage reports no progress.",
+    )
+    curve: list[tuple[float, float]] = Field(
+        default=[(0.0, 0.0), (1.0, 1.0)],
+        description="Share of the runtime spent at a progress fraction, as points (progress, "
+        "time) from progress 0 to (1, 1); linear in between. Training slows down while the "
+        "Gaussians grow (spike-01 6.2), so time is not proportional to iterations.",
+    )
+
+    @model_validator(mode="after")
+    def _valid(self) -> Self:
+        if self.phases and abs(sum(self.phases.values()) - 1.0) > 1e-6:
+            raise ValueError("phases must add up to 1")
+        if any(weight <= 0 for weight in self.phases.values()):
+            raise ValueError("phase weights must be positive")
+        points = self.curve
+        if len(points) < 2 or points[0][0] != 0 or points[-1] != (1.0, 1.0):
+            raise ValueError("curve must run from progress 0 to (1, 1)")
+        for (p0, t0), (p1, t1) in zip(points, points[1:], strict=False):
+            if not (p1 > p0 and t1 >= t0) or not 0 <= t0 <= 1:
+                raise ValueError("curve must increase")
+        return self
 
 
 class ServerSettings(_Section):
@@ -372,8 +416,40 @@ class ServerSettings(_Section):
     )
     eta: dict[str, StageEta] = Field(
         default_factory=dict,
-        description="Remaining-time estimate per stage (KAN-53). Corrected by the median ratio "
-        "of measured to estimated runtime of earlier runs with the same profile.",
+        description="Remaining-time estimate per stage (KAN-53, KAN-93). Corrected by the median "
+        "ratio of measured to estimated runtime of earlier runs with the same profile and GPU.",
+    )
+    eta_gpu: dict[str, dict[str, float]] = Field(
+        default_factory=dict,
+        description="Runtime factor per stage relative to the reference GPU (GTX 1060), by GPU "
+        "model name; the longest name contained in the GPU's name wins. Unknown GPU or "
+        "stage: 1.",
+    )
+    eta_min_fraction: float = Field(
+        default=0.03,
+        gt=0,
+        lt=1,
+        description="Extrapolate a stage's runtime from its progress from this fraction on; "
+        "before, the start estimate counts.",
+    )
+    eta_blend_until: float = Field(
+        default=0.25,
+        gt=0,
+        le=1,
+        description="Up to this progress the extrapolation is blended with the start estimate "
+        "(weight rises linearly); afterwards only the measurement counts.",
+    )
+    progress_poll_s: float = Field(
+        default=5.0, gt=0, description="Seconds between reads of the running stage's progress file."
+    )
+    progress_event_s: float = Field(
+        default=60.0,
+        gt=0,
+        description="A new remaining time is sent at most this often, unless it changed by "
+        "more than progress_event_change.",
+    )
+    progress_event_change: float = Field(
+        default=0.1, gt=0, description="Relative change of the remaining time that is sent at once."
     )
     source_url: str = Field(
         default="https://github.com/RaoulusHPC/drone-scan",
