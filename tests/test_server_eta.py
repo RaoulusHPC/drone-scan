@@ -204,7 +204,7 @@ def test_preview_profile_estimates_recon_with_its_iterations(tmp_path: Path) -> 
     not correct it, and the stages before recon are estimated alike.
     """
     full_cfg, preview_cfg = load_settings("low_vram_6gb"), load_settings("preview_6gb")
-    model = full_cfg.server.eta["recon"]
+    model = preview_cfg.server.eta["recon"]
     earlier = write_scan(tmp_path, "alt", flight(1, 30))
     write_manifest(earlier, "recon", 99999, metrics={"gpu": GTX_1060})  # low_vram_6gb, slow
     write_scan(tmp_path, "neu", flight(1, 30))
@@ -216,7 +216,9 @@ def test_preview_profile_estimates_recon_with_its_iterations(tmp_path: Path) -> 
     assert preview[:2] == full[:2]
     iterations = preview_cfg.splat.max_iterations
     assert preview[2] == pytest.approx(model.fixed_s + model.per_iteration_s * iterations)
-    assert full[2] is not None and full[2] > 10 * (model.fixed_s + model.per_iteration_s * 15000)
+    full_model = full_cfg.server.eta["recon"]
+    assert full[2] is not None
+    assert full[2] > 10 * (full_model.fixed_s + full_model.per_iteration_s * 15000)
 
 
 def test_history_of_gpu_stages_only_from_the_same_gpu(tmp_path: Path) -> None:
@@ -414,6 +416,36 @@ def test_golden_trace_kurz_mp4_on_the_gtx_1060_within_25_percent() -> None:
     assert trace.profile == "low_vram_6gb" and trace.gpu and "1060" in trace.gpu
     assert [s.stage for s in trace.stages] == list(PIPELINE)
     assert max_deviation(replay(trace, load_settings("low_vram_6gb"))) <= 0.25
+
+
+GOLDEN_PREVIEW = Path(__file__).parent / "golden" / "eta_trace_2070_preview.json"
+
+
+def test_golden_trace_kurz_mp4_preview_on_the_rtx_2070_super_within_25_percent() -> None:
+    """Given the recorded quick preview of kurz.mp4 on the RTX 2070 SUPER with preview_6gb
+    (KAN-100, numbers only, from make bench PROFILE=preview_6gb), When it is replayed through
+    the shipped profile, Then the shown remaining time is within ±25 % (at least ±1 min) from
+    25 % progress on, as for the full profile (KAN-93).
+    """
+    trace = EtaTrace.model_validate_json(GOLDEN_PREVIEW.read_text(encoding="utf-8"))
+    assert trace.profile == "preview_6gb" and trace.gpu and "2070 SUPER" in trace.gpu
+    assert trace.iterations == load_settings("preview_6gb").splat.max_iterations
+    assert [s.stage for s in trace.stages] == list(PIPELINE)
+    assert max_deviation(replay(trace, load_settings("preview_6gb"))) <= 0.25
+
+
+def test_preview_profiles_have_their_own_training_model() -> None:
+    """A preview stops growing Gaussians earlier (MCMC refines until 80 % of its iterations):
+    its iterations are cheaper on average and its time curve is flatter than the one of the
+    full run, so each preview profile overrides recon's per_iteration_s and curve."""
+    for full_name in ("low_vram_6gb", "default_8gb"):
+        full = load_settings(full_name)
+        preview = load_settings(full.server.preview_profile or "")
+        full_recon, preview_recon = full.server.eta["recon"], preview.server.eta["recon"]
+        assert preview_recon.per_iteration_s < full_recon.per_iteration_s
+        assert preview_recon.curve != full_recon.curve
+        assert preview_recon.fixed_s == full_recon.fixed_s
+        assert preview_recon.phases == full_recon.phases
 
 
 def test_tracker_does_not_burst_after_the_countdown_ran_out() -> None:

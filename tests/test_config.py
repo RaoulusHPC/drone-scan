@@ -362,8 +362,9 @@ def test_splat_retry_must_be_smaller(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_preview_profile_differs_from_low_vram_only_in_iterations() -> None:
     """Given the shipped preview profile,
     When it is loaded next to low_vram_6gb,
-    Then it is marked as preview, trains fewer iterations and keeps every other value,
-    so its VRAM budget is the one of low_vram_6gb (ADR-0015).
+    Then it is marked as preview, trains fewer iterations and keeps every other value
+    (besides its remaining-time model of recon), so its VRAM budget is the one of
+    low_vram_6gb (ADR-0015).
     """
     preview = load_settings("preview_6gb")
     full = load_settings("low_vram_6gb")
@@ -372,7 +373,12 @@ def test_preview_profile_differs_from_low_vram_only_in_iterations() -> None:
     assert full.preview is False
     assert preview.splat.max_iterations < full.splat.max_iterations
     assert preview.vram_limit_gb == full.vram_limit_gb
-    ignore: dict[str, Any] = {"profile": True, "preview": True, "splat": {"max_iterations"}}
+    ignore: dict[str, Any] = {
+        "profile": True,
+        "preview": True,
+        "splat": {"max_iterations"},
+        "server": {"eta": {"recon": {"per_iteration_s", "curve"}}},
+    }
     assert preview.model_dump(exclude=ignore) == full.model_dump(exclude=ignore)
 
 

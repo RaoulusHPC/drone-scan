@@ -5,3 +5,10 @@ extends: default_8gb
 preview: true
 splat:
   max_iterations: 15000
+server:
+  eta:
+    # Remaining time as preview_6gb, per iteration scaled like default_8gb against low_vram_6gb
+    # (0.22 / 0.196); not measured.
+    recon:
+      per_iteration_s: 0.107
+      curve: [[0, 0.11], [0.2, 0.24], [0.4, 0.38], [0.6, 0.56], [0.8, 0.78], [1, 1]]
