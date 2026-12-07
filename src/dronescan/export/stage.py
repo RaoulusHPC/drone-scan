@@ -47,13 +47,14 @@ class CompressStage(Stage):
         recon = scan_dir / ReconStage.name
         manifest = load_manifest(recon / MANIFEST_NAME)
         ply = recon / SPLAT_DIR / PLY_NAME
+        if manifest is not None:
+            require_uncleaned(manifest)  # the cleanup removed the PLY (KAN-64)
         if manifest is None or manifest.status != "ok" or not ply.is_file():
             raise InputMissingError(
                 "Die Szene fehlt: Stufe 'recon' ist nicht erfolgreich gelaufen.",
                 RECON_MISSING_HINTS,
                 code="compress.recon_missing",
             )
-        require_uncleaned(manifest)
         return [ply]
 
     def params(self, settings: Settings) -> dict[str, Any]:

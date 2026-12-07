@@ -47,8 +47,9 @@ codes:
       gelöscht; die Stufe kann nicht allein laufen.
     hints:
       - >-
-        Abhilfe: die Verarbeitung komplett neu starten (alle Stufen bzw. `drone-scan ingest`,
-        dann die folgenden Stufen); die Zwischenstände werden dabei neu berechnet.
+        Abhilfe: die Verarbeitung komplett neu starten (Weboberfläche: „Verarbeiten“ mit allen
+        Stufen; CLI: `drone-scan ingest`, dann die folgenden Stufen); die Zwischenstände werden
+        dabei neu berechnet.
   - id: common.no_flight
     exit_code: 10
     scope: common

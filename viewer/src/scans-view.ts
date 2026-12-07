@@ -147,7 +147,7 @@ export interface CleanupResult {
 const AREA_TEXT: Record<CleanupArea, string> = {
   ingest: "Einzelbilder",
   sfm: "COLMAP-Datenbank",
-  recon: "Trainingsdaten",
+  recon: "Trainingsdaten und unkomprimierte Szene (PLY)",
 };
 
 /** Same rule as flights: a waiting or running job uses the intermediate results (409). */
@@ -168,7 +168,7 @@ export function cleanupPlanText(plan: CleanupResult): string {
 }
 
 export const CLEANUP_CONSEQUENCE =
-  "Videos, Ergebnisse und die Begehung bleiben. Eine spätere Verarbeitung rechnet alle Stufen neu und dauert dadurch länger.";
+  "Videos, Kameraposen, Berichte und die Begehung bleiben; die unkomprimierte Szene (PLY) wird gelöscht. Eine spätere Verarbeitung rechnet alle Stufen neu und dauert dadurch länger.";
 
 /** Result line after the cleanup. */
 export function cleanedText(result: CleanupResult): string {

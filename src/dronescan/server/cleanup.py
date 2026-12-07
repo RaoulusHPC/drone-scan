@@ -41,13 +41,14 @@ CleanupArea = Literal["ingest", "sfm", "recon"]
 
 AREA_LABELS: dict[CleanupArea, str] = {
     "ingest": "Einzelbilder",
-    "sfm": "COLMAP-Datenbank und Teilmodelle",
-    "recon": "Trainingsdaten und unkomprimierte Szene",
+    "sfm": "COLMAP-Datenbank",
+    "recon": "Trainingsdaten und unkomprimierte Szene (PLY)",
 }
 # Literal names instead of the stage modules' constants (tests/test_cleanup.py checks them):
 # importing the stage modules would pull numpy and friends into the server.
 _FRAMES_DIR = "frames"
 _SFM_PATHS = ("colmap/database.db", "colmap/models", "colmap/best")
+_RECON_WORK = "work"
 _RECON_KEEP = {"logs"}
 _RECON_PLY = "splat/scene.ply"
 
@@ -78,7 +79,7 @@ def _targets(scan_dir: Path) -> dict[CleanupArea, list[Path]]:
         if FLIGHT_ID.fullmatch(entry.name) and (entry / _FRAMES_DIR).exists()
     )
     sfm = [scan_dir / "sfm" / name for name in _SFM_PATHS]
-    work = scan_dir / "recon" / "work"
+    work = scan_dir / "recon" / _RECON_WORK
     recon = [entry for entry in _entries(work) if entry.name not in _RECON_KEEP]
     recon.append(scan_dir / "recon" / _RECON_PLY)
     found: dict[CleanupArea, list[Path]] = {
@@ -127,9 +128,19 @@ def move_intermediates(scan_dir: Path) -> dict[CleanupArea, list[Path]]:
         now = datetime.now(UTC)
         for area in targets:
             mark_cleaned(scan_dir / area / MANIFEST_NAME, now)
-        return {
-            area: [into_trash(scan_dir, path) for path in paths] for area, paths in targets.items()
-        }
+        moved: dict[CleanupArea, list[Path]] = {}
+        try:
+            for area, paths in targets.items():
+                for path in paths:
+                    moved.setdefault(area, []).append(into_trash(scan_dir, path))
+        except OSError:
+            # what was renamed already goes now, not only at the next server start (a CLI
+            # user may never start one); the manifests stay marked: a rerun recomputes
+            for entries in moved.values():
+                for entry in entries:
+                    remove_trash(entry)
+            raise
+        return moved
 
 
 def finish_cleanup(scan_dir: Path, trash: dict[CleanupArea, list[Path]]) -> CleanupResult:

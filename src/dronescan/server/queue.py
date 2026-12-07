@@ -299,8 +299,12 @@ class JobQueue:
             ):
                 raise JobStateError("server.job_conflict")
             self._cancelled.discard(job_id)
+            # A cleanup since then (KAN-64) removed what the finished stages produced: start
+            # over; the stages that kept their results come from the cache.
+            restart = self._cleaned_since(job)
             job = job.model_copy(
                 update={
+                    **({"stages_done": 0, "progress": 0.0} if restart else {}),
                     "status": "queued",
                     "exit_code": None,
                     "error": None,
@@ -313,6 +317,15 @@ class JobQueue:
         self._wake.set()
         log.info("job_resumed", job_id=job_id, stages_done=job.stages_done)
         return job
+
+    def _cleaned_since(self, job: Job) -> bool:
+        """True if a stage the job already finished lost its intermediate results (KAN-64)."""
+        scan_dir = self.workspace / job.scan_id
+        for stage in job.stages[: job.stages_done]:
+            manifest = load_manifest(scan_dir / stage / MANIFEST_NAME)
+            if manifest is not None and manifest.cleaned is not None:
+                return True
+        return False
 
     # --- flight imports (KAN-90) -------------------------------------------------------
     def import_or_defer(self, scan_id: str, defer: Callable[[], None]) -> bool:

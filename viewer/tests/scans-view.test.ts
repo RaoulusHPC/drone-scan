@@ -128,7 +128,7 @@ describe("storage cleanup (KAN-64)", () => {
   };
 
   it("says the space per area in pipeline order before the confirmation (AC 2)", () => {
-    expect(areasText(plan)).toBe("Einzelbilder 1,20 GB · COLMAP-Datenbank 51,2 MB · Trainingsdaten 256,0 MB");
+    expect(areasText(plan)).toBe("Einzelbilder 1,20 GB · COLMAP-Datenbank 51,2 MB · Trainingsdaten und unkomprimierte Szene (PLY) 256,0 MB");
     expect(cleanupPlanText(plan)).toBe(`Frei würden 1,50 GB (${areasText(plan)}).`);
   });
 

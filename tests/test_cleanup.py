@@ -9,6 +9,7 @@ Synthetic files only (CLAUDE.md rule 3).
 from __future__ import annotations
 
 import fcntl
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,7 +44,15 @@ from dronescan.server.scans import TRASH_PREFIX, disk_usage, purge_orphan_flight
 from dronescan.sfm.stage import COLMAP_DIR, SPARSE_DIR, SfmStage
 from tests import test_ingest, test_server
 from tests.test_ingest import ingest, make_scan, panning, write_video
-from tests.test_server import new_scan, server_settings, submit, wait_for
+from tests.test_server import (
+    TIMEOUT_S,
+    calls,
+    new_scan,
+    server_settings,
+    submit,
+    wait_for,
+    wait_for_process,
+)
 from tests.test_server_scans import add_fake_flight
 
 workspace = test_server.workspace
@@ -118,7 +127,7 @@ def test_cleanup_paths_match_the_stage_layout() -> None:
     assert cleanup._FRAMES_DIR == FRAMES_DIR
     assert {path.split("/")[0] for path in cleanup._SFM_PATHS} == {COLMAP_DIR}
     assert f"{SPLAT_DIR}/{PLY_NAME}" == cleanup._RECON_PLY
-    assert WORK_DIR == "work"
+    assert cleanup._RECON_WORK == WORK_DIR
     assert SPARSE_DIR.split("/")[0] not in {p.split("/")[1] for p in cleanup._SFM_PATHS}
     assert (IngestStage.name, SfmStage.name, ReconStage.name) == tuple(cleanup.AREA_LABELS)
 
@@ -286,6 +295,44 @@ def test_following_stage_alone_exits_10_after_a_cleanup(
     assert "Abhilfe" in exc.value.hints[0]
 
 
+def test_compress_after_a_real_cleanup_names_the_cleanup(workspace: Path) -> None:
+    """Given a cleaned scan (the PLY is gone), When compress is started alone
+    Then it exits 10 with common.input_cleaned, not with 'recon missing'."""
+    scan_dir = processed_scan(workspace)
+    clean_scan(scan_dir)
+
+    with pytest.raises(InputMissingError) as exc:
+        CompressStage().inputs(scan_dir)
+
+    assert exc.value.code == "common.input_cleaned"
+
+
+def test_failed_rename_removes_what_was_moved_already(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given a rename that fails after the first entry, When the cleanup runs
+    Then it raises, no .deleted-* entry is left behind and the manifests stay marked."""
+    scan_dir = processed_scan(workspace)
+    real = cleanup.into_trash
+    done: list[Path] = []
+
+    def flaky(scan: Path, path: Path) -> Path:
+        if done:
+            raise PermissionError("busy")
+        done.append(path)
+        return real(scan, path)
+
+    monkeypatch.setattr(cleanup, "into_trash", flaky)
+
+    with pytest.raises(OSError):
+        clean_scan(scan_dir)
+
+    assert not list(scan_dir.glob(f"{TRASH_PREFIX}*"))
+    assert not done[0].exists()
+    marked = load_manifest(scan_dir / "ingest" / MANIFEST_NAME)
+    assert marked is not None and marked.cleaned is not None
+
+
 @pytest.mark.usefixtures("require_ffmpeg")
 def test_new_flight_after_cleanup_recomputes_all_frames(tmp_path: Path, moving_video: Path) -> None:
     """KAN-38 runs in parallel: Given an ingested scan that was cleaned
@@ -371,6 +418,92 @@ def test_api_cleanup_is_refused_while_a_job_runs(client: TestClient, workspace: 
     wait_for(client, job["id"])
 
 
+def test_api_cleanup_failure_is_500_with_remedy(
+    client: TestClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given files that cannot be renamed, When the cleanup is requested
+    Then it answers 500 server.cleanup_failed with a remedy."""
+    scan_id = api_scan(client, workspace)
+    monkeypatch.setattr(cleanup, "into_trash", _fail)
+
+    response = client.post(f"/api/scans/{scan_id}/cleanup")
+
+    assert response.status_code == 500
+    assert response.json()["code"] == "server.cleanup_failed"
+    assert response.json()["hints"][0].startswith("Abhilfe")
+
+
+def _fail(*_: object) -> Path:
+    raise PermissionError("busy")
+
+
+def test_api_does_not_lock_the_server_while_deleting(
+    client: TestClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lessons learned KAN-85: Given a cleanup whose deletion hangs
+    When the overview is requested and a job is submitted meanwhile
+    Then both are answered (the deletion holds neither the queue lock nor the scan lock)."""
+    scan_id = api_scan(client, workspace)
+    deleting, release = threading.Event(), threading.Event()
+    real = cleanup.remove_trash
+
+    def slow(path: Path) -> None:
+        deleting.set()
+        release.wait(TIMEOUT_S)
+        real(path)
+
+    monkeypatch.setattr(cleanup, "remove_trash", slow)
+    answer: list[int] = []
+    worker = threading.Thread(
+        target=lambda: answer.append(client.post(f"/api/scans/{scan_id}/cleanup").status_code)
+    )
+    worker.start()
+    try:
+        assert deleting.wait(TIMEOUT_S)
+        assert client.get("/api/scans").status_code == 200
+        job = submit(client, scan_id)
+    finally:
+        release.set()
+        worker.join(TIMEOUT_S)
+    assert answer == [200]
+    assert wait_for(client, job["id"])["status"] == "succeeded"
+
+
+def test_resume_after_a_cleanup_starts_over(client: TestClient, workspace: Path) -> None:
+    """Given a job cancelled during recon (ingest and sfm finished) and a cleanup afterwards
+    When the job is resumed
+    Then it starts again with ingest instead of failing in recon (clean complete rerun)."""
+    scan_id = new_scan(client, workspace, {"recon": {"sleep": 60}})
+    add_fake_flight(workspace, scan_id)
+    job_id = submit(client, scan_id)["id"]
+    wait_for_process(workspace, scan_id, "recon")
+    client.post(f"/api/jobs/{job_id}/cancel")
+    wait_for(client, job_id)
+    (workspace / scan_id / "fake.json").write_text('{"compress": {"files": {"scene.spz": "x"}}}')
+    (workspace / scan_id / "ingest/f01/frames").mkdir(parents=True)
+    assert client.post(f"/api/scans/{scan_id}/cleanup").status_code == 200
+
+    resumed = client.post(f"/api/jobs/{job_id}/resume").json()
+    job = wait_for(client, job_id)
+
+    assert (resumed["stages_done"], job["status"]) == (0, "succeeded")
+    stages = [c.split()[0] for c in calls(workspace, scan_id)]
+    assert stages == ["ingest", "sfm", "recon", "ingest", "sfm", "recon", "compress"]
+
+
+def test_resume_without_a_cleanup_keeps_its_place(client: TestClient, workspace: Path) -> None:
+    """Given a cancelled job and no cleanup, When it is resumed, Then finished stages stay done."""
+    scan_id = new_scan(client, workspace, {"recon": {"sleep": 60}})
+    job_id = submit(client, scan_id)["id"]
+    wait_for_process(workspace, scan_id, "recon")
+    client.post(f"/api/jobs/{job_id}/cancel")
+    wait_for(client, job_id)
+    (workspace / scan_id / "fake.json").write_text("{}")
+
+    assert client.post(f"/api/jobs/{job_id}/resume").json()["stages_done"] == 2
+    wait_for(client, job_id)
+
+
 def test_api_cleanup_of_unknown_scan_is_404(client: TestClient) -> None:
     for method in (client.get, client.post):
         response = method("/api/scans/unbekannt/cleanup")
@@ -404,6 +537,27 @@ def test_switch_cleans_after_each_successful_job(
     assert marked is not None and (marked.cleaned is not None) is enabled
 
 
+def test_switch_failure_only_warns(
+    make_client: Callable[..., TestClient], workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given the switch on and files that cannot be renamed, When a job succeeds
+    Then it stays succeeded with a warning and the model is published."""
+    client = make_client(server_settings(cleanup_after_job=True))
+    scan_id = new_scan(
+        client,
+        workspace,
+        {"ingest": {"files": {"f01/frames/1.jpg": "x"}}, "compress": {"files": {"scene.spz": "x"}}},
+    )
+    add_fake_flight(workspace, scan_id)
+    monkeypatch.setattr(cleanup, "into_trash", _fail)
+
+    job = wait_for(client, submit(client, scan_id)["id"])
+
+    assert job["status"] == "succeeded"
+    assert any("Zwischenstände konnten nicht gelöscht werden" in w for w in job["warnings"])
+    assert client.get(f"/api/scans/{scan_id}/model").status_code == 200
+
+
 def test_switch_is_off_in_the_shipped_profiles() -> None:
     """PM decision 07.12.2026: a later full-quality run must not lose its cache."""
     for profile in ("low_vram_6gb", "default_8gb", "preview_6gb", "preview_8gb"):
@@ -431,7 +585,6 @@ def test_cli_clean_shows_freed_storage(workspace: Path) -> None:
     assert done.exit_code == 0, done.output
     assert "Freigegeben: 10 kB" in done.output
     assert "Einzelbilder (ingest): 5 kB" in done.output
-    assert "Einzelbilder (ingest)" in done.output
     assert "Speicherbedarf jetzt:" in done.output
     assert not (scan_dir / "sfm/colmap/database.db").exists()
     again = run_cli("scan", "clean", scan_dir.name, "--workspace", str(workspace))
@@ -450,6 +603,18 @@ def test_cli_clean_refuses_while_a_server_holds_the_workspace(workspace: Path) -
     assert "cli.cleanup_server_running" in result.output
     assert "Abhilfe" in result.output
     assert (scan_dir / "sfm/colmap/database.db").exists()
+
+
+def test_cli_clean_failure_exits_1_with_remedy(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scan_dir = processed_scan(workspace)
+    monkeypatch.setattr(cleanup, "into_trash", _fail)
+
+    result = run_cli("scan", "clean", scan_dir.name, "--workspace", str(workspace))
+
+    assert result.exit_code == 1
+    assert "server.cleanup_failed" in result.output and "Abhilfe" in result.output
 
 
 def test_cli_clean_of_unknown_scan_exits_10(workspace: Path) -> None:

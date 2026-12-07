@@ -155,16 +155,11 @@ def _format_bytes(count: int) -> str:
 
 @contextlib.contextmanager
 def _no_server(workspace: Path) -> Iterator[None]:
-    """Hold the server lock of ``workspace`` while cleaning, so no server runs a job meanwhile;
-    exit 1 if a server holds it. A workspace without a lock file never had a server."""
+    """Hold the server lock of ``workspace`` while cleaning, so no server runs a job meanwhile
+    (a server started meanwhile refuses to start); exit 1 if a server holds it."""
     from dronescan.server.queue import SERVER_LOCK  # the server modules only when needed
 
-    try:
-        handle = (workspace / SERVER_LOCK).open("rb")
-    except FileNotFoundError:
-        yield
-        return
-    with handle:
+    with (workspace / SERVER_LOCK).open("ab") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -214,7 +209,7 @@ def scan_clean(
         typer.echo(
             "Die nächste Verarbeitung rechnet alle Stufen neu."
             if dry_run
-            else "Videos, Ergebnisse und Begehung bleiben erhalten. "
+            else "Videos, Kameraposen, Berichte und Begehung bleiben erhalten. "
             "Die nächste Verarbeitung rechnet alle Stufen neu."
         )
     label = "Speicherbedarf" if dry_run else "Speicherbedarf jetzt"
