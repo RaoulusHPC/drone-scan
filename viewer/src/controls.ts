@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Camera navigation (KAN-43): "Orbit" (three.js OrbitControls: one finger/left mouse rotates,
 // two fingers/wheel zoom and pan) and "Begehung" (walk: swipe/mouse drag = look, two fingers
-// or wheel = move, eye height above the floor). WASD/arrow keys move in both modes.
+// drag the room or wheel = move, eye height above the floor). WASD/arrow keys move in both modes.
 // Touch screens get their own sensitivity and smoothed walk gestures (KAN-86, sensitivity.ts).
 
 import * as THREE from "three";
@@ -17,12 +17,15 @@ import {
   type WalkInput,
   lookRadiansPerPixel,
   moveUnitsPerPixel,
+  orbitDamping,
   orbitRotateSpeed,
 } from "./sensitivity";
 import { type WalkState, horizontalAxes, look, placeWalker, walk } from "./walk";
 
 /** Walking speed in room heights per second (0.5 = 1.25 m/s in a 2.5 m room). */
 const KEY_SPEED = 0.5;
+/** Longest frame time used for movement, in s (no jumps after a stalled tab). */
+const MAX_FRAME_SECONDS = 0.1;
 const WHEEL_STEP = 0.0015;
 /** Orbit zoom limits in units (no zooming through the target, no getting lost outside). */
 const ORBIT_MIN_DISTANCE = 0.05;
@@ -140,12 +143,14 @@ export class ViewerControls {
     this.onModeChange(mode);
   }
 
+  /** One frame: `dt` is the real frame time in s (movement uses at most MAX_FRAME_SECONDS of it). */
   update(dt: number): void {
     if (this.locked) return;
+    const moveDt = Math.min(dt, MAX_FRAME_SECONDS);
     const move = keyMove(this.keys);
-    const step = (this.frame?.unit ?? 1) * KEY_SPEED * dt;
+    const step = (this.frame?.unit ?? 1) * KEY_SPEED * moveDt;
     if (this._mode === "walk") {
-      if (!this.smoother.idle) this.applyInput(this.smoother.take(dt));
+      if (!this.smoother.idle) this.applyInput(this.smoother.take(moveDt));
       if (move.forward || move.strafe) {
         this.walker = walk(this.walker, move.forward * step, move.strafe * step, this.frame?.floor ?? null);
       }
@@ -161,6 +166,9 @@ export class ViewerControls {
       this.camera.position.add(offset);
       this.orbit.target.add(offset);
     }
+    // the glide lasts as long on a slow device as at 60 fps (not 60 frames): real frame time,
+    // a long frame only ends the glide sooner
+    this.orbit.dampingFactor = orbitDamping(dt);
     this.orbit.update();
   }
 
