@@ -38,8 +38,51 @@ jobs:
       - name: make check
         run: make check
 
+  # Split over shards so each job stays below the 10-minute limit (KAN-104); the browsers come
+  # from a cache keyed on the locked Playwright version (caches of main are visible to branches).
   viewer-e2e:
-    name: viewer e2e
+    name: viewer e2e (${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install viewer packages
+        run: corepack enable && make viewer-install
+      - name: Read the locked Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('./viewer/node_modules/@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - name: Download Chromium and its system packages (cache miss)
+        if: steps.browsers.outputs.cache-hit != 'true'
+        run: cd viewer && pnpm exec playwright install --with-deps chromium
+      - name: Install Chromium's system packages (cache hit)
+        if: steps.browsers.outputs.cache-hit == 'true'
+        run: cd viewer && pnpm exec playwright install-deps chromium
+      - name: Playwright smoke tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+        run: cd viewer && pnpm exec playwright test --shard=${{ matrix.shard }}/${{ strategy.job-total }} --reporter=list,blob
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: blob-report-${{ matrix.shard }}
+          path: viewer/blob-report
+          retention-days: 1
+
+  # One log with the passed/skipped/failed totals over all shards (KAN-104 AC 3).
+  viewer-e2e-report:
+    name: viewer e2e report
+    needs: viewer-e2e
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -47,7 +90,21 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
-      - name: Install viewer packages and Chromium
-        run: corepack enable && make viewer-install && cd viewer && pnpm exec playwright install --with-deps chromium
-      - name: Playwright smoke tests
-        run: make viewer-e2e
+      - name: Install viewer packages
+        run: corepack enable && make viewer-install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: blob-report-*
+          path: viewer/all-blob-reports
+          merge-multiple: true
+      - name: Totals over all shards
+        env:
+          SHARDS: 3 # matrix size of viewer-e2e: a missing shard report must not shrink the totals
+        run: |
+          cd viewer
+          found=$(find all-blob-reports -name '*.zip' | wc -l)
+          if [ "$found" -ne "$SHARDS" ]; then
+            echo "::error::Only $found of $SHARDS shard reports found; the totals would be incomplete."
+            exit 1
+          fi
+          pnpm exec playwright merge-reports --reporter=list all-blob-reports
