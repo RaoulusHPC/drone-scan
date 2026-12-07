@@ -89,7 +89,7 @@ def test_viewer_e2e_is_split_into_shards() -> None:
     assert len(shards) >= 2
     assert job["strategy"]["fail-fast"] is False
     run = next(step["run"] for step in job["steps"] if "--shard" in step.get("run", ""))
-    assert "--shard=${{ matrix.shard }}/" + str(len(shards)) in run
+    assert "--shard=${{ matrix.shard }}/${{ strategy.job-total }}" in run
     assert "${{ matrix.shard }}" in job["name"], "stable, distinct job name per shard"
 
 
@@ -111,13 +111,22 @@ def test_playwright_browsers_are_cached_per_version() -> None:
     on a cache miss (KAN-104 AC 1).
     """
     steps = e2e_shard_job(load_workflow())["steps"]
-    cache = next(step for step in steps if step.get("uses", "").startswith("actions/cache@"))
+    version = next(i for i, step in enumerate(steps) if "@playwright/test" in step.get("run", ""))
+    cache = next(
+        i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/cache@")
+    )
+    download = next(
+        i for i, step in enumerate(steps) if "install --with-deps" in step.get("run", "")
+    )
+    deps = next(i for i, step in enumerate(steps) if "install-deps" in step.get("run", ""))
+    tests = next(i for i, step in enumerate(steps) if "--shard" in step.get("run", ""))
+    hit = f"steps.{steps[cache]['id']}.outputs.cache-hit"
 
-    assert "ms-playwright" in cache["with"]["path"]
-    assert "playwright" in cache["with"]["key"].lower()
-    assert "steps." in cache["with"]["key"], "key derived from the locked Playwright version"
-    download = next(step for step in steps if "install --with-deps" in step.get("run", ""))
-    assert download["if"] == f"steps.{cache['id']}.outputs.cache-hit != 'true'"
+    assert version < cache < download < tests and cache < deps < tests
+    assert "ms-playwright" in steps[cache]["with"]["path"]
+    assert f"steps.{steps[version]['id']}.outputs.version" in steps[cache]["with"]["key"]
+    assert steps[download]["if"] == f"{hit} != 'true'"
+    assert steps[deps]["if"] == f"{hit} == 'true'", "system packages are not part of the cache"
 
 
 def test_e2e_report_sums_all_shards() -> None:
@@ -129,12 +138,24 @@ def test_e2e_report_sums_all_shards() -> None:
     workflow = load_workflow()
     jobs = workflow["jobs"]
     shard_job_id = next(key for key, job in jobs.items() if "--shard" in str(job["steps"]))
+    shard_job = jobs[shard_job_id]
     report = next(job for job in jobs.values() if "merge-reports" in str(job["steps"]))
+    needs = report["needs"] if isinstance(report["needs"], list) else [report["needs"]]
 
-    assert shard_job_id in report["needs"]
+    assert shard_job_id in needs
     assert "always()" in report["if"] or "!cancelled()" in report["if"]
-    merge = next(step["run"] for step in report["steps"] if "merge-reports" in step.get("run", ""))
-    assert "--reporter=list" in merge
+    run = next(step["run"] for step in shard_job["steps"] if "--shard" in step.get("run", ""))
+    assert re.search(r"--reporter=\S*\bblob\b", run)
+    upload = next(s for s in shard_job["steps"] if s.get("uses", "").startswith("actions/upload-"))
+    download = next(s for s in report["steps"] if s.get("uses", "").startswith("actions/download-"))
+    assert upload["with"]["name"] == "blob-report-${{ matrix.shard }}"
+    assert upload["with"]["path"] == "viewer/blob-report"
+    assert download["with"]["pattern"] == "blob-report-*"
+    assert download["with"]["merge-multiple"] is True
+    merge = next(step for step in report["steps"] if "merge-reports" in step.get("run", ""))
+    assert "--reporter=list" in merge["run"]
+    assert int(merge["env"]["SHARDS"]) == len(shard_job["strategy"]["matrix"]["shard"])
+    assert "exit 1" in merge["run"], "a missing shard report fails instead of shrinking the totals"
 
 
 SITL_TEST = """
