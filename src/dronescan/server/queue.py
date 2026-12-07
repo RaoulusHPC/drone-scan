@@ -42,12 +42,13 @@ from typing import IO, Literal
 
 import structlog
 
-from dronescan.capture.scan import SCAN_FILE, scan_lock
+from dronescan.capture.scan import SCAN_FILE, ScanError, scan_lock
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, ServerSettings, Settings, load_settings
 from dronescan.common.gpu import gpu_name
 from dronescan.common.progress import progress_file, read_progress, started_marker
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
+from dronescan.server.cleanup import CleanupArea, finish_cleanup, move_intermediates
 from dronescan.server.eta import StageTracker, estimate_stages
 from dronescan.server.procs import process_start_ticks, stop_stage_group
 from dronescan.server.published import publish
@@ -56,6 +57,8 @@ from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStat
 from dronescan.server.uploads import PartialUpload, add_pending, pending_uploads
 
 JOBS_DIR = "jobs"
+SERVER_LOCK = ".server.lock"
+"""Held by the running server (one per workspace); `scan clean` refuses while it is held."""
 StageName = Literal["ingest", "sfm", "recon", "compress"]
 PIPELINE: tuple[StageName, ...] = ("ingest", "sfm", "recon", "compress")
 """Stage commands in pipeline order (search index follows with EP-07)."""
@@ -128,7 +131,7 @@ class JobQueue:
     def _lock_workspace(self) -> None:
         """One server per workspace: a second one would stop the stages of the first."""
         self.workspace.mkdir(parents=True, exist_ok=True)
-        handle = (self.workspace / ".server.lock").open("ab")
+        handle = (self.workspace / SERVER_LOCK).open("ab")
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -245,6 +248,19 @@ class JobQueue:
             trash = remove_flight(self.workspace / scan_id, flight_id)
         log.info("flight_removed", flight=flight_id)
         return trash
+
+    def clean_scan(self, scan_id: str) -> dict[CleanupArea, list[Path]]:
+        """Move the intermediate results of ``scan_id`` aside (KAN-64); returns the renamed
+        entries for `finish_cleanup` (the caller removes them without a lock).
+
+        Refused while a job of the scan waits or runs (it reads and writes those files); a
+        running upload into the scan is waited for by the scan lock.
+        """
+        with self._lock:
+            self._wait_for_imports(scan_id)
+            if self.active_job(scan_id) is not None:
+                raise JobStateError("server.job_conflict")
+            return move_intermediates(self.workspace / scan_id)
 
     def cancel(self, job_id: str) -> Job:
         """Cancel ``job_id``; a running job is returned still running and ends asynchronously
@@ -439,7 +455,19 @@ class JobQueue:
             failed = "server.publish_failed"
             self._finish(job, "failed", catalog.cause(failed), failed, catalog.hints(failed))
             return
+        if self.settings.cleanup_after_job:
+            self._clean_after(job, scan_dir)
         self._finish(job, "succeeded")
+
+    def _clean_after(self, job: Job, scan_dir: Path) -> None:
+        """Automatic cleanup after a successful job (``server.cleanup_after_job``, KAN-64). The
+        job still counts as running, so no other job, cleanup or flight import touches the scan.
+        A failure only warns: the model is computed and published."""
+        try:
+            finish_cleanup(scan_dir, move_intermediates(scan_dir))
+        except (OSError, ScanError):
+            job.warnings.append(catalog.cause("server.cleanup_failed"))
+            log.warning("scan_cleanup_failed")
 
     def _run_stage(
         self,

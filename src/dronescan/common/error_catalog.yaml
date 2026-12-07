@@ -39,6 +39,16 @@ codes:
         Abhilfe: vorherige Stufe bzw. den Import für diesen Scan ausführen und den Pfad mit
         --scan prüfen.
     exceptions: [ScanError]
+  - id: common.input_cleaned
+    exit_code: 10
+    scope: common
+    cause: >-
+      Die Zwischenstände einer vorherigen Stufe (z. B. Einzelbilder) wurden beim Aufräumen
+      gelöscht; die Stufe kann nicht allein laufen.
+    hints:
+      - >-
+        Abhilfe: die Verarbeitung komplett neu starten (alle Stufen bzw. `drone-scan ingest`,
+        dann die folgenden Stufen); die Zwischenstände werden dabei neu berechnet.
   - id: common.no_flight
     exit_code: 10
     scope: common
@@ -396,6 +406,16 @@ codes:
     hints:
       - "Abhilfe: Aufruf mit `--help` prüfen."
     exceptions: [ProfileError]
+  - id: cli.cleanup_server_running
+    exit_code: 1
+    scope: cli
+    cause: >-
+      Auf diesem Workspace läuft ein Server; Aufräumen über die Kommandozeile könnte einem
+      laufenden Job die Dateien entziehen.
+    hints:
+      - >-
+        Abhilfe: in der Scan-Übersicht der Weboberfläche „Speicher aufräumen“ verwenden oder
+        den Server beenden und den Befehl wiederholen.
   # --- server (`drone-scan serve`, REST API and job queue, KAN-52) -----------------------
   # The API answers with {code, cause, hints}; the exit code is the CLI equivalent.
   - id: server.invalid_request
@@ -518,6 +538,12 @@ codes:
     exit_code: 1
     scope: server
     cause: Der Flug konnte nicht entfernt werden (fehlende Schreibrechte oder Dateien in Benutzung).
+    hints:
+      - "Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, Schreibrechte im Workspace prüfen und erneut versuchen."
+  - id: server.cleanup_failed
+    exit_code: 1
+    scope: server
+    cause: Die Zwischenstände konnten nicht gelöscht werden (fehlende Schreibrechte oder Dateien in Benutzung).
     hints:
       - "Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, Schreibrechte im Workspace prüfen und erneut versuchen."
   - id: server.scan_delete_failed

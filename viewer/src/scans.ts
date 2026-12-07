@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Scan overview of the PWA (KAN-55, US-040): all scans with status, date, disk usage and notes;
-// rename, edit notes and delete (after a confirmation dialog). Talks to GET/PATCH/DELETE
-// /api/scans; the pure helpers are in src/scans-view.ts.
+// rename, edit notes, delete (after a confirmation dialog) and remove intermediate results
+// (KAN-64). Talks to GET/PATCH/DELETE /api/scans; the pure helpers are in src/scans-view.ts.
 
 import "./style.css";
 import "./upload.css";
@@ -9,11 +9,16 @@ import "./scans.css";
 import { aboutView } from "./about";
 import { expiryText, pairingAvailable, registerServiceWorker, svgImageSource } from "./pwa";
 import {
+  CLEANUP_CONSEQUENCE,
+  type CleanupResult,
   type FlightSummary,
   NAME_MAX,
   NOTES_MAX,
   type ScanSummary,
+  canClean,
   canRemoveFlight,
+  cleanedText,
+  cleanupPlanText,
   flightLabel,
   flightUrl,
   flightsText,
@@ -54,7 +59,10 @@ const ui = {
   dialogText: el<HTMLParagraphElement>("delete-text"),
   flightDialog: el<HTMLDialogElement>("flight-dialog"),
   flightText: el<HTMLParagraphElement>("flight-text"),
+  cleanupDialog: el<HTMLDialogElement>("cleanup-dialog"),
+  cleanupText: el<HTMLParagraphElement>("cleanup-text"),
 };
+el<HTMLParagraphElement>("cleanup-consequence").textContent = CLEANUP_CONSEQUENCE;
 
 // source code notice (KAN-74, AGPL-3.0 section 13), as on the other pages
 const about = aboutView(__BUILD_INFO__);
@@ -63,6 +71,8 @@ el<HTMLParagraphElement>("about-version").textContent = about.versionText;
 Object.assign(el<HTMLAnchorElement>("source-link"), { textContent: about.linkText, href: about.href });
 
 let scans: ScanSummary[] = [];
+/** Result line of the last cleanup per scan, shown again after the list is re-rendered. */
+const cleaned = new Map<string, string>();
 
 function showError(err: unknown): void {
   const known = err instanceof UploadError;
@@ -143,7 +153,7 @@ function card(scan: ScanSummary): HTMLLIElement {
     preview.dataset["tone"] = "idle";
     header.append(preview);
   }
-  item.append(header, meta, notes, modelLine, actions, editor(scan), flightsPanel(scan));
+  item.append(header, meta, notes, modelLine, actions, editor(scan), flightsPanel(scan), cleanupPanel(scan));
   return item;
 }
 
@@ -249,6 +259,59 @@ async function removeFlight(scanId: string, flightId: string): Promise<void> {
     scans = (await (await request("/api/scans")).json()) as ScanSummary[];
     render();
     document.querySelector<HTMLDetailsElement>(`li[data-scan="${CSS.escape(scanId)}"] details.flights`)?.setAttribute("open", "");
+  } catch (err) {
+    showError(err);
+  }
+}
+
+/** Storage cleanup (KAN-64): the dry run is loaded when the panel opens, so the space and the
+ *  consequence are shown before anything is deleted. */
+function cleanupPanel(scan: ScanSummary): HTMLDetailsElement {
+  const result = node("p", { className: "cleanup-result", role: "status", textContent: cleaned.get(scan.id) ?? "" });
+  const plan = node("p", { className: "cleanup-plan" });
+  const button = node("button", { type: "button", className: "button danger cleanup-button", textContent: "Zwischenstände löschen", hidden: true });
+  const panel = node("details", { className: "cleanup" }, node("summary", { textContent: "Speicher aufräumen" }), result, plan, button);
+  if (scan.flights === 0) panel.hidden = true;
+  panel.addEventListener("toggle", () => {
+    if (panel.open) void showCleanup(scan, plan, button);
+  });
+  return panel;
+}
+
+async function showCleanup(scan: ScanSummary, plan: HTMLElement, button: HTMLButtonElement): Promise<void> {
+  plan.textContent = "Wird berechnet …";
+  button.hidden = true;
+  try {
+    const dry = (await (await request(`${scanUrl(scan.id)}/cleanup`)).json()) as CleanupResult;
+    plan.textContent = cleanupPlanText(dry);
+    button.hidden = dry.freed_bytes === 0;
+    button.disabled = !canClean(scan.status);
+    button.title = button.disabled ? "Während der Verarbeitung nicht möglich. Abhilfe: Verarbeitung abwarten oder abbrechen." : "";
+    button.onclick = () => confirmCleanup(scan, dry);
+  } catch (err) {
+    plan.textContent = "";
+    showError(err);
+  }
+}
+
+function confirmCleanup(scan: ScanSummary, dry: CleanupResult): void {
+  ui.cleanupText.textContent = `„${scan.name}“: ${cleanupPlanText(dry)}`;
+  ui.cleanupDialog.returnValue = "";
+  ui.cleanupDialog.onclose = () => {
+    if (ui.cleanupDialog.returnValue === "clean") void cleanScan(scan.id);
+  };
+  ui.cleanupDialog.showModal();
+}
+
+async function cleanScan(scanId: string): Promise<void> {
+  clearError();
+  try {
+    const result = (await (await request(`${scanUrl(scanId)}/cleanup`, { method: "POST" })).json()) as CleanupResult;
+    cleaned.set(scanId, cleanedText(result));
+    // the size changed: take the card from the server
+    scans = (await (await request("/api/scans")).json()) as ScanSummary[];
+    render();
+    document.querySelector<HTMLDetailsElement>(`li[data-scan="${CSS.escape(scanId)}"] details.cleanup`)?.setAttribute("open", "");
   } catch (err) {
     showError(err);
   }

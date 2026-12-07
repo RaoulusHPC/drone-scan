@@ -25,6 +25,7 @@ from dronescan.common.stage import (
     StageContext,
     StageError,
     load_manifest,
+    require_uncleaned,
 )
 from dronescan.recon.job import PLY_NAME
 from dronescan.recon.stage import SPLAT_DIR, ReconStage
@@ -52,6 +53,7 @@ class CompressStage(Stage):
                 RECON_MISSING_HINTS,
                 code="compress.recon_missing",
             )
+        require_uncleaned(manifest)
         return [ply]
 
     def params(self, settings: Settings) -> dict[str, Any]:

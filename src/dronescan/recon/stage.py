@@ -40,6 +40,7 @@ from dronescan.common.stage import (
     StageContext,
     StageError,
     load_manifest,
+    require_uncleaned,
 )
 from dronescan.ingest.ffmpeg import FfmpegError, ffmpeg_version, image_to_rgb
 from dronescan.ingest.stage import FRAMES_DIR, IngestStage
@@ -122,6 +123,7 @@ class ReconStage(Stage):
                 [INPUT_MISSING_HINT],
                 code="recon.sfm_missing",
             )
+        require_uncleaned(manifest)
         try:
             flights = load_scan(scan_dir).flights
         except ScanError as exc:
@@ -129,6 +131,9 @@ class ReconStage(Stage):
                 str(exc), [INPUT_MISSING_HINT], code="common.input_missing"
             ) from exc
         ingest = scan_dir / IngestStage.name
+        frames = load_manifest(ingest / MANIFEST_NAME)
+        if frames is not None:
+            require_uncleaned(frames)
         return [sfm / COLMAP_DIR / SPARSE_DIR] + [ingest / f.id / FRAMES_DIR for f in flights]
 
     def params(self, settings: Settings) -> dict[str, Any]:

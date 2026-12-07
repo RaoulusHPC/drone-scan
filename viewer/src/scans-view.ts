@@ -131,3 +131,46 @@ export function newestFlight(flights: readonly FlightSummary[]): FlightSummary |
     undefined,
   );
 }
+
+// --- storage cleanup (KAN-64) -----------------------------------------------------------
+
+export type CleanupArea = "ingest" | "sfm" | "recon";
+
+/** Answer of GET (dry run) and POST /api/scans/{id}/cleanup. */
+export interface CleanupResult {
+  freed_bytes: number;
+  areas: Partial<Record<CleanupArea, number>>;
+  size_bytes: number;
+  dry_run: boolean;
+}
+
+const AREA_TEXT: Record<CleanupArea, string> = {
+  ingest: "Einzelbilder",
+  sfm: "COLMAP-Datenbank",
+  recon: "Trainingsdaten",
+};
+
+/** Same rule as flights: a waiting or running job uses the intermediate results (409). */
+export const canClean = canRemoveFlight;
+
+/** "Einzelbilder 1,70 GB · COLMAP-Datenbank 120,0 MB" in pipeline order. */
+export function areasText(result: CleanupResult): string {
+  return (Object.keys(AREA_TEXT) as CleanupArea[])
+    .filter((area) => (result.areas[area] ?? 0) > 0)
+    .map((area) => `${AREA_TEXT[area]} ${formatSize(result.areas[area] ?? 0)}`)
+    .join(" · ");
+}
+
+/** What the dry run found, said before the confirmation (PM, KAN-64): space and consequence. */
+export function cleanupPlanText(plan: CleanupResult): string {
+  if (plan.freed_bytes === 0) return "Keine Zwischenstände vorhanden.";
+  return `Frei würden ${formatSize(plan.freed_bytes)} (${areasText(plan)}).`;
+}
+
+export const CLEANUP_CONSEQUENCE =
+  "Videos, Ergebnisse und die Begehung bleiben. Eine spätere Verarbeitung rechnet alle Stufen neu und dauert dadurch länger.";
+
+/** Result line after the cleanup. */
+export function cleanedText(result: CleanupResult): string {
+  return `${formatSize(result.freed_bytes)} freigegeben, der Scan belegt jetzt ${formatSize(result.size_bytes)}.`;
+}
