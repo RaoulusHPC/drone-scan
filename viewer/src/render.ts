@@ -5,7 +5,7 @@
 // near the camera, coarser far away). `render=max`: as before KAN-87 (pixel ratio up to 2, all
 // splats), the baseline for before/after measurements. `budget` and `dpr` override for tests.
 
-import { type QualityLevel, RATIO_STEP } from "./adaptive";
+import { type QualityAxes, RATIO_STEP } from "./adaptive";
 import { DPR_RANGE, type ViewerParams } from "./params";
 
 /** A last pixel ratio step closer than this factor to the lowest ratio merges into it. */
@@ -54,21 +54,20 @@ export function renderSettings(
 }
 
 /**
- * Quality ladder for a scene of `splats` splats, best first: the pixel ratio from the highest
- * down to the lowest in steps of RATIO_STEP (a last step of under 5 % merges into the lowest),
- * then (at the lowest ratio) the budgets below the
- * scene size. A scene smaller than every budget still gets the smallest one: LoD then only
- * drops splats below LOD_RENDER_SCALE pixels.
+ * Steps of the adaptive quality for a scene of `splats` splats, best first. Pixel ratio: from the
+ * highest down to the lowest in steps of RATIO_STEP (a last step of under 5 % merges into the
+ * lowest). Budget: the fixed one (or all splats), then the touch budgets below the scene size; a
+ * scene smaller than every budget still gets the smallest one (LoD then only drops splats below
+ * LOD_RENDER_SCALE pixels).
  */
-export function qualityLevels(settings: RenderSettings, splats: number): QualityLevel[] {
+export function qualityAxes(settings: RenderSettings, splats: number): QualityAxes {
   const [lo, hi] = settings.pixelRatio;
   const ratios = [hi];
   for (let r = hi * RATIO_STEP; ratios[ratios.length - 1] as number > lo; r *= RATIO_STEP) ratios.push(r < lo * MERGE_LAST ? lo : r);
-  const levels: QualityLevel[] = ratios.map((ratio) => ({ ratio, budget: settings.budget }));
+  const budgets: (number | null)[] = [settings.budget];
   if (settings.budgets.length > 0) {
     const below = settings.budgets.filter((b) => b < splats);
-    const budgets = below.length > 0 ? below : settings.budgets.slice(-1);
-    for (const budget of budgets) levels.push({ ratio: lo, budget });
+    budgets.push(...(below.length > 0 ? below : settings.budgets.slice(-1)));
   }
-  return levels;
+  return { ratios, budgets };
 }

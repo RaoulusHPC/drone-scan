@@ -423,6 +423,7 @@ interface RenderProbe {
   budget: () => number | null;
   level: () => number;
   levels: number;
+  bottleneck: () => { ratio: boolean; budget: boolean } | null;
   splats: number;
   pixelRatio: () => number;
   renderedSplats: () => number;
@@ -436,6 +437,7 @@ const renderProbe = (page: Page) =>
       budget: v.budget(),
       level: v.level(),
       levels: v.levels,
+      bottleneck: v.bottleneck(),
       splats: v.splats,
       ratio: v.pixelRatio(),
       rendered: v.renderedSplats(),
@@ -499,25 +501,28 @@ test("keeps full quality on a phone that meets the target (KAN-95)", async ({ pa
   expect(r.rendered).toBe(r.splats);
 });
 
-test("lowers pixel ratio and splat budget on a throttled phone (KAN-95)", async ({ page, isMobile }) => {
-  /** Given a phone with 4x CPU throttling (software WebGL: far below 30 fps), When the camera moves, Then the quality steps down to the splat budget. */
+test("lowers the quality on a throttled phone along the axis that helps (KAN-95)", async ({ page, isMobile }) => {
+  /** Given a phone with 4x CPU throttling (software WebGL: far below 30 fps), When the camera moves, Then the quality drops, and only along an axis whose step raised the frame rate (software WebGL: usually the budget, LoD drops splats under 2 pixels). */
   test.skip(!isMobile, "phones only");
   test.setTimeout(120_000);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
   await page.goto("./?stats=1");
   await expect(page.locator("body")).toHaveAttribute("data-state", "ready", { timeout: 60_000 });
-  const { levels, level } = await renderProbe(page);
-  expect(level).toBe(0);
+  const start = await renderProbe(page);
+  expect(start.level).toBe(0);
+  expect(start.levels).toBeGreaterThan(1);
   // the rule measures only while the camera moves: a held key moves it in every frame (orbit
   // mode, no collision); it needs a few frames per window, so wait for the state, not for a time
   await page.keyboard.down("KeyD");
   try {
-    await expect.poll(async () => (await renderProbe(page)).level, { timeout: 90_000 }).toBe(levels - 1);
+    await expect.poll(async () => (await renderProbe(page)).level, { timeout: 90_000 }).toBeGreaterThan(0);
     const r = await renderProbe(page);
-    expect(r.ratio).toBe(1);
-    expect(r.budget).not.toBeNull();
-    await expect.poll(async () => (await renderProbe(page)).rendered, { timeout: 30_000 }).toBeLessThan(r.splats);
+    if (r.ratio < start.ratio) expect(r.bottleneck?.ratio).toBe(true);
+    if (r.budget !== null) {
+      expect(r.bottleneck?.budget).toBe(true);
+      await expect.poll(async () => (await renderProbe(page)).rendered, { timeout: 30_000 }).toBeLessThan(r.splats);
+    }
   } finally {
     await page.keyboard.up("KeyD");
   }

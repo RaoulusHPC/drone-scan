@@ -1,34 +1,43 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Adaptive render quality (KAN-87, KAN-95): the viewer starts with full quality (all splats, the
-// highest pixel ratio) and steps down a ladder of quality levels only when the measured frame rate
-// misses the target for good: first the pixel ratio, then Spark's splat budget. It steps up again
-// with hysteresis. Pure logic.
+// highest pixel ratio) and lowers it only when the measured frame rate misses the target for good.
+// Two axes: the pixel ratio and Spark's splat budget. Which one helps depends on the device and the
+// scene (pixel bound or splat bound), so the rule finds out: after each step down it measures the
+// gain, and an axis whose step brought less than gainMin is left alone from then on. It starts with
+// the pixel ratio. Raising undoes the steps in reverse order, with hysteresis. Pure logic.
 //
 // Single long frames (sorting, LoD switches, a stalled software renderer: once 12 s in CI) are not
-// load: per window of about one second, the longest frame is left out if it took more than
-// outlierFactor x the median (one only: recurring hitches are load), and lowering needs two
-// windows in a row below the minimum (or a mean below the target over several windows). The frame rate is measured only while the camera moves; standing still shows
-// the full pixel ratio (the splat budget stays, switching it costs a frame of its own).
+// load: per window, the longest frame is left out if it took more than outlierFactor x the median
+// (one only: recurring hitches are load), and lowering needs lowerWindows windows in a row below
+// the minimum (or a mean below the target over meanWindows windows). The frame rate is measured
+// only while the camera moves; standing still shows the full pixel ratio (the splat budget stays,
+// switching it costs a frame of its own).
 
-export interface QualityLevel {
-  readonly ratio: number;
-  /** Splat budget of Spark's LoD; null = LoD off, all splats. */
-  readonly budget: number | null;
+/** Steps of both axes, best first: pixel ratios, and budgets (null = all splats). */
+export interface QualityAxes {
+  readonly ratios: readonly number[];
+  readonly budgets: readonly (number | null)[];
 }
+
+export type Axis = "ratio" | "budget";
 
 export interface AdaptiveOptions {
   /** Target mean frame rate (Q-7) ... */
   readonly targetFps: number;
-  /** ... and lowest frame rate of a one-second window. */
+  /** ... and lowest frame rate of lowerWindows windows in a row. */
   readonly minFps: number;
-  /** Above this (every window of RAISE_WINDOWS) the quality rises one level. One pixel ratio step
+  /** Above this (every window of raiseWindows) the quality rises one step. One pixel ratio step
    *  lowers the cost by stepCost, so a step down from just below targetFps lands at about
    *  targetFps / stepCost: raiseFps must lie above that (hysteresis). */
   readonly raiseFps: number;
   /** Lower only below targetFps x this: a display capped at the target (30 Hz) is not too slow. */
   readonly meanTolerance: number;
-  /** Cost factor of one pixel ratio step (RATIO_STEP^2); used to skip several levels when far too slow. */
+  /** Cost factor of one pixel ratio step (RATIO_STEP^2): the largest gain of a step, for the
+   *  hysteresis check. */
   readonly stepCost: number;
+  /** A step down that raises the frame rate by less than this factor shows that its axis is not
+   *  the bottleneck. */
+  readonly gainMin: number;
   /** Measurement window, in s, and the frames it needs at least (a median needs a few). */
   readonly windowSeconds: number;
   readonly windowFrames: number;
@@ -47,7 +56,7 @@ export interface AdaptiveOptions {
   readonly settleSeconds: number;
   /** Standing still this long shows the full pixel ratio, in s. */
   readonly stillSeconds: number;
-  /** A level reached from below is on probation until probeWindows windows were measured on it
+  /** A state reached from below is on probation until probeWindows windows were measured on it
    *  (counted while moving, pauses do not end it). Left during probation, it is locked for
    *  lockSeconds, doubled on every repeat: no pendulum, e.g. between LoD on and off. */
   readonly probeWindows: number;
@@ -57,7 +66,7 @@ export interface AdaptiveOptions {
 export const TARGET_FPS = 30;
 export const MIN_FPS = 24;
 export const RAISE_FPS = 45;
-/** Pixel ratio step of the quality ladder (render.ts): one step changes the pixel count by 0.72. */
+/** Pixel ratio step (render.ts): one step changes the pixel count by 0.72. */
 export const RATIO_STEP = 0.85;
 
 export const DEFAULT_ADAPTIVE: AdaptiveOptions = {
@@ -66,16 +75,17 @@ export const DEFAULT_ADAPTIVE: AdaptiveOptions = {
   raiseFps: RAISE_FPS,
   meanTolerance: 0.95,
   stepCost: RATIO_STEP ** 2,
-  windowSeconds: 1,
+  gainMin: 1.08,
+  windowSeconds: 0.5,
   windowFrames: 3,
   outlierFactor: 4,
   maxOutliers: 1,
   lowerWindows: 2,
-  meanWindows: 3,
-  raiseWindows: 3,
-  settleSeconds: 1,
+  meanWindows: 4,
+  raiseWindows: 6,
+  settleSeconds: 0.5,
   stillSeconds: 0.5,
-  probeWindows: 4,
+  probeWindows: 8,
   lockSeconds: 30,
 };
 
@@ -108,9 +118,21 @@ export function robustWindow(times: readonly number[], outlierFactor: number, ma
 }
 
 const fpsOf = (w: WindowResult): number => (w.seconds > 0 ? w.frames / w.seconds : Infinity);
+const sum = (ws: readonly WindowResult[]): WindowResult =>
+  ws.reduce((a, w) => ({ frames: a.frames + w.frames, seconds: a.seconds + w.seconds }), { frames: 0, seconds: 0 });
 
 export class AdaptiveQuality {
-  private _level = 0;
+  /** Steps taken down per axis. */
+  private step: Record<Axis, number> = { ratio: 0, budget: 0 };
+  /** Steps down in order (raising undoes the last one first). */
+  private taken: Axis[] = [];
+  /** Whether an axis may help: false once one of its steps brought less than gainMin. */
+  private helps: Record<Axis, boolean> = { ratio: true, budget: true };
+  /** Measured gain per step of an axis (fps factor), once it has shown to help: only then several
+   *  steps at once, as many as that gain needs to reach the target. */
+  private gain: Record<Axis, number | null> = { ratio: null, budget: null };
+  /** Last step down and the frame rate before it, until its gain is measured. */
+  private pending: { axis: Axis; fps: number; count: number } | null = null;
   private now = 0;
   private window: number[] = [];
   private windowTime = 0;
@@ -118,46 +140,52 @@ export class AdaptiveQuality {
   private settle = 0;
   private stillFor = 0;
   private _changes = 0;
-  /** Level on probation after a raise and the windows measured on it since; until when (and how
-   *  often) each level is locked. */
-  private probation: { level: number; windows: number } | null = null;
-  private lockedUntil = new Map<number, number>();
-  private locks = new Map<number, number>();
+  /** State on probation after a raise and the windows measured on it since; until when (and how
+   *  often) each state is locked. */
+  private probation: { state: string; windows: number } | null = null;
+  private lockedUntil = new Map<string, number>();
+  private locks = new Map<string, number>();
 
   constructor(
-    readonly levels: readonly QualityLevel[],
+    readonly axes: QualityAxes,
     private readonly options: AdaptiveOptions = DEFAULT_ADAPTIVE,
   ) {
-    if (levels.length === 0) throw new Error("no quality levels");
+    if (axes.ratios.length === 0 || axes.budgets.length === 0) throw new Error("no quality steps");
     if (!(options.minFps <= options.targetFps && options.targetFps / options.stepCost < options.raiseFps)) {
       throw new Error("no hysteresis: targetFps / stepCost >= raiseFps");
     }
     this.settle = options.settleSeconds;
   }
 
-  /** Index into `levels`: 0 = full quality. */
+  /** Steps down from full quality (both axes): 0 = full quality. */
   get level(): number {
-    return this._level;
+    return this.step.ratio + this.step.budget;
+  }
+
+  /** Number of states on the longest way down (both axes at their lowest step). */
+  get levels(): number {
+    return this.axes.ratios.length + this.axes.budgets.length - 1;
   }
 
   /** Pixel ratio to render with (the full one while the camera stands still). */
   get ratio(): number {
-    const full = this.levels[0] as QualityLevel;
-    return this.stillFor >= this.options.stillSeconds ? full.ratio : this.current.ratio;
+    const still = this.stillFor >= this.options.stillSeconds;
+    return this.axes.ratios[still ? 0 : this.step.ratio] as number;
   }
 
   /** Splat budget to render with; null = LoD off. */
   get budget(): number | null {
-    return this.current.budget;
+    return this.axes.budgets[this.step.budget] as number | null;
   }
 
-  /** Number of level changes (tests: no oscillation). */
+  /** Whether the pixel ratio and the budget have shown to help (tests, stats). */
+  get bottleneck(): Readonly<Record<Axis, boolean>> {
+    return this.helps;
+  }
+
+  /** Number of changes (tests: no oscillation). */
   get changes(): number {
     return this._changes;
-  }
-
-  private get current(): QualityLevel {
-    return this.levels[this._level] as QualityLevel;
   }
 
   /** Feeds one frame (duration in s, whether the camera moved). */
@@ -194,41 +222,93 @@ export class AdaptiveQuality {
     const last = (n: number): WindowResult[] => (r.length >= n ? r.slice(-n) : []);
     const below = last(o.lowerWindows);
     const recent = last(o.meanWindows);
-    const mean = recent.length > 0 ? fpsOf(recent.reduce((a, w) => ({ frames: a.frames + w.frames, seconds: a.seconds + w.seconds }))) : Infinity;
+    const mean = recent.length > 0 ? fpsOf(sum(recent)) : Infinity;
+    // gain of the last step down, once there is a measurement on the new state: a step that did
+    // not help is taken back (it would cost detail for nothing), its axis is left alone from now on
+    let undone = false;
+    if (this.pending && below.length > 0) {
+      const { axis, fps, count } = this.pending;
+      this.pending = null;
+      const gain = fpsOf(sum(r)) / fps;
+      if (gain < o.gainMin) {
+        this.helps[axis] = false;
+        this.step[axis] -= count;
+        this.taken.splice(-count);
+        undone = true;
+      } else {
+        this.gain[axis] = gain ** (1 / count);
+      }
+    }
     const lower = (below.length > 0 && below.every((w) => fpsOf(w) < o.minFps)) || mean < o.targetFps * o.meanTolerance;
     // probation counts only windows in which both checks could run (enough history)
     if (this.probation && !lower && r.length >= o.meanWindows && ++this.probation.windows >= o.probeWindows) {
       this.probation = null;
     }
-    if (lower && this._level < this.levels.length - 1) {
-      // far too slow (e.g. software rendering): several levels at once, one per factor stepCost
+    if (lower) {
+      const axis = this.axisDown();
+      if (axis === null) {
+        if (undone) this.changed();
+        return;
+      }
       const fps = Math.min(mean, ...below.map(fpsOf));
-      const steps = Math.max(1, Math.floor(Math.log(o.targetFps / fps) / Math.log(1 / o.stepCost)));
+      // far too slow: several steps at once on an axis that has helped, as many as its measured
+      // gain per step needs to reach the target
+      const perStep = this.gain[axis];
+      const steps = perStep === null ? 1 : Math.max(1, Math.ceil(Math.log(o.targetFps / fps) / Math.log(perStep)));
       this.lockIfProbe();
-      this.change(Math.min(this.levels.length - 1, this._level + steps));
+      const count = Math.min(steps, this.room(axis));
+      this.pending = { axis, fps: fpsOf(sum(r)), count };
+      this.step[axis] += count;
+      for (let i = 0; i < count; i++) this.taken.push(axis);
+      this.changed();
+      return;
+    }
+    if (undone) {
+      this.changed();
       return;
     }
     const above = last(o.raiseWindows);
-    if (above.length > 0 && above.every((w) => fpsOf(w) > o.raiseFps) && this._level > 0) {
-      const next = this._level - 1;
-      if ((this.lockedUntil.get(next) ?? -Infinity) > this.now) return;
-      this.change(next);
-      this.probation = { level: next, windows: 0 };
+    const axis = this.taken[this.taken.length - 1];
+    if (axis && above.length > 0 && above.every((w) => fpsOf(w) > o.raiseFps)) {
+      this.step[axis]--;
+      const state = this.state();
+      if ((this.lockedUntil.get(state) ?? -Infinity) > this.now) {
+        this.step[axis]++;
+        return;
+      }
+      this.taken.pop();
+      this.changed();
+      this.probation = { state, windows: 0 };
     }
   }
 
-  /** Leaving a level on probation: lock it (doubling on repeats). */
+  /** Steps left on an axis. */
+  private room(axis: Axis): number {
+    const steps = axis === "ratio" ? this.axes.ratios.length : this.axes.budgets.length;
+    return steps - 1 - this.step[axis];
+  }
+
+  /** Axis for the next step down: the pixel ratio first, never one that did not help; null at the
+   *  bottom or when neither helps (lowering would cost detail for nothing). */
+  private axisDown(): Axis | null {
+    return (["ratio", "budget"] as const).find((a) => this.room(a) > 0 && this.helps[a]) ?? null;
+  }
+
+  private state(): string {
+    return `${this.step.ratio},${this.step.budget}`;
+  }
+
+  /** Leaving a state on probation: lock it (doubling on repeats). */
   private lockIfProbe(): void {
     const probe = this.probation;
     this.probation = null;
-    if (probe?.level !== this._level) return;
-    const n = (this.locks.get(this._level) ?? 0) + 1;
-    this.locks.set(this._level, n);
-    this.lockedUntil.set(this._level, this.now + this.options.lockSeconds * 2 ** (n - 1));
+    if (probe?.state !== this.state()) return;
+    const n = (this.locks.get(probe.state) ?? 0) + 1;
+    this.locks.set(probe.state, n);
+    this.lockedUntil.set(probe.state, this.now + this.options.lockSeconds * 2 ** (n - 1));
   }
 
-  private change(level: number): void {
-    this._level = level;
+  private changed(): void {
     this._changes++;
     this.restart();
   }

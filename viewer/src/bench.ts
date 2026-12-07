@@ -141,6 +141,8 @@ export interface BenchContext {
   readonly ratio: readonly [number, number];
   /** Lowest and highest quality level (KAN-95, 0 = full quality). */
   readonly levels: readonly [number, number];
+  /** Axes of the adaptive quality whose step brought no gain (KAN-95), e.g. ["Pixel-Ratio"]. */
+  readonly noEffect?: readonly string[];
   readonly version: string;
 }
 
@@ -150,7 +152,7 @@ export function benchReport(s: BenchSummary, c: BenchContext): string {
   const levels = c.levels[0] === c.levels[1] ? `${c.levels[0]}` : `${c.levels[0]}–${c.levels[1]}`;
   return [
     `Messfahrt (${BENCH_SECONDS} s): fps ${de(s.fps, 1)} · min ${s.min === null ? "–" : de(s.min)} · p95 ${de(s.p95Ms)} ms`,
-    `Splats ${de(c.splats)} · Budget ${c.budget === null ? "alle" : de(c.budget)} · Pixel-Ratio ${ratio} · Stufe ${levels}`,
+    `Splats ${de(c.splats)} · Budget ${c.budget === null ? "alle" : de(c.budget)} · Pixel-Ratio ${ratio} · Stufe ${levels}${c.noEffect?.length ? ` · ohne Wirkung: ${c.noEffect.join(", ")}` : ""}`,
     `render=${c.render} · ${c.version}`,
   ].join("\n");
 }

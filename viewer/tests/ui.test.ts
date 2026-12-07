@@ -57,6 +57,7 @@ describe("URL parameters", () => {
       stats: false,
       foreignUrl: false,
       render: "auto",
+      renderUnknown: null,
       budget: null,
       dpr: null,
       bench: false,
@@ -83,6 +84,10 @@ describe("URL parameters", () => {
       bench: true,
     });
     expect(parseParams("?render=fast&budget=abc&dpr=9", BASE)).toMatchObject({ render: "auto", budget: null, dpr: 3 });
+    // a typo falls back to auto and is kept for the report (KAN-95: `render=1` instead of `max`)
+    expect(parseParams("?render=1", BASE)).toMatchObject({ render: "auto", renderUnknown: "1" });
+    expect(parseParams("?render=max", BASE).renderUnknown).toBeNull();
+    expect(parseParams("?render=auto", BASE).renderUnknown).toBeNull();
     expect(parseParams("?budget=10&dpr=0.1", BASE)).toMatchObject({ budget: 10_000, dpr: 0.5 });
     expect(parseParams("?target=60", BASE).target).toBe(60);
     expect(parseParams("?target=0", BASE).target).toBe(0.1); // KAN-95, clamped to 0.1-120
