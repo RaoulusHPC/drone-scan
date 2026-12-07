@@ -32,10 +32,13 @@ export interface ViewerParams {
   readonly dpr: number | null;
   /** Fixed camera flight with an fps report (Q-7 measurement, KAN-87). */
   readonly bench: boolean;
+  /** Target frame rate of the adaptive quality (KAN-95); null = 30 fps. */
+  readonly target: number | null;
 }
 
 export const BUDGET_RANGE = [10_000, 10_000_000] as const;
 export const DPR_RANGE = [0.5, 3] as const;
+export const TARGET_RANGE = [0.1, 120] as const;
 
 function flagOn(value: string | null): boolean {
   return value !== null && value !== "0" && value !== "false";
@@ -81,6 +84,7 @@ export function parseParams(search: string, base: string): ViewerParams {
     budget: budget === null ? null : Math.round(budget),
     dpr: clampedNumber(q.get("dpr"), DPR_RANGE),
     bench,
+    target: clampedNumber(q.get("target"), TARGET_RANGE),
     asOf: asOf && !Number.isNaN(Date.parse(asOf)) ? asOf : null,
     state: q.get("state") ?? "",
     preview: flagOn(q.get("preview")),

@@ -6,7 +6,7 @@ import "./style.css";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 import * as THREE from "three";
 import { aboutView } from "./about";
-import { AdaptiveResolution, DEFAULT_ADAPTIVE } from "./adaptive";
+import { AdaptiveQuality, optionsForTarget } from "./adaptive";
 import { BenchRun, benchReport } from "./bench";
 import { registerServiceWorker } from "./pwa";
 import { ViewerControls } from "./controls";
@@ -17,7 +17,7 @@ import { viewerNote } from "./model-view";
 import { type Mode, parseParams } from "./params";
 import { onPress } from "./press";
 import { renderQuality } from "./quality-panel";
-import { renderSettings } from "./render";
+import { qualityLevels, renderSettings } from "./render";
 import { FpsMeter } from "./stats";
 import { hasWebGL2 } from "./webgl";
 
@@ -166,10 +166,11 @@ function start(): void {
     return;
   }
 
-  // resolution and splat budget per device and URL (KAN-87, render.ts)
+  // resolution and splat budget per device and URL (KAN-87, render.ts); the adaptive quality
+  // (KAN-95) starts with full quality once the scene is shown
   const settings = renderSettings(params, { touch: isTouch, devicePixelRatio: window.devicePixelRatio });
-  const [minRatio, maxRatio] = settings.pixelRatio;
-  const adaptive = minRatio < maxRatio ? new AdaptiveResolution({ ...DEFAULT_ADAPTIVE, min: minRatio, max: maxRatio }) : null;
+  const maxRatio = settings.pixelRatio[1];
+  let adaptive: AdaptiveQuality | null = null;
   const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
   renderer.setPixelRatio(maxRatio);
   renderer.setSize(window.innerWidth, window.innerHeight);
@@ -211,15 +212,15 @@ function start(): void {
   let totalSplats = 0;
   let sceneUnit = 1;
   let info = "";
-  let bench: { run: BenchRun; ratios: [number, number] } | null = null;
+  let bench: { run: BenchRun; ratios: [number, number]; levels: [number, number]; budget: number | null } | null = null;
   const lastPose = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };
   const clock = new THREE.Clock();
   renderer.setAnimationLoop((time) => {
     const dt = clock.getDelta();
     controls.update(dt);
     if (bench) runBench(time);
-    // adaptive resolution: only while the camera moves (KAN-87)
-    if (adaptive) {
+    // adaptive quality: measured only while the camera moves (KAN-87, KAN-95)
+    if (adaptive && current) {
       // with a tolerance: OrbitControls damping keeps nudging the camera by invisible amounts
       const step = MOVE_EPSILON * sceneUnit;
       const moving =
@@ -227,15 +228,25 @@ function start(): void {
         8 * (1 - Math.abs(lastPose.quaternion.dot(camera.quaternion))) > TURN_EPSILON;
       lastPose.position.copy(camera.position);
       lastPose.quaternion.copy(camera.quaternion);
-      const ratio = adaptive.update(dt, moving);
+      adaptive.update(dt, moving);
+      const { ratio, budget, level } = adaptive;
       if (ratio !== renderer.getPixelRatio()) renderer.setPixelRatio(ratio);
-      if (bench) bench.ratios = [Math.min(bench.ratios[0], ratio), Math.max(bench.ratios[1], ratio)];
+      current.enableLod = budget !== null;
+      if (budget !== null) spark.lodSplatCount = budget;
+      if (bench && bench.run.measuring) {
+        bench.ratios = [Math.min(bench.ratios[0], ratio), Math.max(bench.ratios[1], ratio)];
+        bench.levels = [Math.min(bench.levels[0], level), Math.max(bench.levels[1], level)];
+        if (budget !== null) bench.budget = Math.min(bench.budget ?? Infinity, budget);
+      }
     }
     renderer.render(scene, camera);
     if (meter) {
       meter.frame(time);
       const ratio = `Pixel-Ratio: ${renderer.getPixelRatio().toFixed(2)}`;
-      ui.stats.textContent = `${meter.summary()}\n${info}\n${ratio}`;
+      const level = adaptive
+        ? `\nStufe ${adaptive.level}/${adaptive.levels.length - 1} · Budget ${adaptive.budget?.toLocaleString("de-DE") ?? "alle"}`
+        : "";
+      ui.stats.textContent = `${meter.summary()}\n${info}\n${ratio}${level}`;
     }
   });
 
@@ -246,9 +257,10 @@ function start(): void {
     if (state.phase === "done") {
       const report = benchReport(state.summary, {
         splats: totalSplats,
-        budget: settings.lod ? settings.budget : null,
+        budget: adaptive ? bench.budget : settings.budget,
         render: params.render,
         ratio: adaptive ? bench.ratios : [renderer.getPixelRatio(), renderer.getPixelRatio()],
+        levels: adaptive ? bench.levels : [0, 0],
         version: aboutView(__BUILD_INFO__).versionText,
       });
       ui.bench.textContent = report;
@@ -270,7 +282,9 @@ function start(): void {
   async function show(bytes: Uint8Array, fileName: string, loadStart: number): Promise<void> {
     ui.loadingText.textContent = "Szene wird aufbereitet …";
     ui.progress.removeAttribute("value");
-    const mesh = new SplatMesh({ fileBytes: bytes, fileName });
+    adaptive = null; // the quality ladder depends on the scene size
+    // LoD only with a fixed budget; the adaptive quality switches it per frame (KAN-95)
+    const mesh = new SplatMesh({ fileBytes: bytes, fileName, enableLod: settings.budget !== null });
     await mesh.initialized;
     if (current) {
       scene.remove(current);
@@ -288,6 +302,9 @@ function start(): void {
       await mesh.createLodSplats();
       if (current !== mesh) return; // another scene was loaded meanwhile
     }
+    const levels = qualityLevels(settings, total);
+    adaptive = levels.length > 1 ? new AdaptiveQuality(levels, optionsForTarget(params.target)) : null;
+    renderer.setPixelRatio(maxRatio);
     controls.setScene(frame);
     controls.setMode(params.mode);
     const seconds = (performance.now() - loadStart) / 1000;
@@ -306,7 +323,7 @@ function start(): void {
       controls.setLocked(true);
       ui.bench.hidden = false;
       delete ui.bench.dataset["state"];
-      bench = { run: new BenchRun(frame), ratios: [Infinity, 0] };
+      bench = { run: new BenchRun(frame), ratios: [Infinity, 0], levels: [Infinity, 0], budget: null };
     }
     // measurement hook (Q-7, Playwright) only with ?stats=1; numbers only, no scene content
     if (params.stats) Object.assign(window, {
@@ -321,7 +338,9 @@ function start(): void {
         direction: () => camera.getWorldDirection(new THREE.Vector3()).toArray(),
         start: () => frame.start,
         lod: settings.lod,
-        budget: settings.budget,
+        budget: () => (adaptive ? adaptive.budget : settings.budget),
+        level: () => adaptive?.level ?? 0,
+        levels: adaptive?.levels.length ?? 1,
         pixelRatio: () => renderer.getPixelRatio(),
         renderedSplats: () => mesh.numSplats,
       },

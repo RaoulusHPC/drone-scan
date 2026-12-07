@@ -1,24 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from "vitest";
-import { LOD_RENDER_SCALE, TOUCH_SPLAT_BUDGET, renderSettings } from "../src/render";
+import { LOD_RENDER_SCALE, TOUCH_SPLAT_BUDGETS, renderSettings } from "../src/render";
 
 const phone = { touch: true, devicePixelRatio: 3 };
 const desktop = { touch: false, devicePixelRatio: 1 };
 const auto = { render: "auto", budget: null, dpr: null } as const;
 
-describe("renderSettings (KAN-87)", () => {
-  it("uses budget and adaptive resolution on phones by default", () => {
-    /** Given a phone without URL switches, When the settings are made, Then LoD with the touch budget and pixel ratio 1-2. */
+describe("renderSettings (KAN-87, KAN-95)", () => {
+  it("prepares the adaptive budgets on phones by default, without a fixed budget", () => {
+    /** Given a phone without URL switches, When the settings are made, Then a LoD tree, no fixed budget, the touch budgets and pixel ratio 1-2. */
     expect(renderSettings(auto, phone)).toEqual({
       lod: true,
-      budget: TOUCH_SPLAT_BUDGET,
+      budget: null,
+      budgets: TOUCH_SPLAT_BUDGETS,
       lodRenderScale: LOD_RENDER_SCALE,
       pixelRatio: [1, 2],
     });
   });
 
   it("keeps all splats on the desktop", () => {
-    expect(renderSettings(auto, desktop)).toMatchObject({ lod: false, budget: null, pixelRatio: [1, 1] });
+    expect(renderSettings(auto, desktop)).toMatchObject({ lod: false, budget: null, budgets: [], pixelRatio: [1, 1] });
   });
 
   it("reproduces the state before KAN-87 with render=max", () => {
@@ -26,6 +27,7 @@ describe("renderSettings (KAN-87)", () => {
     expect(renderSettings({ ...auto, render: "max" }, phone)).toEqual({
       lod: false,
       budget: null,
+      budgets: [],
       lodRenderScale: 1,
       pixelRatio: [2, 2],
     });
@@ -35,6 +37,7 @@ describe("renderSettings (KAN-87)", () => {
     expect(renderSettings({ ...auto, budget: 200_000, dpr: 1.5 }, desktop)).toMatchObject({
       lod: true,
       budget: 200_000,
+      budgets: [],
       pixelRatio: [1.5, 1.5],
     });
     expect(renderSettings({ render: "max", budget: 200_000, dpr: 1.25 }, phone)).toMatchObject({
