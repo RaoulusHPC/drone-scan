@@ -527,6 +527,18 @@ def test_preview_job_runs_with_the_preview_profile(client: TestClient, workspace
     assert (full["profile"], full["preview"]) == ("low_vram_6gb", False)
 
 
+def test_accepted_quality_keeps_the_preview(client: TestClient, workspace: Path) -> None:
+    """Given a scan whose preview stopped at a red ampel (KAN-99)
+    When "Trotzdem verarbeiten" submits preview and accept_quality together
+    Then the job is a preview with the preview profile and passes the acceptance on.
+    """
+    scan_id = new_scan(client, workspace)
+
+    job = wait_for(client, submit(client, scan_id, preview=True, accept_quality=True)["id"])
+
+    assert (job["profile"], job["preview"], job["accept_quality"]) == ("preview_6gb", True, True)
+
+
 def test_preview_profile_given_by_name_is_a_preview(client: TestClient, workspace: Path) -> None:
     """Given a job request naming the preview profile directly
     When it is posted

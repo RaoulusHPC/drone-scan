@@ -61,6 +61,10 @@ class Job(BaseModel):
     profile: str | None = Field(description="Profile of the stages; None: the server's profile.")
     preview: bool = Field(default=False, description="Started as a quick preview (KAN-100).")
     force: bool
+    accept_quality: bool = Field(
+        default=False,
+        description="Process a red quality ampel anyway (`ingest --accept-quality`, KAN-99).",
+    )
     status: JobStatus = "queued"
     stages_done: int = Field(default=0, description="Finished stages; resume starts after them.")
     current_stage: str | None = None

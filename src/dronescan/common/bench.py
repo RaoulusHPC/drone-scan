@@ -268,6 +268,11 @@ class RoomResult(BaseModel):
     curve: list[dict[str, Any]] = []
     eta_trace: EtaTrace | None = None  # progress over time, numbers only (KAN-93)
     eta_max_deviation: float | None = None  # replayed remaining time, from 25 % on
+    # capture quality ampel of ingest (KAN-99); the bench always processes red rooms anyway
+    quality: str | None = None  # overall light: grün, gelb, rot
+    quality_accepted: bool = False  # red, processed anyway
+    weak_texture_ratio: float | None = None  # worst flight: share of frames with weak texture
+    fast_turn_ratio: float | None = None  # worst flight: share of pairs turned too fast
 
 
 class BenchRun(BaseModel):
@@ -302,6 +307,28 @@ def _process_peak(stage: str, manifest: Manifest) -> float | None:
     return manifest.peak_vram_mb
 
 
+def _collect_quality(scan: Path, ingest: Manifest, result: RoomResult) -> None:
+    """Ampel of the scan and the worst texture/turning values of its flights (KAN-99)."""
+    quality = ingest.metrics.get("quality")
+    if not isinstance(quality, dict):
+        return
+    overall = quality.get("overall")
+    result.quality = overall if isinstance(overall, str) else None
+    result.quality_accepted = quality.get("accepted") is True
+    values: dict[str, list[float]] = {"texture": [], "turning": []}
+    for path in sorted((scan / "ingest").glob("f*/quality.json")):
+        try:
+            flight = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for criterion, found in values.items():
+            value = (flight.get(criterion) or {}).get("value")
+            if isinstance(value, int | float):
+                found.append(float(value))
+    result.weak_texture_ratio = max(values["texture"], default=None)
+    result.fast_turn_ratio = max(values["turning"], default=None)
+
+
 def collect(scan: Path, result: RoomResult, seconds: dict[str, float]) -> RoomResult:
     """Fill ``result`` from the stage manifests of ``scan`` (wall time per stage measured)."""
     manifests: dict[str, Manifest] = {}
@@ -319,6 +346,8 @@ def collect(scan: Path, result: RoomResult, seconds: dict[str, float]) -> RoomRe
                 error_code=manifest.error_code,
                 hints=list(manifest.hints),
             )
+    if (ingest := manifests.get("ingest")) is not None:
+        _collect_quality(scan, ingest, result)
     if (sfm := manifests.get("sfm")) is not None:
         m = sfm.metrics
         result.keyframes = _integer(m, "keyframes")
@@ -423,6 +452,10 @@ CSV_FIELDS = [
     "scale_error_pct",
     "search_top3_ratio",
     "search_s",
+    "quality",
+    "quality_accepted",
+    "weak_texture_ratio",
+    "fast_turn_ratio",
 ]
 
 
@@ -449,6 +482,10 @@ def _csv_row(result: RoomResult) -> dict[str, Any]:
         "scale_error_pct": result.scale_error_pct,
         "search_top3_ratio": result.search_top3_ratio,
         "search_s": result.search_seconds,
+        "quality": result.quality,
+        "quality_accepted": result.quality_accepted,
+        "weak_texture_ratio": result.weak_texture_ratio,
+        "fast_turn_ratio": result.fast_turn_ratio,
     }
     for stage in STAGES:
         measure = result.stages.get(stage)
@@ -463,6 +500,10 @@ def to_csv(run: BenchRun) -> str:
     for result in run.rooms:
         writer.writerow(_csv_row(result))
     return buffer.getvalue()
+
+
+def _share(value: float | None) -> str:
+    return NA if value is None else f"{value:.0%}"
 
 
 def _fmt(value: float | int | None, digits: int = 1) -> str:
@@ -552,6 +593,22 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
         verdicts = judge(r, quality, run.gpu_factor)
         cells = [f"{marks[v]} {text}".strip() for v, text in verdicts.values()]
         lines.append(f"| {r.id} | " + " | ".join(cells) + " |")
+    lines += [
+        "",
+        "## Aufnahmequalität (ingest, KAN-99)",
+        "",
+        "Die Bench verarbeitet rote Räume trotzdem (`ingest --accept-quality`), damit alle "
+        "Stufen gemessen werden. Anteile: schlechtester Flug.",
+        "",
+        "| Raum | Ampel | wenig Struktur | zu schnell gedreht | trotz Rot verarbeitet |",
+        "|---|---|---|---|---|",
+    ]
+    for r in run.rooms:
+        accepted = "ja" if r.quality_accepted else ("nein" if r.quality else NA)
+        lines.append(
+            f"| {r.id} | {r.quality or NA} | {_share(r.weak_texture_ratio)} "
+            f"| {_share(r.fast_turn_ratio)} | {accepted} |"
+        )
     lines += ["", "## Laufzeit je Stufe (s)", "", "| Raum | " + " | ".join(STAGES) + " |"]
     lines.append("|---|" + "---|" * len(STAGES))
     for r in run.rooms:
@@ -735,7 +792,9 @@ def run_room(
     for stage in STAGES:
         started = time.monotonic()
         with ProgressRecorder(progress_file(scan / stage)) as recorder:
-            proc = cli([stage, "--scan", str(scan), "--profile", profile], env)
+            # a red ampel must not hide the measurements of the later stages (KAN-99)
+            accept = ["--accept-quality"] if stage == "ingest" else []
+            proc = cli([stage, "--scan", str(scan), "--profile", profile, *accept], env)
         seconds[stage] = round(time.monotonic() - started, 1)
         traces.append(StageTrace(stage=stage, seconds=seconds[stage], samples=recorder.samples))
         log.info("bench_stage_done", room=room.id, stage=stage, code=proc.returncode)

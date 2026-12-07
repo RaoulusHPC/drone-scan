@@ -206,6 +206,32 @@ elif command == "model_converter":
     (out / "points3D.txt").write_text(
         "# comment\\n1 0 0 0 1 2 3 0.5 1 0 2 0\\n2 0 0 0 1 2 3 1.0 1 1 2 1\\n"
     )
+
+if command.endswith("_matcher") and config.get("database"):
+    # a real COLMAP database with the counts the diagnosis reads (KAN-99)
+    import sqlite3
+    wanted = config["database"]
+    database = host(options["--database_path"])
+    names = (work / "image_list.txt").read_text().split()
+    database.unlink()
+    conn = sqlite3.connect(database)
+    conn.execute("CREATE TABLE images (image_id INTEGER PRIMARY KEY, name TEXT, camera_id INT)")
+    conn.execute("CREATE TABLE keypoints (image_id INTEGER PRIMARY KEY, rows INT, cols INT, data)")
+    conn.execute(
+        "CREATE TABLE two_view_geometries (pair_id INTEGER PRIMARY KEY, rows INT, cols INT, "
+        "data, config INT)"
+    )
+    ids = dict((name, index) for index, name in enumerate(names, start=1))
+    for name, index in ids.items():
+        conn.execute("INSERT INTO images VALUES (?, ?, 1)", (index, name))
+        conn.execute("INSERT INTO keypoints VALUES (?, ?, 6, NULL)", (index, wanted["keypoints"]))
+    for first, second, rows in wanted["pairs"]:
+        a, b = sorted((ids[first], ids[second]))
+        conn.execute(
+            "INSERT INTO two_view_geometries VALUES (?, ?, 2, NULL, 2)", (a * 2147483647 + b, rows)
+        )
+    conn.commit()
+    conn.close()
 """
 
 FAKE_NVIDIA_SMI = """#!{python}
@@ -228,6 +254,11 @@ class FakeDocker:
 
     def models(self, *sizes: int) -> None:
         self.config["models"] = [[size, 100] for size in sizes]
+        self.save()
+
+    def database(self, keypoints: int, pairs: list[tuple[str, str, int]]) -> None:
+        """The matcher leaves a COLMAP database with these counts (KAN-99)."""
+        self.config["database"] = {"keypoints": keypoints, "pairs": pairs}
         self.save()
 
     def fail(self, command: str, output: str, code: int = 1, times: int = 1, skip: int = 0) -> None:

@@ -9,7 +9,11 @@ export interface ScanQuality {
   readonly overall: Light;
   readonly flights: Readonly<Record<string, Light>>;
   readonly hints: readonly string[];
+  /** Red, but processed anyway on request (`ingest --accept-quality`, KAN-99). */
+  readonly accepted: boolean;
 }
+
+export const ACCEPTED_NOTE = "Trotz roter Ampel auf Wunsch verarbeitet: Das Modell kann Lücken haben.";
 
 const LIGHTS: readonly Light[] = ["grün", "gelb", "rot"];
 
@@ -52,7 +56,7 @@ export function parseQuality(manifest: unknown): ScanQuality | null {
   const hints = Array.isArray(rawHints)
     ? rawHints.filter((h): h is string => typeof h === "string")
     : [];
-  return { overall: quality["overall"], flights, hints };
+  return { overall: quality["overall"], flights, hints, accepted: quality["accepted"] === true };
 }
 
 export interface QualityView {
@@ -61,6 +65,8 @@ export interface QualityView {
   readonly title: string;
   readonly flights: readonly { id: string; light: Light; cssClass: string; label: string }[];
   readonly hints: readonly string[];
+  /** Shown above the hints; null when there is nothing to note. */
+  readonly note: string | null;
 }
 
 /** Display model of the ampel; flights are listed only when there is more than one. */
@@ -78,5 +84,6 @@ export function qualityView(q: ScanQuality): QualityView {
           })
         : [],
     hints: q.overall === "grün" ? [] : q.hints,
+    note: q.accepted && q.overall === "rot" ? ACCEPTED_NOTE : null,
   };
 }

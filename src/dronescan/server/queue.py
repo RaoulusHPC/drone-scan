@@ -61,6 +61,8 @@ PIPELINE: tuple[StageName, ...] = ("ingest", "sfm", "recon", "compress")
 """Stage commands in pipeline order (search index follows with EP-07)."""
 
 StageCommand = Callable[[str, Path, str | None, bool], list[str]]
+ACCEPT_QUALITY_STAGES = ("ingest",)
+"""Stages with ``--accept-quality`` (KAN-99): a job with ``accept_quality`` passes it on."""
 
 log = structlog.get_logger(__name__)
 
@@ -183,6 +185,7 @@ class JobQueue:
         stages: list[str],
         profile: str | None,
         force: bool,
+        accept_quality: bool = False,
         preview: bool = False,
     ) -> Job:
         with self._lock:
@@ -198,10 +201,17 @@ class JobQueue:
                 profile=profile,
                 preview=preview,
                 force=force,
+                accept_quality=accept_quality,
             )
             self.store.add(job, _job_event(job))
         self._wake.set()
-        log.info("job_queued", job_id=job.id, stages=stages)
+        log.info(
+            "job_queued",
+            job_id=job.id,
+            stages=stages,
+            accept_quality=accept_quality,
+            preview=preview,
+        )
         return job
 
     def delete_scan(self, scan_id: str) -> Path:
@@ -449,6 +459,8 @@ class JobQueue:
             for old in (progress, started_marker(scan_dir / stage)):
                 old.unlink(missing_ok=True)
         command = self.command(stage, scan_dir, job.profile, job.force)
+        if job.accept_quality and stage in ACCEPT_QUALITY_STAGES:
+            command = [*command, "--accept-quality"]
         with log_path.open("ab") as output:
             proc = subprocess.Popen(
                 command,

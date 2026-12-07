@@ -137,9 +137,15 @@ codes:
   - id: ingest.quality_red
     exit_code: 20
     scope: ingest
-    cause: Die Gesamtampel aus Schärfe, Belichtung, Bewegung und Abdeckung steht auf Rot (Einzelbewertung je Flug in ingest/<flight_id>/quality.json).
+    cause: >-
+      Die Gesamtampel aus Schärfe, Belichtung, Bewegung, Abdeckung, Textur und Drehung steht auf
+      Rot (Einzelbewertung je Flug mit den betroffenen Stellen im Video in
+      ingest/<flight_id>/quality.json).
     hints:
       - Die Hinweise der Meldung zu den roten Kriterien befolgen und neu aufnehmen.
+      - >-
+        Trotzdem verarbeiten: `drone-scan ingest --accept-quality` bzw. in der Web-App
+        „Trotzdem verarbeiten“. Die Rekonstruktion kann dann scheitern oder Lücken haben.
   # --- sfm -------------------------------------------------------------------------------
   - id: sfm.frames_missing
     exit_code: 10
@@ -166,10 +172,24 @@ codes:
     hints:
       - "Abhilfe: Logdateien in sfm/colmap/logs/ prüfen und mit --force erneut ausführen."
     exceptions: [ColmapError, ColmapTimeoutError]
+  - id: sfm.flights_disconnected
+    exit_code: 20
+    scope: sfm
+    cause: >-
+      Mehrere Flüge haben keinen gemeinsamen Bereich (kein Bildpaar zweier Flüge passt
+      zusammen), und die größte verbundene Gruppe erreicht nicht die nötigen 80 % der
+      Einzelbilder. Die Stufe bricht vor dem Mapper ab (Messwerte unter metrics.flight_groups).
+    hints:
+      - >-
+        Den Türbereich zwischen den Flügen doppelt aufnehmen (der nächste Flug beginnt, wo der
+        vorige endete) oder dort einen AprilTag anbringen, der in beiden Flügen zu sehen ist.
   - id: sfm.no_model
     exit_code: 20
     scope: sfm
-    cause: Aus den Einzelbildern entstand kein 3D-Modell, oder weniger als 80 % der Einzelbilder liegen im größten Teilmodell (Messwerte unter metrics).
+    cause: >-
+      Aus den Einzelbildern entstand kein 3D-Modell, oder weniger als 80 % der Einzelbilder
+      liegen im größten Teilmodell. Die Meldung nennt die Zahlen (Bildmerkmale je Bild,
+      passende Bildpaare, nicht verortete Stellen im Video je Flug; auch unter metrics).
     hints:
       - Licht einschalten und möglichst bei Tageslicht aufnehmen.
       - Langsamer bewegen (≤ 0,5 m/s) und 1 bis 1,5 m Abstand zu den Wänden halten.

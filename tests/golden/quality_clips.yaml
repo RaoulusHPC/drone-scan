@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Expected quality ampel of the synthetic clips in tests/test_quality_difficult.py (KAN-99).
+# The clips are generated in the test (numpy frames, lossless H.264), so nothing private and
+# nothing large is stored. Lights per criterion (only the ones a clip is about), the expected
+# exit code of `ingest` and bounds for measured values; thresholds, not exact values.
+# Raise `version` whenever an expectation changes.
+version: 1
+clips:
+  good: # steady pan along a textured wall, well lit
+    exit_code: 0
+    overall: grün
+  blurry: # every other half second heavily blurred (motion blur)
+    exit_code: 20
+    lights: { sharpness: rot }
+  dark: # textured wall at a tenth of the brightness
+    exit_code: 20
+    lights: { exposure: rot }
+  white_wall: # plain wall, slight noise, one small mark: nothing for SIFT to hold on to
+    exit_code: 20
+    lights: { texture: rot }
+    min_texture_value: 0.9 # share of weak frames
+  fast_pan: # textured wall, swung at about 80 °/s (limit 30 °/s)
+    exit_code: 20
+    lights: { turning: rot, texture: grün }
+    min_turn_p90_deg_s: 60

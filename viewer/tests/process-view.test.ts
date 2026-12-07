@@ -6,6 +6,7 @@ import {
   type Job,
   type JobEvent,
   applyEvent,
+  canAcceptQuality,
   clockOffset,
   initialProgress,
   jobRequest,
@@ -173,6 +174,14 @@ describe("next step", () => {
     expect(nextStep(job({ status: "failed", exit_code: 1 })).action).toBe("retry");
   });
 
+  it("offers 'Trotzdem verarbeiten' only after a red ampel stopped ingest (KAN-99)", () => {
+    /** Given finished jobs, Then only the one stopped by ingest.quality_red may be processed anyway. */
+    expect(canAcceptQuality(job({ status: "failed", exit_code: 20, error_code: "ingest.quality_red" }))).toBe(true);
+    expect(canAcceptQuality(job({ status: "failed", exit_code: 20, error_code: "sfm.no_model" }))).toBe(false);
+    expect(canAcceptQuality(job({ status: "failed", exit_code: 20, error_code: "ingest.too_few_frames" }))).toBe(false);
+    expect(canAcceptQuality(job({ status: "succeeded" }))).toBe(false);
+  });
+
   it("resumes cancelled and interrupted jobs; nothing while the job runs", () => {
     expect(nextStep(job({ status: "cancelled" }))).toMatchObject({ action: "resume", label: "Fortsetzen" });
     expect(nextStep(job({ status: "interrupted" })).action).toBe("resume");
@@ -189,8 +198,20 @@ describe("quick preview (KAN-100)", () => {
     /** Given the choice on the start panel, When the job request is built,
      *  Then "Vorschau (schnell)" sends preview: true and "Volle Qualität" leaves it out
      *  (the server's own profile). */
-    expect(JSON.parse(jobRequest("haus-eg", true))).toEqual({ scan_id: "haus-eg", preview: true });
-    expect(JSON.parse(jobRequest("haus-eg", false))).toEqual({ scan_id: "haus-eg" });
+    expect(JSON.parse(jobRequest("haus-eg", { preview: true }))).toEqual({ scan_id: "haus-eg", preview: true });
+    expect(JSON.parse(jobRequest("haus-eg", { preview: false }))).toEqual({ scan_id: "haus-eg" });
+    expect(JSON.parse(jobRequest("haus-eg"))).toEqual({ scan_id: "haus-eg" });
+  });
+
+  it("keeps the preview choice when a red ampel is accepted (KAN-99)", () => {
+    /** Given a stopped preview job, When "Trotzdem verarbeiten" starts a new one,
+     *  Then the request carries both flags. */
+    expect(JSON.parse(jobRequest("haus-eg", { preview: true, acceptQuality: true }))).toEqual({
+      scan_id: "haus-eg",
+      preview: true,
+      accept_quality: true,
+    });
+    expect(JSON.parse(jobRequest("haus-eg", { acceptQuality: true }))).toEqual({ scan_id: "haus-eg", accept_quality: true });
   });
 
   it("says after a preview that the full quality can follow", () => {

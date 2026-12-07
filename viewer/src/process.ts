@@ -10,12 +10,15 @@ import "./scans.css";
 import "./process.css";
 import { aboutView } from "./about";
 import {
+  ACCEPT_QUALITY_CONFIRM,
+  ACCEPT_QUALITY_LABEL,
   FINAL,
   type Job,
   type JobEvent,
   type NextStep,
   type Progress,
   applyEvent,
+  canAcceptQuality,
   clockOffset,
   initialProgress,
   jobRequest,
@@ -85,6 +88,7 @@ const ui = {
   resultButton: el<HTMLButtonElement>("result-button"),
   fullButton: el<HTMLButtonElement>("full-button"),
   replaceButton: el<HTMLButtonElement>("replace-button"),
+  acceptButton: el<HTMLButtonElement>("accept-button"),
   replaceDialog: el<HTMLDialogElement>("replace-dialog"),
   replaceText: el<HTMLParagraphElement>("replace-text"),
   replaceChoice: el<HTMLParagraphElement>("replace-choice"),
@@ -306,6 +310,8 @@ function showNext(step: NextStep, finished: Job): void {
   showLastModel(finished.status === "succeeded" ? "ready" : finished.status);
   // exit 20 (recording insufficient): the bad video can be removed instead of only adding another
   ui.replaceButton.hidden = !(finished.status === "failed" && finished.exit_code === 20);
+  // red ampel (KAN-99): the pilot may process the recording anyway, after a confirmation
+  Object.assign(ui.acceptButton, { hidden: !canAcceptQuality(finished), disabled: false, textContent: ACCEPT_QUALITY_LABEL });
   if (step.action === "walkthrough" || step.action === "upload") {
     Object.assign(ui.resultLink, { hidden: step.action === "walkthrough", textContent: step.label, href: uploadHref(finished.scan_id) });
     if (step.action === "walkthrough") {
@@ -343,11 +349,11 @@ function previewChosen(): boolean {
   return ui.qualityChoice.querySelector<HTMLInputElement>('input[name="quality"]:checked')?.value === "preview";
 }
 
-async function start(preview: boolean): Promise<void> {
+async function start(preview: boolean, acceptQuality = false): Promise<void> {
   clearError();
-  ui.start.disabled = ui.fullButton.disabled = true;
+  ui.start.disabled = ui.fullButton.disabled = ui.acceptButton.disabled = true;
   try {
-    follow(await getJob("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: jobRequest(scanId, preview) }));
+    follow(await getJob("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: jobRequest(scanId, { preview, acceptQuality }) }));
   } catch (err) {
     if (err instanceof UploadError && err.code === "server.job_conflict") {
       try {
@@ -359,8 +365,14 @@ async function start(preview: boolean): Promise<void> {
     }
     showError(err);
   } finally {
-    ui.start.disabled = ui.fullButton.disabled = false;
+    ui.start.disabled = ui.fullButton.disabled = ui.acceptButton.disabled = false;
   }
+}
+
+/** "Trotzdem verarbeiten" (KAN-99): a new job whose ingest only warns about the red ampel. */
+function acceptQuality(): void {
+  // the new job keeps the choice of the stopped one (preview or full quality, KAN-100)
+  if (window.confirm(ACCEPT_QUALITY_CONFIRM)) void start(Boolean(job?.preview), true);
 }
 
 async function resume(): Promise<void> {
@@ -502,6 +514,7 @@ ui.start.addEventListener("click", () => void start(previewChosen()));
 ui.fullButton.addEventListener("click", () => void start(false));
 ui.resultButton.addEventListener("click", () => void resume());
 ui.replaceButton.addEventListener("click", () => void replaceVideo());
+ui.acceptButton.addEventListener("click", acceptQuality);
 ui.cancel.addEventListener("click", () => void cancel());
 document.addEventListener("visibilitychange", () => {
   // the browser drops the wake lock when the page is hidden

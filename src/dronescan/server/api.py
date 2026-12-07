@@ -213,6 +213,11 @@ class JobCreate(BaseModel):
         "with profile.",
     )
     force: bool = Field(default=False, description="Recompute even if a stage is cached.")
+    accept_quality: bool = Field(
+        default=False,
+        description="Continue although the quality ampel of ingest is red (KAN-99); the "
+        "ingest manifest records it (metrics.quality.accepted).",
+    )
 
     @model_validator(mode="after")
     def _one_profile_choice(self) -> Self:
@@ -968,7 +973,12 @@ def create_app(
             profile = body.profile or settings.profile
         try:
             return queue.submit(
-                body.scan_id, list(body.stages), profile, body.force, is_preview_profile(profile)
+                body.scan_id,
+                list(body.stages),
+                profile,
+                body.force,
+                accept_quality=body.accept_quality,
+                preview=is_preview_profile(profile),
             )
         except JobStateError as exc:
             raise ApiError(404 if exc.code == "server.scan_not_found" else 409, exc.code) from exc

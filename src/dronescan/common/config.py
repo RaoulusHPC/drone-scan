@@ -123,6 +123,53 @@ class IngestSettings(_Section):
     exposure_bright_bad: float = Field(
         ge=0, le=255, description="Median grey level above which: red (too bright)."
     )
+    # Texture and turning (KAN-99): the share of the video with too little structure for
+    # features, or turned too fast to overlap, predicts a failing SfM before it runs.
+    texture_cell_px: int = Field(
+        ge=4, description="Edge of the grid cells (analysis pixels) checked for a corner."
+    )
+    texture_min_response: float = Field(
+        gt=0,
+        description="Corner strength (smaller structure-tensor eigenvalue, grey levels²) from "
+        "which a cell counts as textured.",
+    )
+    texture_min_ratio: float = Field(
+        ge=0, le=1, description="Share of textured cells below which a frame counts as weak."
+    )
+    texture_warn_ratio: float = Field(
+        ge=0, le=1, description="Share of weak frames above which: yellow."
+    )
+    texture_bad_ratio: float = Field(ge=0, le=1, description="Share of weak frames: red.")
+    motion_edge_px: int = Field(
+        ge=32, description="Longest edge of the thumbnails compared for the turning speed."
+    )
+    default_fov_deg: float = Field(
+        gt=0,
+        lt=180,
+        description="Field of view along the long image edge of flights without camera "
+        "intrinsics (smartphone main camera, about 26 mm equivalent).",
+    )
+    max_turn_deg_s: float = Field(
+        gt=0, description="Turning speed (°/s) above which a passage counts as too fast."
+    )
+    min_overlap_peak: float = Field(
+        gt=0,
+        le=1,
+        description="Phase-correlation peak below which two consecutive frames share no view "
+        "(counts as too fast).",
+    )
+    fast_turn_warn_ratio: float = Field(
+        ge=0, le=1, description="Share of frame pairs turned too fast above which: yellow."
+    )
+    fast_turn_bad_ratio: float = Field(
+        ge=0, le=1, description="Share of frame pairs turned too fast above which: red."
+    )
+    passage_merge_gap_s: float = Field(
+        ge=0, description="Problem passages closer than this are reported as one."
+    )
+    max_listed_passages: PositiveInt = Field(
+        description="Passages named per flight in a warning; further ones are only counted."
+    )
 
     @model_validator(mode="after")
     def _enough_analysis_frames(self) -> Self:
@@ -147,6 +194,10 @@ class IngestSettings(_Section):
             raise ValueError(
                 "exposure thresholds must satisfy dark_bad <= dark_warn < bright_warn <= bright_bad"
             )
+        if self.texture_warn_ratio > self.texture_bad_ratio:
+            raise ValueError("texture_warn_ratio must not exceed texture_bad_ratio")
+        if self.fast_turn_warn_ratio > self.fast_turn_bad_ratio:
+            raise ValueError("fast_turn_warn_ratio must not exceed fast_turn_bad_ratio")
         return self
 
 
@@ -190,6 +241,23 @@ class SfmSettings(_Section):
     )
     oom_retry_num_matches: PositiveInt = Field(
         description="Match capacity for the second attempt (SIFT may exceed the feature limit)."
+    )
+    # Diagnosis of failing reconstructions (KAN-99), read from COLMAP's database.
+    min_link_matches: PositiveInt = Field(
+        description="Verified matches from which an image pair counts as overlapping (COLMAP's "
+        "Mapper.min_num_matches)."
+    )
+    min_link_pairs: PositiveInt = Field(
+        description="Overlapping image pairs from which two flights count as connected."
+    )
+    low_features_per_image: PositiveInt = Field(
+        description="Median features per image below which a failure is blamed on texture."
+    )
+    min_gap_keyframes: PositiveInt = Field(
+        description="Consecutive keyframes missing in the model from which a passage is named."
+    )
+    max_listed_passages: PositiveInt = Field(
+        description="Passages named per flight in a hint; further ones are only counted."
     )
 
     @model_validator(mode="after")

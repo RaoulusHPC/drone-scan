@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { FOREIGN_URL, NO_SCENE, WEBGL2_MISSING, loadFailed, progressFraction, progressText } from "../src/loading";
 import { DEFAULT_QUALITY, DEFAULT_SCENE, parseParams, sameOrigin } from "../src/params";
-import { parseQuality, qualityView } from "../src/quality";
+import { ACCEPTED_NOTE, parseQuality, qualityView } from "../src/quality";
 import { hasWebGL2 } from "../src/webgl";
 
 describe("loading indicator and WebGL2 fallback (AC 3)", () => {
@@ -111,7 +111,7 @@ describe("quality ampel ([PM] AC: KAN-34 report as traffic light with hints)", (
   });
 
   it("lists no flights for a single flight and no hints when green", () => {
-    const view = qualityView({ overall: "grün", flights: { f01: "grün" }, hints: ["x"] });
+    const view = qualityView({ overall: "grün", flights: { f01: "grün" }, hints: ["x"], accepted: false });
     expect(view.flights).toEqual([]);
     expect(view.hints).toEqual([]);
     expect(view.cssClass).toBe("green");
@@ -121,6 +121,15 @@ describe("quality ampel ([PM] AC: KAN-34 report as traffic light with hints)", (
     expect(parseQuality(null)).toBeNull();
     expect(parseQuality({ metrics: {} })).toBeNull();
     expect(parseQuality({ metrics: { quality: { overall: "blau" } } })).toBeNull();
-    expect(parseQuality({ metrics: { quality: { overall: "rot" } } })).toEqual({ overall: "rot", flights: {}, hints: [] });
+    expect(parseQuality({ metrics: { quality: { overall: "rot" } } })).toEqual({ overall: "rot", flights: {}, hints: [], accepted: false });
+  });
+
+  it("notes a red ampel that was processed anyway (KAN-99)", () => {
+    /** Given a red report accepted by the pilot, When shown, Then a note says it was processed anyway. */
+    const accepted = qualityView(parseQuality({ metrics: { quality: { overall: "rot", hints: ["Licht an."], accepted: true } } })!);
+    const refused = qualityView(parseQuality({ metrics: { quality: { overall: "rot", hints: ["Licht an."] } } })!);
+    expect(accepted.note).toBe(ACCEPTED_NOTE);
+    expect(accepted.hints).toEqual(["Licht an."]);
+    expect(refused.note).toBeNull();
   });
 });

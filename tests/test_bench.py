@@ -705,3 +705,57 @@ def test_eta_trace_of_a_room_takes_flights_keyframes_and_stage_times(tmp_path: P
     assert (trace.video_s, trace.keyframes, trace.iterations) == (30.0, 64, 15000)
     assert [s.seconds for s in trace.stages] == [10.0, 20.0, 30.0, 40.0]
     assert bench.eta_accuracy(trace) is not None
+
+
+# ---------- capture quality ampel (KAN-99) ----------
+
+
+def test_quality_ampel_is_collected_per_room(tmp_path: Path) -> None:
+    """Given a red scan processed anyway, with two flights of different texture and turning,
+    When the room is collected,
+    Then the ampel, the acceptance and the worst share of each problem are read (numbers only).
+    """
+    write_manifests(tmp_path)
+    ampel = {"overall": "rot", "flights": {"f01": "gelb", "f02": "rot"}, "hints": []}
+    ingest = manifest("ingest", {"quality": {**ampel, "accepted": True}})
+    (tmp_path / "ingest" / MANIFEST_NAME).write_text(ingest.model_dump_json())
+    for flight_id, texture, turning in (("f01", 0.1, 0.4), ("f02", 0.35, 0.05)):
+        (tmp_path / "ingest" / flight_id).mkdir()
+        criteria = {"texture": {"value": texture}, "turning": {"value": turning}}
+        (tmp_path / "ingest" / flight_id / "quality.json").write_text(json.dumps(criteria))
+
+    result = collect(tmp_path, RoomResult(id="privat-2", category="treppenhaus"), {})
+
+    assert (result.quality, result.quality_accepted) == ("rot", True)
+    assert (result.weak_texture_ratio, result.fast_turn_ratio) == (0.35, 0.4)
+
+
+def test_report_shows_the_ampel_per_room() -> None:
+    """Given rooms with a red (accepted), a green and an unknown ampel,
+    When the report is written,
+    Then a table shows ampel, shares and whether the room was processed despite red.
+    """
+    run = run_with(
+        room(id="privat-2", quality="rot", quality_accepted=True, weak_texture_ratio=0.2),
+        room(id="kurz", quality="grün", weak_texture_ratio=0.0, fast_turn_ratio=0.0),
+        room(id="alt"),
+    )
+
+    report = to_markdown(run, quality(), None)
+
+    assert "## Aufnahmequalität (ingest, KAN-99)" in report
+    assert "| privat-2 | rot | 20% | n/a | ja |" in report
+    assert "| kurz | grün | 0% | 0% | nein |" in report
+    assert "| alt | n/a | n/a | n/a | n/a |" in report
+    assert "quality_accepted" in to_csv(run).splitlines()[0]
+
+
+def test_bench_processes_red_rooms_anyway(project: Path) -> None:
+    """Given the sample room, When the bench runs, Then ingest gets --accept-quality (a red
+    ampel must not hide the measurements of sfm, recon and compress), the other stages not."""
+    cli, calls = fake_cli()
+
+    bench.main(["--root", str(project)], cli, smi())
+
+    flags = {args[0]: "--accept-quality" in args for args, _ in calls if args[0] in bench.STAGES}
+    assert flags == {"ingest": True, "sfm": False, "recon": False, "compress": False}
