@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Camera navigation (KAN-43): "Orbit" (three.js OrbitControls: one finger/left mouse rotates,
 // two fingers/wheel zoom and pan) and "Begehung" (walk: swipe/mouse drag = look, two fingers
-// or wheel = move, eye height above the floor). WASD/arrow keys move in both modes.
+// drag the room or wheel = move, eye height above the floor). WASD/arrow keys move in both modes.
 // Touch screens get their own sensitivity and smoothed walk gestures (KAN-86, sensitivity.ts).
 
 import * as THREE from "three";

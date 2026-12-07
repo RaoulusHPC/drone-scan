@@ -139,31 +139,63 @@ test("walks with WASD at eye height (AC 1 + 2)", async ({ page, isMobile }) => {
   expect(after.pos[1] - (after.floor as number)).toBeCloseTo(after.eye as number, 1);
 });
 
-test("moves with a two-finger drag on touch screens (AC 2)", async ({ page, isMobile }) => {
-  /** Given the walk mode on a phone, When two fingers drag up, Then the walker moves. */
-  test.skip(!isMobile, "touch only");
-  test.slow(); // gestures with software WebGL: a few fps, more under load
+/**
+ * Drags two fingers (100 px apart) from (150, 400) by (dx, dy) in 10 steps and returns the walk
+ * along the view's right and forward axes once the smoothed movement has settled (KAN-94).
+ */
+async function twoFingerDrag(page: Page, dx: number, dy: number): Promise<{ right: number; forward: number }> {
   await page.goto(`./?mode=walk&stats=1${LIGHT}`);
   await expect(page.locator("body")).toHaveAttribute("data-mode", "walk", { timeout: 30_000 });
-  const position = () => page.evaluate(() => (window as unknown as { __viewer: ViewerProbe }).__viewer.position());
-  const before = await position();
+  const pose = () =>
+    page.evaluate(() => {
+      const v = (window as unknown as { __viewer: ViewerProbe }).__viewer;
+      return { pos: v.position(), dir: v.direction() };
+    });
+  const before = await pose();
   const cdp = await page.context().newCDPSession(page);
-  const fingers = (y: number) => [
-    { x: 150, y, id: 1 },
-    { x: 250, y, id: 2 },
+  const fingers = (i: number) => [
+    { x: 150 + (dx * i) / 10, y: 400 + (dy * i) / 10, id: 1 },
+    { x: 250 + (dx * i) / 10, y: 400 + (dy * i) / 10, id: 2 },
   ];
-  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(500) });
-  for (let y = 490; y >= 300; y -= 10) {
-    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(y) });
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(0) });
+  for (let i = 1; i <= 10; i++) {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(i) });
   }
   await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-  // the smoother releases the drag over the next frames
-  const moved = async () => {
-    const after = await position();
-    return Math.hypot(after[0] - before[0], after[2] - before[2]);
+  const [fx, fz] = [before.dir[0], before.dir[2]];
+  const norm = Math.hypot(fx, fz);
+  const walked = async () => {
+    const after = await pose();
+    const [mx, mz] = [after.pos[0] - before.pos[0], after.pos[2] - before.pos[2]];
+    // horizontal right axis = forward x up = (-fz, fx)
+    return { right: (mx * -fz + mz * fx) / norm, forward: (mx * fx + mz * fz) / norm };
   };
-  await expect.poll(moved, { timeout: 20_000 }).toBeGreaterThan(0.05);
+  // the smoother releases the drag over the next frames: wait until it walked, then let it settle
+  await expect.poll(async () => Math.hypot(...Object.values(await walked())), { timeout: 20_000 }).toBeGreaterThan(0.05);
+  await frames(page, 30);
+  return walked();
+}
+
+test("walks forward when two fingers pull the room down (AC 2, KAN-94)", async ({ page, isMobile }) => {
+  /** Given the walk mode on a phone, When two fingers drag down, Then the walker moves forward. */
+  test.skip(!isMobile, "touch only");
+  test.slow(); // gestures with software WebGL: a few fps, more under load
+  const move = await twoFingerDrag(page, 0, 200);
+  expect(move.forward).toBeGreaterThan(0.05);
+  expect(Math.abs(move.right)).toBeLessThan(0.2 * move.forward);
 });
+
+for (const [dx, side] of [[-100, "right"], [100, "left"]] as const) {
+  test(`walks ${side} when two fingers drag the room ${side === "right" ? "left" : "right"} (KAN-94 AC 1)`, async ({ page, isMobile }) => {
+    /** Given the walk mode on a phone, When two fingers drag sideways, Then the walker moves the other way (the room follows the fingers). */
+    test.skip(!isMobile, "touch only");
+    test.slow(); // gestures with software WebGL: a few fps, more under load
+    const move = await twoFingerDrag(page, dx, 0);
+    const sign = side === "right" ? 1 : -1;
+    expect(sign * move.right).toBeGreaterThan(0.05);
+    expect(Math.abs(move.forward)).toBeLessThan(0.2 * Math.abs(move.right));
+  });
+}
 
 const probe = (page: Page) =>
   page.evaluate(() => {
