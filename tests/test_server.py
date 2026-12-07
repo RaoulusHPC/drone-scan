@@ -510,6 +510,79 @@ def test_unknown_profile_is_refused(client: TestClient, workspace: Path) -> None
     assert response.json()["code"] == "server.profile_unknown"
 
 
+# --- quick preview (KAN-100) ---------------------------------------------------------------
+def test_preview_job_runs_with_the_preview_profile(client: TestClient, workspace: Path) -> None:
+    """Given a scan
+    When a job is submitted with preview: true
+    Then every stage runs with the server's preview profile and the job is marked as preview;
+    a job without the flag is not.
+    """
+    scan_id = new_scan(client, workspace)
+
+    job = wait_for(client, submit(client, scan_id, preview=True)["id"])
+
+    assert (job["status"], job["profile"], job["preview"]) == ("succeeded", "preview_6gb", True)
+    assert {call.split()[1] for call in calls(workspace, scan_id)} == {"preview_6gb"}
+    full = wait_for(client, submit(client, scan_id)["id"])
+    assert (full["profile"], full["preview"]) == ("low_vram_6gb", False)
+
+
+def test_accepted_quality_keeps_the_preview(client: TestClient, workspace: Path) -> None:
+    """Given a scan whose preview stopped at a red ampel (KAN-99)
+    When "Trotzdem verarbeiten" submits preview and accept_quality together
+    Then the job is a preview with the preview profile and passes the acceptance on.
+    """
+    scan_id = new_scan(client, workspace)
+
+    job = wait_for(client, submit(client, scan_id, preview=True, accept_quality=True)["id"])
+
+    assert (job["profile"], job["preview"], job["accept_quality"]) == ("preview_6gb", True, True)
+
+
+def test_preview_profile_given_by_name_is_a_preview(client: TestClient, workspace: Path) -> None:
+    """Given a job request naming the preview profile directly
+    When it is posted
+    Then the job is marked as preview as well.
+    """
+    scan_id = new_scan(client, workspace)
+
+    job = wait_for(client, submit(client, scan_id, profile="preview_6gb")["id"])
+
+    assert job["preview"] is True
+
+
+def test_preview_and_profile_together_are_refused(client: TestClient, workspace: Path) -> None:
+    """Given a job request with preview: true and an explicit profile
+    When it is posted
+    Then the answer is 422 server.invalid_request (the choice would be ambiguous).
+    """
+    scan_id = new_scan(client, workspace)
+
+    response = client.post(
+        "/api/jobs", json={"scan_id": scan_id, "preview": True, "profile": "default_8gb"}
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "server.invalid_request"
+
+
+def test_preview_without_preview_profile_is_refused(
+    make_client: Callable[..., TestClient], workspace: Path
+) -> None:
+    """Given a server whose profile names no preview profile
+    When a preview job is requested
+    Then the answer is 422 server.preview_unavailable and no job is queued.
+    """
+    client = make_client(server_settings(preview_profile=None))
+    scan_id = new_scan(client, workspace)
+
+    response = client.post("/api/jobs", json={"scan_id": scan_id, "preview": True})
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "server.preview_unavailable"
+    assert client.get(f"/api/jobs?scan_id={scan_id}").json() == []
+
+
 @pytest.mark.parametrize(
     ("exit_code", "error_code"),
     [(10, "common.input_missing"), (20, "ingest.quality_red"), (1, "common.unexpected")],

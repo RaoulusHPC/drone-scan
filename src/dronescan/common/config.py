@@ -5,7 +5,8 @@ Priority (highest first):
 1. environment variables ``DRONESCAN_*`` (nested sections via ``__``,
    e.g. ``DRONESCAN_SPLAT__MAX_GAUSSIANS``),
 2. the selected YAML profile (``--profile`` argument > ``DRONESCAN_PROFILE`` >
-   ``low_vram_6gb``),
+   ``low_vram_6gb``); ``extends: <profile>`` takes every value of that profile and
+   overrides only what the file sets (nested sections merge, KAN-100),
 3. nothing else: every value must come from a profile, so stages contain no
    magic numbers (CLAUDE.md).
 
@@ -465,6 +466,12 @@ class ServerSettings(_Section):
         description="Smaller profile the queue retries a stage with once after exit 30 "
         "(None: no retry).",
     )
+    preview_profile: str | None = Field(
+        default=None,
+        pattern=r"^[a-z0-9_]+$",
+        description="Profile of a job started as a quick preview (KAN-100, ADR-0015; "
+        "None: no preview).",
+    )
     lan_ca_days: int = Field(gt=0, description="Validity of the local LAN CA (days).")
     lan_cert_days: int = Field(
         gt=0, le=397, description="Validity of the server certificate (days; browsers: <= 397)."
@@ -534,15 +541,18 @@ class ServerSettings(_Section):
 
 
 class _EnvWithoutProfile(EnvSettingsSource):
-    """Env source that ignores ``DRONESCAN_PROFILE``.
+    """Env source that ignores ``DRONESCAN_PROFILE`` and ``DRONESCAN_PREVIEW``.
 
     The profile name only *selects* the YAML file (see `load_settings`); it must
-    not override the name of the profile that was actually loaded.
+    not override the name of the profile that was actually loaded. Whether results are a
+    preview belongs to the profile as well (KAN-100): an environment variable must not mark
+    a full run as preview.
     """
 
     def __call__(self) -> dict[str, Any]:
         data = super().__call__()
         data.pop("profile", None)
+        data.pop("preview", None)
         return data
 
 
@@ -557,6 +567,11 @@ class Settings(BaseSettings):
     )
 
     profile: str = DEFAULT_PROFILE
+    preview: bool = Field(
+        default=False,
+        description="Results of this profile are a quick preview, not the full quality "
+        "(KAN-100); the viewer marks them.",
+    )
     vram_limit_gb: float = Field(
         gt=0,
         le=MAX_VRAM_LIMIT_GB,
@@ -628,12 +643,64 @@ def _read_profile(name: str, profiles_dir: Path) -> dict[str, Any]:
     return data
 
 
+def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """``base`` with ``override`` applied; nested mappings merge, everything else replaces."""
+    merged = dict(base)
+    for key, value in override.items():
+        if value is None and isinstance(merged.get(key), dict):
+            raise ProfileError(
+                f"Abschnitt '{key}' ist leer und würde den geerbten Abschnitt löschen. "
+                f"Abhilfe: unter '{key}:' die geänderten Werte eingerückt angeben oder die "
+                "Zeile entfernen."
+            )
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _resolve_profile(name: str, profiles_dir: Path, chain: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Profile data with ``extends: <base>`` resolved (KAN-100): the base profile's values,
+    overridden by this file's values."""
+    if name in chain:
+        raise ProfileError(
+            f"Profil '{chain[0]}': Zyklus in 'extends' ({' -> '.join((*chain, name))}). "
+            "Abhilfe: 'extends' so ändern, dass kein Profil sich selbst erbt."
+        )
+    data = _read_profile(name, profiles_dir)
+    base = data.pop("extends", None)
+    if base is None:
+        return data
+    if not isinstance(base, str):
+        raise ProfileError(
+            f"Profil '{name}': 'extends' muss ein Profilname sein. "
+            f"Abhilfe: z. B. 'extends: {DEFAULT_PROFILE}' angeben."
+        )
+    try:
+        merged = _resolve_profile(base, profiles_dir, (*chain, name))
+        return _merge(merged, data)
+    except ProfileError as exc:
+        if chain or "Zyklus" in str(exc):
+            raise
+        raise ProfileError(f"Profil '{name}' erbt von '{base}': {exc}") from exc
+
+
 def load_settings(profile: str | None = None, profiles_dir: Path | None = None) -> Settings:
     """Load the effective settings for ``profile`` (see module docstring for priority)."""
     name = profile if profile is not None else os.environ.get(PROFILE_ENV_VAR) or DEFAULT_PROFILE
-    data = _read_profile(name, profiles_dir or _builtin_profiles_dir())
+    data = _resolve_profile(name, profiles_dir or _builtin_profiles_dir())
     data["profile"] = name
     return Settings(**data)
+
+
+def is_preview_profile(profile: str, profiles_dir: Path | None = None) -> bool:
+    """Whether results of ``profile`` are a quick preview (KAN-100). A profile that does not
+    load counts as full quality (its stages fail with the profile error anyway)."""
+    try:
+        return load_settings(profile, profiles_dir).preview
+    except (ProfileError, ValidationError):
+        return False
 
 
 def describe_validation_error(exc: ValidationError, profile: str | None = None) -> str:

@@ -9,6 +9,7 @@ a real recording.
 from __future__ import annotations
 
 import importlib.util
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -59,8 +60,21 @@ def train(tmp_path: Path, scene: Path, **values: object) -> tuple[int, TrainResu
         timeout=600,
         check=False,
     )
-    result = TrainResult.model_validate_json((out / "metrics.json").read_text())
+    metrics = out / "metrics.json"
+    if not metrics.is_file():  # the trainer died before writing its result: show why
+        pytest.fail(_died(proc))
+    result = TrainResult.model_validate_json(metrics.read_text())
     return proc.returncode, result, out
+
+
+def _died(proc: subprocess.CompletedProcess[str], lines: int = 40) -> str:
+    """Exit code (signal name if killed) and the end of stderr/stdout of a trainer that wrote
+    no metrics.json (one-off failure in make test-gpu, KAN-100)."""
+    code = proc.returncode
+    reason = f"Signal {signal.Signals(-code).name}" if code < 0 else f"Exitcode {code}"
+    tail = "\n".join((proc.stderr or "").splitlines()[-lines:])
+    out = "\n".join((proc.stdout or "").splitlines()[-lines:])
+    return f"Trainer ohne metrics.json beendet ({reason}).\nstderr:\n{tail}\nstdout:\n{out}"
 
 
 def test_trainer_learns_a_synthetic_scene_within_the_limit(tmp_path: Path, scene: Path) -> None:
@@ -235,3 +249,45 @@ def test_extra_evaluations_only_measure(tmp_path: Path, scene: Path) -> None:
     assert plain.psnr_db is not None and with_curve.psnr_db is not None
     assert abs(plain.psnr_db - with_curve.psnr_db) < 0.5  # atomics in the backward pass
     assert plain.gaussians == with_curve.gaussians
+
+
+def test_result_is_written_when_the_peak_counters_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given a failed run after which reading the CUDA peak counters raises as well
+    (sticky CUDA error),
+    When the trainer ends,
+    Then metrics.json still holds the error instead of the trainer dying without a result.
+    """
+    import torch
+
+    from dronescan.recon import train as trainer
+
+    def broken() -> int:
+        raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", broken)
+    job = tmp_path / "job.json"
+    job.write_text(
+        TrainJob(
+            profile="low_vram_6gb",
+            vram_limit_gb=5.0,
+            iterations=10,
+            max_gaussians=100,
+            max_image_edge_px=64,
+            sh_degree=0,
+            holdout_every=4,
+        ).model_dump_json()
+    )
+    out = tmp_path / "out"
+
+    code = trainer.main(
+        ["--scene", str(tmp_path / "fehlt"), "--raw", str(tmp_path / "fehlt"), "--job", str(job)]
+        + ["--out", str(out)]
+    )
+
+    assert code == TrainExit.INPUT_MISSING
+    result = TrainResult.model_validate_json((out / "metrics.json").read_text())
+    assert not result.ok and result.error and result.peak_allocated_mib is None

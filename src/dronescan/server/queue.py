@@ -186,6 +186,7 @@ class JobQueue:
         profile: str | None,
         force: bool,
         accept_quality: bool = False,
+        preview: bool = False,
     ) -> Job:
         with self._lock:
             self._wait_for_imports(scan_id)
@@ -198,12 +199,19 @@ class JobQueue:
                 scan_id=scan_id,
                 stages=stages,
                 profile=profile,
+                preview=preview,
                 force=force,
                 accept_quality=accept_quality,
             )
             self.store.add(job, _job_event(job))
         self._wake.set()
-        log.info("job_queued", job_id=job.id, stages=stages, accept_quality=accept_quality)
+        log.info(
+            "job_queued",
+            job_id=job.id,
+            stages=stages,
+            accept_quality=accept_quality,
+            preview=preview,
+        )
         return job
 
     def delete_scan(self, scan_id: str) -> Path:

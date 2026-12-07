@@ -62,6 +62,7 @@ describe("URL parameters", () => {
       bench: false,
       asOf: null,
       state: "",
+      preview: false,
     });
   });
 

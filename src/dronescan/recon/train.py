@@ -448,9 +448,14 @@ def train(
 
 
 def _peaks(result: TrainResult) -> None:
-    if torch.cuda.is_available() and torch.cuda.is_initialized():
-        result.peak_allocated_mib = round(torch.cuda.max_memory_allocated() / MIB, 1)
-        result.peak_reserved_mib = round(torch.cuda.max_memory_reserved() / MIB, 1)
+    """Allocator peaks; after a CUDA error the counters may raise as well, and the result
+    must still be written (the stage reads its error from metrics.json)."""
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            result.peak_allocated_mib = round(torch.cuda.max_memory_allocated() / MIB, 1)
+            result.peak_reserved_mib = round(torch.cuda.max_memory_reserved() / MIB, 1)
+    except Exception:  # noqa: BLE001 - peaks are optional, the error is the result
+        traceback.print_exc()
 
 
 def main(argv: list[str] | None = None) -> int:

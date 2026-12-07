@@ -23,6 +23,8 @@ export interface ViewerParams {
    *  null for the current model. */
   readonly asOf: string | null;
   readonly state: string;
+  /** The model is a quick preview (KAN-100, `preview=1`). */
+  readonly preview: boolean;
   readonly render: RenderQuality;
   /** Splat budget (Spark LoD) overriding the default; null = default of the render quality. */
   readonly budget: number | null;
@@ -81,5 +83,6 @@ export function parseParams(search: string, base: string): ViewerParams {
     bench,
     asOf: asOf && !Number.isNaN(Date.parse(asOf)) ? asOf : null,
     state: q.get("state") ?? "",
+    preview: flagOn(q.get("preview")),
   };
 }
