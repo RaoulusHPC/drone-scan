@@ -68,6 +68,18 @@
       </form>
     </dialog>
 
+    <dialog id="cleanup-dialog" aria-labelledby="cleanup-title">
+      <form method="dialog">
+        <h2 id="cleanup-title">Zwischenstände löschen?</h2>
+        <p id="cleanup-text"></p>
+        <p id="cleanup-consequence"></p>
+        <div class="actions">
+          <button id="cleanup-cancel" type="submit" value="cancel" class="button" autofocus>Abbrechen</button>
+          <button id="cleanup-confirm" type="submit" value="clean" class="button danger">Zwischenstände löschen</button>
+        </div>
+      </form>
+    </dialog>
+
     <noscript>Für die Scan-Übersicht wird JavaScript benötigt. Abhilfe: JavaScript im Browser aktivieren.</noscript>
     <script type="module" src="./src/scans.ts"></script>
   </body>

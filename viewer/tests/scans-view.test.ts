@@ -3,10 +3,15 @@
 import { describe, expect, it } from "vitest";
 import { parseParams } from "../src/params";
 import {
+  type CleanupResult,
   type FlightSummary,
   type ScanStatus,
   type ScanSummary,
+  areasText,
+  canClean,
   canRemoveFlight,
+  cleanedText,
+  cleanupPlanText,
   flightLabel,
   flightUrl,
   flightsText,
@@ -110,5 +115,33 @@ describe("removing a flight (KAN-83)", () => {
     expect(newestFlight([])).toBeUndefined();
     const list = [flight("f01", "2026-12-04T09:00:00Z"), flight("f02", "2026-12-04T10:00:00Z"), flight("f03", "2026-12-04T09:30:00Z")];
     expect(newestFlight(list)?.id).toBe("f02");
+  });
+});
+
+describe("storage cleanup (KAN-64)", () => {
+  const GB = 1024 ** 3;
+  const plan: CleanupResult = {
+    freed_bytes: 1.5 * GB,
+    areas: { recon: 0.25 * GB, ingest: 1.2 * GB, sfm: 0.05 * GB },
+    size_bytes: 3 * GB,
+    dry_run: true,
+  };
+
+  it("says the space per area in pipeline order before the confirmation (AC 2)", () => {
+    expect(areasText(plan)).toBe("Einzelbilder 1,20 GB · COLMAP-Datenbank 51,2 MB · Trainingsdaten und unkomprimierte Szene (PLY) 256,0 MB");
+    expect(cleanupPlanText(plan)).toBe(`Frei würden 1,50 GB (${areasText(plan)}).`);
+  });
+
+  it("says when there is nothing to remove", () => {
+    expect(cleanupPlanText({ freed_bytes: 0, areas: {}, size_bytes: 4000, dry_run: true })).toBe("Keine Zwischenstände vorhanden.");
+  });
+
+  it("shows the freed space and the new size afterwards (AC 2)", () => {
+    expect(cleanedText({ ...plan, size_bytes: 1.5 * GB, dry_run: false })).toBe("1,50 GB freigegeben, der Scan belegt jetzt 1,50 GB.");
+  });
+
+  it("allows the cleanup only while no job waits or runs", () => {
+    expect(ALL.filter(canClean)).toEqual(ALL.filter(canRemoveFlight));
+    expect(canClean("running")).toBe(false);
   });
 });
