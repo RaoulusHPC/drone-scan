@@ -30,6 +30,7 @@ const UNREACHABLE_HINTS = [
   "Abhilfe: auf dem Laptop `drone-scan serve` starten und die Seite neu laden.",
   "Die Seite einmal mit erreichbarem Server öffnen, dann steht die Checkliste auch ohne Server bereit.",
 ];
+const OUTDATED_SERVER = "Der drone-scan-Server kennt die Checkliste noch nicht (älterer Stand).";
 const INVALID_ANSWER = "Der Server hat keine gültige Checkliste geliefert.";
 const INVALID_HINTS = ["Abhilfe: Server und App auf denselben Stand bringen (`make setup`) und die Seite neu laden."];
 
@@ -141,8 +142,10 @@ async function fetchGuide(): Promise<CaptureGuide> {
   } catch {
     throw new UploadError(SERVER_UNREACHABLE, null, UNREACHABLE_HINTS, true);
   }
-  // a 5xx from a proxy without the server counts as unreachable, like a failed fetch
-  if (response.status >= 500 || response.status === 404) throw new UploadError(SERVER_UNREACHABLE, null, UNREACHABLE_HINTS, true);
+  // a 5xx from a proxy without the server counts as unreachable, like a failed fetch; a server
+  // before KAN-66 answers 404: both fall back to a saved copy (retryable)
+  if (response.status >= 500) throw new UploadError(SERVER_UNREACHABLE, null, UNREACHABLE_HINTS, true);
+  if (response.status === 404) throw new UploadError(OUTDATED_SERVER, null, INVALID_HINTS, true);
   if (!response.ok) throw await apiError(response);
   const guide = parseGuide(await response.json().catch(() => null));
   if (!guide) throw new UploadError(INVALID_ANSWER, null, INVALID_HINTS, false);

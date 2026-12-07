@@ -35,7 +35,7 @@ HINT_KEEP_MOVING = (
     "Nicht an einer Stelle verweilen, stetig weiterbewegen und neue Blickwinkel zeigen."
 )
 HINT_TURN_SLOWLY = (
-    "Langsamer drehen und schwenken: höchstens {max_deg_s:g} °/s, eine volle Drehung also "
+    "Langsamer drehen und schwenken: höchstens {max_deg_s} °/s, eine volle Drehung also "
     "frühestens in {full_turn_s:g} Sekunden."
 )
 HINT_LOW_TEXTURE = (
@@ -72,7 +72,9 @@ HINT_CIRCLE_ROOM = (
 
 
 def turn_hint(max_deg_s: float) -> str:
-    return HINT_TURN_SLOWLY.format(max_deg_s=max_deg_s, full_turn_s=round(360 / max_deg_s))
+    return HINT_TURN_SLOWLY.format(
+        max_deg_s=german_number(max_deg_s), full_turn_s=round(360 / max_deg_s)
+    )
 
 
 def format_time(seconds: float) -> str:

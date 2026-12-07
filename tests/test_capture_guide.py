@@ -84,6 +84,12 @@ def test_turn_limit_follows_the_profile(max_turn: float) -> None:
     assert guide.max_speed_m_s == hints.MAX_SPEED_M_S
 
 
+def test_turn_limit_uses_a_german_decimal_comma() -> None:
+    """Given a turning limit with decimals, When the hint is written, Then it reads 22,5 °/s,
+    like the label of the flight pattern graphic in the viewer."""
+    assert "höchstens 22,5 °/s" in hints.turn_hint(22.5)
+
+
 def test_endpoint_serves_the_guide_of_the_server_profile(
     make_client: Callable[..., TestClient],  # noqa: F811
 ) -> None:

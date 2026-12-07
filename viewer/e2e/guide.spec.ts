@@ -113,6 +113,23 @@ test("tells cause and remedy when the server is unreachable and nothing is saved
   await expect(page.locator("#guide-content")).toBeHidden();
 });
 
+test("names the remedy when the server is outdated or answers nonsense", async ({ page }) => {
+  /** Given no saved guide, When the server answers 404 (before KAN-66) or an invalid body, Then the
+   *  error names cause and remedy (`make setup`), and no empty checklist is shown. */
+  for (const [status, body, cause] of [
+    [404, JSON.stringify({ code: "server.not_found", cause: "x", hints: [] }), "älterer Stand"],
+    [200, JSON.stringify({ checklist: "kaputt" }), "keine gültige Checkliste"],
+  ] as const) {
+    await page.unroute("**/api/capture-guide");
+    await page.route("**/api/capture-guide", (route) => route.fulfill({ status, contentType: "application/json", body }));
+    await page.goto("./guide.html");
+    await expect(page.locator("body")).toHaveAttribute("data-state", "error");
+    await expect(page.locator("#guide-error-text")).toContainText(cause);
+    await expect(page.locator("#guide-error-hints li").first()).toContainText("make setup");
+    await expect(page.locator("#guide-content")).toBeHidden();
+  }
+});
+
 test("is linked from the upload page and the scan overview", async ({ page }) => {
   await serve(page, guide());
   await page.route("**/api/scans", (route) => route.fulfill({ status: 200, contentType: "application/json", body: "[]" }));
