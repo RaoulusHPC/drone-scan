@@ -196,7 +196,10 @@ export class AdaptiveQuality {
     const recent = last(o.meanWindows);
     const mean = recent.length > 0 ? fpsOf(recent.reduce((a, w) => ({ frames: a.frames + w.frames, seconds: a.seconds + w.seconds }))) : Infinity;
     const lower = (below.length > 0 && below.every((w) => fpsOf(w) < o.minFps)) || mean < o.targetFps * o.meanTolerance;
-    if (this.probation && !lower && ++this.probation.windows >= o.probeWindows) this.probation = null;
+    // probation counts only windows in which both checks could run (enough history)
+    if (this.probation && !lower && r.length >= o.meanWindows && ++this.probation.windows >= o.probeWindows) {
+      this.probation = null;
+    }
     if (lower && this._level < this.levels.length - 1) {
       // far too slow (e.g. software rendering): several levels at once, one per factor stepCost
       const fps = Math.min(mean, ...below.map(fpsOf));

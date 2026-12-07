@@ -8,6 +8,9 @@
 import { type QualityLevel, RATIO_STEP } from "./adaptive";
 import { DPR_RANGE, type ViewerParams } from "./params";
 
+/** A last pixel ratio step closer than this factor to the lowest ratio merges into it. */
+const MERGE_LAST = 1.05;
+
 /** Highest pixel ratio (phones report 3; splat cost grows with the pixel count). */
 export const MAX_PIXEL_RATIO = 2;
 /** Lowest pixel ratio of the adaptive resolution (below the CSS pixel the image gets blurry). */
@@ -57,8 +60,6 @@ export function renderSettings(
  * scene size. A scene smaller than every budget still gets the smallest one: LoD then only
  * drops splats below LOD_RENDER_SCALE pixels.
  */
-const MERGE_LAST = 1.05;
-
 export function qualityLevels(settings: RenderSettings, splats: number): QualityLevel[] {
   const [lo, hi] = settings.pixelRatio;
   const ratios = [hi];
