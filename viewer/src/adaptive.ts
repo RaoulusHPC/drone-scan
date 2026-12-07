@@ -137,11 +137,14 @@ export class AdaptiveQuality {
   private step: Record<Axis, number> = { ratio: 0, budget: 0 };
   /** Steps down in order (raising undoes the last one first). */
   private taken: Axis[] = [];
-  /** Axes whose step brought less than gainMin, left alone until the load changes: the bottleneck
-   *  may change (a warm device, energy saving, another part of the scene). */
-  private noGain: Record<Axis, boolean> = { ratio: false, budget: false };
-  /** First full mean on the current state: if the frame rate moves away from it by more than
-   *  LOAD_CHANGE without a change of the state, the load has changed and the verdicts end. */
+  /** Axes whose step brought less than gainMin: left alone until the load changes for good (the
+   *  bottleneck may change: a warm device, energy saving), but at least until the given time
+   *  (lockSeconds, doubling with every verdict on the axis), so changing views cannot make the
+   *  rule try a useless axis again and again. */
+  private noGain: Record<Axis, number | null> = { ratio: null, budget: null };
+  private verdicts: Record<Axis, number> = { ratio: 0, budget: 0 };
+  /** First full mean on the current state: if the mean of the last raiseWindows windows moves away
+   *  from it by more than LOAD_CHANGE without a change of the state, the load has changed. */
   private reference: number | null = null;
   /** Measured gain per step of an axis (fps factor), once it has shown to help. */
   private gain: Record<Axis, number | null> = { ratio: null, budget: null };
@@ -214,8 +217,14 @@ export class AdaptiveQuality {
     if (this.stillFor >= o.stillSeconds) {
       // movement after a real stop: the pixel ratio changes back, measure afresh (short pauses,
       // e.g. a resting finger, keep the running measurement); the view has changed, so the gain
-      // of a pending step can no longer be measured fairly
-      this.pending = null;
+      // of a pending step can no longer be measured fairly: take it back rather than keep a step
+      // that may cost detail for nothing
+      if (this.pending) {
+        this.step[this.pending.axis] -= this.pending.count;
+        this.taken.splice(-this.pending.count);
+        this.pending = null;
+        this._changes++;
+      }
       this.restart();
     }
     this.stillFor = 0;
@@ -240,15 +249,27 @@ export class AdaptiveQuality {
     const below = last(o.lowerWindows);
     const recent = last(o.meanWindows);
     const mean = recent.length > 0 ? fpsOf(sum(recent)) : Infinity;
+    const lasting = last(o.raiseWindows);
     if (recent.length > 0 && !this.pending) {
       if (this.reference === null) this.reference = mean;
-      else if (Math.abs(Math.log(mean / this.reference)) > Math.log(LOAD_CHANGE)) {
-        // the load has changed: verdicts end, and the windows (partly of the old load) are no
-        // reference for a decision, so measure afresh first
-        this.noGain = { ratio: false, budget: false };
-        this.reference = null;
-        this.results = [];
-        return;
+      else if (lasting.length > 0 && Math.abs(Math.log(fpsOf(sum(lasting)) / this.reference)) > Math.log(LOAD_CHANGE)) {
+        // the load has changed for good: expired verdicts end, and the windows (partly of the old
+        // load) are no reference for a decision, so measure afresh first
+        let ended = false;
+        for (const axis of ["ratio", "budget"] as const) {
+          const until = this.noGain[axis];
+          if (until !== null && until <= this.now) {
+            this.noGain[axis] = null;
+            ended = true;
+          }
+        }
+        // the reference stays while a verdict is still running, so the change still counts when
+        // the verdict has run out
+        if (ended) {
+          this.reference = null;
+          this.results = [];
+          return;
+        }
       }
     }
     if (this.pending) {
@@ -261,7 +282,7 @@ export class AdaptiveQuality {
       if (gain < o.gainMin) {
         // no gain: take the step back (it costs detail for nothing), leave the axis alone for a
         // while, and try the other axis at once from the state measured before (fps)
-        this.noGain[axis] = true;
+        this.noGain[axis] = this.now + o.lockSeconds * 2 ** this.verdicts[axis]++;
         this.step[axis] -= count;
         this.taken.splice(-count);
         const next = this.axisDown();
@@ -326,7 +347,7 @@ export class AdaptiveQuality {
   }
 
   private helps(axis: Axis): boolean {
-    return !this.noGain[axis];
+    return this.noGain[axis] === null;
   }
 
   /** Steps left on an axis. */
@@ -335,10 +356,17 @@ export class AdaptiveQuality {
     return steps - 1 - this.step[axis];
   }
 
-  /** Axis for the next step down: the pixel ratio first, never one that did not help; null at the
-   *  bottom or when neither helps (lowering would cost detail for nothing). */
+  /** Axis for the next step down: the pixel ratio first, not one that did not help; failing that,
+   *  one whose verdict has run out (another try); null at the bottom or when neither may help
+   *  (lowering would cost detail for nothing). */
   private axisDown(): Axis | null {
-    return (["ratio", "budget"] as const).find((a) => this.room(a) > 0 && this.helps(a)) ?? null;
+    const axes = (["ratio", "budget"] as const).filter((a) => this.room(a) > 0);
+    const helping = axes.find((a) => this.helps(a));
+    if (helping) return helping;
+    const expired = axes.find((a) => (this.noGain[a] as number) <= this.now);
+    if (expired === undefined) return null;
+    this.noGain[expired] = null;
+    return expired;
   }
 
   private state(): string {

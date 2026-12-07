@@ -78,11 +78,11 @@ describe("AdaptiveQuality (KAN-95)", () => {
   });
 
   it("keeps full quality on a display capped at 30 Hz", () => {
-    /** Given frames at 30 Hz with jitter whatever the quality, When the camera moves for 60 s, Then full quality at the end and at most a try per axis. */
+    /** Given frames at 30 Hz with jitter whatever the quality, When the camera moves for 60 s, Then full quality at the end, a try per axis and at most one more after 30 s. */
     const q = new AdaptiveQuality(phone(S));
     run(q, () => 1 / 30, 60, (i) => (i % 2 === 0 ? 0.0015 : -0.0015 + (i % 7 === 0 ? 0.002 : 0)));
     expect(q.level).toBe(0);
-    expect(q.changes).toBeLessThanOrEqual(3);
+    expect(q.changes).toBeLessThanOrEqual(3 + 3); // both axes tried, once more after 30 s
   });
 
   it("lowers the pixel ratio on a pixel-bound device and keeps all splats", () => {
@@ -123,12 +123,11 @@ describe("AdaptiveQuality (KAN-95)", () => {
   });
 
   it("stays at full quality when neither axis helps", () => {
-    /** Given 3 fps whatever the quality (e.g. a stalled renderer), When the camera moves for 60 s, Then the tried steps are taken back and nothing more is tried. */
+    /** Given 3 fps whatever the quality (e.g. a stalled renderer), When the camera moves for 60 s, Then the tried steps are taken back and tried again only after 30 s. */
     const q = new AdaptiveQuality(phone(S));
     run(q, () => 0.33, 60);
     expect(q.level).toBe(0);
-    expect(q.bottleneck).toEqual({ ratio: false, budget: false });
-    expect(q.changes).toBeLessThanOrEqual(3);
+    expect(q.changes).toBeLessThanOrEqual(3 + 3); // both axes tried, once more after 30 s
   });
 
   it("finds the helping axis when the load rises after a long good phase (warm device)", () => {
@@ -153,6 +152,22 @@ describe("AdaptiveQuality (KAN-95)", () => {
     const pixelBound = (a: AdaptiveQuality): number => splatBound(a) + 0.03 * a.ratio * a.ratio;
     run(q, pixelBound, 30);
     expect(q.ratio).toBeLessThan(2);
+  });
+
+  it("does not retry a useless axis again and again when the view changes the load", () => {
+    /** Given a splat-bound device that misses the target even at the lowest budget, with the load swinging +-30 % with the view (period 8 s), When the camera moves for 120 s, Then the number of changes stays small. */
+    let t = 0;
+    const base = device(BIG, 0.02, 0.002, 0.06);
+    const d: Device = (a) => {
+      const dt = base(a) * (1 + 0.3 * Math.sin((2 * Math.PI * t) / 8));
+      t += dt;
+      return dt;
+    };
+    const q = new AdaptiveQuality(phone(BIG));
+    run(q, d, 120);
+    // way down the budget and a try of the pixel ratio (about 6 changes), then retries only after
+    // 30 s and 60 s more (2 changes each); without the expiry times a retry every few seconds
+    expect(q.changes).toBeLessThanOrEqual(14);
   });
 
   it("judges the gain robustly under view-dependent jitter", () => {
@@ -184,17 +199,19 @@ describe("AdaptiveQuality (KAN-95)", () => {
     const axes: QualityAxes = { ratios: [2, 1.7], budgets: [null, 350_000] };
     const d: Device = (q) => (q.budget === null ? 1 / 26 : 1 / 46);
     const q = new AdaptiveQuality(axes);
-    const ratios = new Set<number>();
+    let ratioChanges = 0;
+    let last = q.ratio;
     for (let t = 0; t < 120; ) {
       const dt = d(q);
       q.update(dt, true);
-      ratios.add(q.ratio);
+      if (q.ratio !== last) ratioChanges++;
+      last = q.ratio;
       t += dt;
     }
     expect(q.budget).toBe(350_000);
-    // the pixel ratio was tried at most once (no gain), never after a failed raise
+    // the pixel ratio was tried once at the start (down and back), never after a failed raise
+    expect(ratioChanges).toBe(2);
     expect(q.changes).toBeLessThanOrEqual(2 + 1 + 2 * 3);
-    expect(q.bottleneck.ratio).toBe(false);
   });
 
   it("takes several steps at once on an axis that has helped", () => {
@@ -228,7 +245,7 @@ describe("AdaptiveQuality (KAN-95)", () => {
   });
 
   it("does not oscillate under constant load", () => {
-    /** Given constant load (pixel-, splat-bound), When the camera moves for 60 s after settling, Then the quality does not change any more. */
+    /** Given constant load (pixel-, splat-bound), When the camera moves for 60 s after settling, Then the quality stays, apart from at most one try of a useless axis (down and back). */
     const cases: [Device, QualityAxes][] = [];
     for (const fill of [0.006, 0.009, 0.011, 0.02, 0.03]) cases.push([device(S, 0.005, fill, 0.002), phone(S)]);
     for (const splat of [0.02, 0.035, 0.05, 0.08]) cases.push([device(BIG, 0.005, 0.002, splat), phone(BIG)]);
@@ -236,9 +253,10 @@ describe("AdaptiveQuality (KAN-95)", () => {
       const q = new AdaptiveQuality(axes);
       run(q, d, 30);
       const settled = q.changes;
-      const later = run(q, d, 60);
-      expect(q.changes - settled).toBe(0);
-      expect(new Set(later).size).toBe(1);
+      const level = q.level;
+      run(q, d, 60);
+      expect(q.changes - settled).toBeLessThanOrEqual(2);
+      expect(q.level).toBe(level);
     }
   });
 
