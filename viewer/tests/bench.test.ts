@@ -108,9 +108,9 @@ describe("BenchRun", () => {
     expect(full).toContain("Budget alle · Pixel-Ratio 2,00 · Stufe 0\n");
     const splatBound = benchReport(
       { fps: 32, min: 26, p95Ms: 40, frames: 640 },
-      { splats: 1_500_000, budget: 600_000, render: "auto", ratio: [2, 2], levels: [0, 2], noEffect: ["Pixel-Ratio"], version: "Version 0.1.0" },
+      { splats: 1_500_000, fileBytes: 23.4 * 1024 * 1024, budget: 600_000, render: "auto", ratio: [2, 2], levels: [0, 2], noEffect: ["Pixel-Ratio"], version: "Version 0.1.0" },
     );
-    expect(splatBound).toContain("Pixel-Ratio 2,00 · Stufe 0–2 · ohne Wirkung: Pixel-Ratio");
+    expect(splatBound).toContain("Splats 1.500.000 (23,4 MB) · Budget 600.000 · Pixel-Ratio 2,00 · Stufe 0–2 · ohne Wirkung: Pixel-Ratio");
     expect(text).toContain("render=auto");
   });
 });

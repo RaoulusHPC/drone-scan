@@ -15,9 +15,9 @@ const MERGE_LAST = 1.05;
 export const MAX_PIXEL_RATIO = 2;
 /** Lowest pixel ratio of the adaptive resolution (below the CSS pixel the image gets blurry). */
 export const MIN_PIXEL_RATIO = 1;
-/** Splat budgets the adaptive quality steps through on touch devices, after the pixel ratio
- *  (Spark's own default for Android is 1 M; 350 k was the fixed budget of KAN-87). */
-export const TOUCH_SPLAT_BUDGETS = [1_000_000, 600_000, 350_000] as const;
+/** Splat budgets the adaptive quality steps through on touch devices (Spark's own default for
+ *  Android is 1 M; 350 k was the fixed budget of KAN-87; 200 k only for heavy scenes, KAN-95). */
+export const TOUCH_SPLAT_BUDGETS = [1_000_000, 600_000, 350_000, 200_000] as const;
 /** Smallest LoD splat in screen pixels (Spark default 1; up to 5 "often indistinguishable"). */
 export const LOD_RENDER_SCALE = 2;
 

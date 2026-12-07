@@ -212,6 +212,7 @@ function start(): void {
   onPress(ui.statsButton, () => showStats(!statsOn));
   let current: SplatMesh | null = null;
   let totalSplats = 0;
+  let sceneBytes = 0;
   let sceneUnit = 1;
   let info = "";
   let bench: { run: BenchRun; ratios: [number, number]; levels: [number, number]; budget: number | null } | null = null;
@@ -260,6 +261,7 @@ function start(): void {
     if (state.phase === "done") {
       const report = benchReport(state.summary, {
         splats: totalSplats,
+        fileBytes: sceneBytes,
         budget: adaptive ? bench.budget : settings.budget,
         render: renderText,
         ratio: adaptive ? bench.ratios : [renderer.getPixelRatio(), renderer.getPixelRatio()],
@@ -304,6 +306,7 @@ function start(): void {
     // with LoD, Spark sets numSplats to the splats rendered in the last frame: keep the total
     const total = mesh.numSplats;
     totalSplats = total;
+    sceneBytes = bytes.byteLength;
     const frame = sceneFrame(mesh); // from the full scene, before the LoD tree exists
     sceneUnit = frame.unit;
     if (settings.lod) {

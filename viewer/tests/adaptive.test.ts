@@ -37,8 +37,9 @@ describe("qualityAxes (KAN-95)", () => {
     expect(ratios[0]).toBe(2);
     expect(ratios.at(-1)).toBe(1);
     for (let i = 1; i < ratios.length; i++) expect((ratios[i] as number) / (ratios[i - 1] as number)).toBeLessThan(0.96);
-    expect(budgets).toEqual([null, 350_000]);
-    expect(phone(BIG).budgets).toEqual([null, 1_000_000, 600_000, 350_000]);
+    expect(budgets).toEqual([null, 350_000, 200_000]);
+    expect(phone(BIG).budgets).toEqual([null, 1_000_000, 600_000, 350_000, 200_000]);
+    expect(phone(100_000).budgets).toEqual([null, 200_000]); // small scene: LoD drops tiny splats only
   });
 
   it("adapts only the pixel ratio with a fixed budget or on the desktop, only the budget with a fixed dpr", () => {
@@ -46,7 +47,7 @@ describe("qualityAxes (KAN-95)", () => {
     expect(qualityAxes(renderSettings(auto, { touch: false, devicePixelRatio: 2 }), S).budgets).toEqual([null]);
     expect(qualityAxes(renderSettings({ ...auto, dpr: 1.5 }, touch), BIG)).toEqual({
       ratios: [1.5],
-      budgets: [null, 1_000_000, 600_000, 350_000],
+      budgets: [null, 1_000_000, 600_000, 350_000, 200_000],
     });
     expect(qualityAxes(renderSettings({ ...auto, render: "max" }, touch), S)).toEqual({ ratios: [2], budgets: [null] });
   });
