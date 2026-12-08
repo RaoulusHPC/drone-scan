@@ -49,7 +49,8 @@ CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/drone-scan/node"
 mkdir -p "$CACHE"
 args=(--rm -i -u "$(id -u):$(id -g)" -e HOME=/cache -e COREPACK_HOME=/cache/corepack
 	-e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -e npm_config_store_dir=/cache/pnpm-store
-	-e CI="${CI:-}" -v "$CACHE:/cache" -v "$ROOT:$ROOT" -w "$VIEWER")
+	-e CI="${CI:-}" -e SOURCE_COMMIT="${SOURCE_COMMIT:-}" -e SOURCE_URL="${SOURCE_URL:-}"
+	-v "$CACHE:/cache" -v "$ROOT:$ROOT" -w "$VIEWER")
 [ -t 0 ] && args+=(-t)
 if [ -n "${API:-}" ]; then
 	# the API listens on the host's loopback: share the host network, Vite binds to BIND itself

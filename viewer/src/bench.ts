@@ -21,6 +21,8 @@ const TILT = 0.6;
 /** Circle: radius as a multiple of the half footprint diagonal, height above the eye in units. */
 const CIRCLE_RADIUS = 1.2;
 const CIRCLE_RISE = 0.5;
+/** Frames longer than this count as hitches in the report, in ms (KAN-95). */
+const HITCH_MS = 100;
 /** Window of the minimum, in ms (as the fps overlay: one second). */
 const MIN_WINDOW_MS = 1000;
 
@@ -74,6 +76,8 @@ export interface BenchSummary {
   /** 95th percentile of the frame times, in ms. */
   readonly p95Ms: number;
   readonly frames: number;
+  /** Share of frames longer than HITCH_MS (KAN-95: hitches vs. steady load). */
+  readonly hitchShare: number;
 }
 
 /** Summary of frame timestamps in ms (at least two). */
@@ -95,7 +99,8 @@ export function summarize(times: readonly number[]): BenchSummary {
   const last = times[times.length - 1] as number;
   const deltas = times.slice(1).map((t, i) => t - (times[i] as number)).sort((a, b) => a - b);
   const p95 = deltas[Math.min(deltas.length - 1, Math.ceil(0.95 * deltas.length) - 1)] as number;
-  return { fps: ((times.length - 1) * 1000) / (last - first), min, p95Ms: p95, frames: times.length - 1 };
+  const hitchShare = deltas.filter((d) => d > HITCH_MS).length / deltas.length;
+  return { fps: ((times.length - 1) * 1000) / (last - first), min, p95Ms: p95, frames: times.length - 1, hitchShare };
 }
 
 export type BenchState =
@@ -154,7 +159,7 @@ export function benchReport(s: BenchSummary, c: BenchContext): string {
   const ratio = c.ratio[0] === c.ratio[1] ? de(c.ratio[0], 2) : `${de(c.ratio[0], 2)}–${de(c.ratio[1], 2)}`;
   const levels = c.levels[0] === c.levels[1] ? `${c.levels[0]}` : `${c.levels[0]}–${c.levels[1]}`;
   return [
-    `Messfahrt (${BENCH_SECONDS} s): fps ${de(s.fps, 1)} · min ${s.min === null ? "–" : de(s.min)} · p95 ${de(s.p95Ms)} ms`,
+    `Messfahrt (${BENCH_SECONDS} s): fps ${de(s.fps, 1)} · min ${s.min === null ? "–" : de(s.min)} · p95 ${de(s.p95Ms)} ms · Hänger ${de(100 * s.hitchShare, 1)} %`,
     `Splats ${de(c.splats)}${c.fileBytes ? ` (${de(c.fileBytes / 1024 / 1024, 1)} MB)` : ""} · Budget ${c.budget === null ? "alle" : de(c.budget)} · Pixel-Ratio ${ratio} · Stufe ${levels}${c.noEffect?.length ? ` · ohne Wirkung: ${c.noEffect.join(", ")}` : ""}`,
     `render=${c.render} · ${c.version}`,
   ].join("\n");

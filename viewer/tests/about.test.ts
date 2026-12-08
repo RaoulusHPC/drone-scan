@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SOURCE_URL, aboutView, safeSourceUrl } from "../src/about";
+import { DEFAULT_SOURCE_URL, aboutView, bundleId, safeSourceUrl } from "../src/about";
 
 describe("source code notice (KAN-74)", () => {
   it("shows licence, version and the configured link", () => {
@@ -11,6 +11,12 @@ describe("source code notice (KAN-74)", () => {
     expect(view.versionText).toBe("Version 0.1.0, Commit 0123456789ab");
     expect(view.href).toBe("https://example.test/fork");
     expect(view.summary).toContain("Quellcode");
+  });
+
+  it("names the running bundle (KAN-95: which build did the phone run?)", () => {
+    expect(bundleId("https://192.168.1.5:8765/assets/main-a5yG6xSF.js")).toBe("a5yG6xSF");
+    expect(bundleId("https://192.168.1.5:8765/assets/main-Bu_OhD-f.js")).toBe("Bu_OhD-f");
+    expect(bundleId("http://127.0.0.1:5173/src/main.ts")).toBeNull(); // dev server
   });
 
   it("omits the commit when unknown", () => {
