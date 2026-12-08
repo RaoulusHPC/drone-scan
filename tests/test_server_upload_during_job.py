@@ -266,7 +266,7 @@ def test_deleting_a_scan_discards_its_pending_upload(
     scan_id = scan(client, workspace, "Wohnung EG", {})
     pending_on_disk(workspace, scan_id, video)
 
-    assert client.delete(f"/api/scans/{scan_id}").status_code == 204
+    assert client.delete(f"/api/scans/{scan_id}").status_code == 200
 
     queue = JobQueue(JobStore(workspace / "jobs-check.db"), workspace, server_settings().server)
     assert queue.import_pending() == 0

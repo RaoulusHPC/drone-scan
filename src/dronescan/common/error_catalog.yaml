@@ -421,6 +421,34 @@ codes:
       - >-
         Abhilfe: in der Scan-Übersicht der Weboberfläche „Speicher aufräumen“ verwenden oder
         den Server beenden und den Befehl wiederholen.
+  - id: cli.delete_server_running
+    exit_code: 1
+    scope: cli
+    cause: >-
+      Auf diesem Workspace läuft ein Server; Löschen über die Kommandozeile könnte einem
+      laufenden Job oder Upload die Dateien entziehen.
+    hints:
+      - >-
+        Abhilfe: in der Scan-Übersicht der Weboberfläche „Löschen“ verwenden oder den Server
+        beenden und den Befehl wiederholen.
+  - id: cli.delete_outside_workspace
+    exit_code: 10
+    scope: cli
+    cause: >-
+      Der angegebene Scan liegt nicht direkt im Workspace; ohne Workspace lassen sich laufende
+      Jobs und die Job-Historie nicht prüfen.
+    hints:
+      - >-
+        Abhilfe: die Scan-ID angeben und mit --workspace den Workspace wählen, in dem der Scan
+        liegt (bei Scans auf anderen Platten: den Link im Workspace, nicht das Ziel).
+  - id: cli.delete_not_confirmed
+    exit_code: 1
+    scope: cli
+    cause: Der eingegebene Name stimmt nicht mit dem Scan-Namen überein; es wurde nichts gelöscht.
+    hints:
+      - >-
+        Abhilfe: den Befehl wiederholen und den Namen genau wie angezeigt eingeben, oder in
+        Skripten `--yes` angeben.
   # --- server (`drone-scan serve`, REST API and job queue, KAN-52) -----------------------
   # The API answers with {code, cause, hints}; the exit code is the CLI equivalent.
   - id: server.invalid_request
@@ -557,6 +585,27 @@ codes:
     cause: Der Scan konnte nicht gelöscht werden (fehlende Schreibrechte oder Ordner in Benutzung).
     hints:
       - "Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, Schreibrechte im Workspace prüfen und erneut löschen."
+  - id: server.deletion_log_failed
+    exit_code: 1
+    scope: server
+    cause: >-
+      Der Scan wurde gelöscht, aber der Eintrag im Löschprotokoll (deletions.jsonl im Workspace)
+      konnte nicht geschrieben werden (Speicher voll oder fehlende Schreibrechte).
+    hints:
+      - >-
+        Abhilfe: freien Speicherplatz und Schreibrechte im Workspace prüfen und die angezeigte
+        Löschprotokoll-ID als Nachweis notieren.
+  - id: server.scan_delete_incomplete
+    exit_code: 1
+    scope: server
+    cause: >-
+      Der Scan ist aus der Übersicht entfernt, aber einige seiner Dateien konnten nicht gelöscht
+      werden (fehlende Schreibrechte oder Dateien in Benutzung). Das Löschprotokoll
+      (deletions.jsonl im Workspace) vermerkt die Löschung als unvollständig.
+    hints:
+      - >-
+        Abhilfe: Programme schließen, die Dateien des Scans geöffnet haben, und den Server neu
+        starten; er löscht die Reste beim Start und vermerkt das im Löschprotokoll.
   - id: server.stage_crashed
     exit_code: 1
     scope: server

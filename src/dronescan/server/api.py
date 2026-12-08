@@ -64,6 +64,12 @@ from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 from dronescan.ingest.guide import CaptureGuide, capture_guide
 from dronescan.server import is_loopback
 from dronescan.server.cleanup import CleanupResult, finish_cleanup, plan_cleanup
+from dronescan.server.deletion import (
+    DeletionLogError,
+    DeletionRecord,
+    finish_deletion,
+    purge_trash,
+)
 from dronescan.server.lan import FailureLimiter, LanAccess, LanState, pairing_url, qr_svg
 from dronescan.server.published import (
     SCENE_FILE,
@@ -87,7 +93,6 @@ from dronescan.server.scans import (
     ScanStatus,
     disk_usage,
     purge_orphan_flights,
-    purge_trash,
     remove_trash,
     scan_status,
 )
@@ -147,6 +152,11 @@ class ApiError(Exception):
         super().__init__(code)
         self.status_code, self.code, self.headers = status_code, code, headers
         self.cause = cause or catalog.cause(code)
+
+
+def _deletion_error(code: str, record: DeletionRecord) -> ApiError:
+    """500 with the catalog cause plus the id of the deletion (KAN-63)."""
+    return ApiError(500, code, f"{catalog.cause(code)} Löschprotokoll: {record.deletion_id}")
 
 
 class Health(BaseModel):
@@ -570,23 +580,31 @@ def create_app(
             raise ApiError(422, "capture.scan_invalid", str(exc)) from exc
         return summary(path, meta, latest_job(scan_id))
 
-    @app.delete(f"{API_PREFIX}/scans/{{scan_id}}", status_code=204, tags=["scans"])
-    def delete_scan(scan_id: str) -> Response:
-        """Delete the scan with all videos, results and its job history.
+    @app.delete(f"{API_PREFIX}/scans/{{scan_id}}", tags=["scans"])
+    def delete_scan(scan_id: str) -> DeletionRecord:
+        """Delete the scan for good: videos, frames, models (also the published one), caches,
+        partial uploads and its job history (KAN-63). Answers with the deletion log entry.
 
         Refused (409) while a job of the scan waits or runs. The UI asks for confirmation.
+        Files that cannot be removed: 500 ``server.scan_delete_incomplete``; the next server
+        start removes the rest.
         """
         scan_dir(scan_id)
         try:
-            trash = queue.delete_scan(scan_id)
+            taken = queue.delete_scan(scan_id)
         except JobStateError as exc:
             raise ApiError(409, exc.code) from exc
         except (ScanError, FileNotFoundError) as exc:  # a parallel DELETE was faster
             raise ApiError(404, "server.scan_not_found") from exc
         except OSError as exc:
             raise ApiError(500, "server.scan_delete_failed") from exc
-        remove_trash(trash)  # leftovers: purge_trash at the next start
-        return Response(status_code=204)
+        try:
+            record = finish_deletion(workspace, taken, "api")  # without a lock (KAN-85)
+        except DeletionLogError as exc:
+            raise _deletion_error("server.deletion_log_failed", exc.record) from exc
+        if not record.complete:
+            raise _deletion_error("server.scan_delete_incomplete", record)
+        return record
 
     @app.get(f"{API_PREFIX}/scans/{{scan_id}}/flights", tags=["flights"])
     def list_flights(scan_id: str) -> list[FlightMeta]:

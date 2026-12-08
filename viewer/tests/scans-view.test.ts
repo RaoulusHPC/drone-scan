@@ -8,8 +8,12 @@ import {
   type ScanStatus,
   type ScanSummary,
   areasText,
+  type DeletionRecord,
   canClean,
+  canDelete,
   canRemoveFlight,
+  deleteConfirmed,
+  deletedText,
   cleanedText,
   cleanupPlanText,
   flightLabel,
@@ -143,5 +147,33 @@ describe("storage cleanup (KAN-64)", () => {
   it("allows the cleanup only while no job waits or runs", () => {
     expect(ALL.filter(canClean)).toEqual(ALL.filter(canRemoveFlight));
     expect(canClean("running")).toBe(false);
+  });
+});
+
+describe("complete deletion (KAN-63)", () => {
+  it("is confirmed only by the exact scan name", () => {
+    expect(deleteConfirmed("Büro OG", "Büro OG")).toBe(true);
+    expect(deleteConfirmed("  Büro OG ", "Büro OG")).toBe(true);
+    expect(deleteConfirmed("büro og", "Büro OG")).toBe(false);
+    expect(deleteConfirmed("Büro", "Büro OG")).toBe(false);
+    expect(deleteConfirmed("", "")).toBe(false);
+  });
+
+  it("is refused while a job waits or runs, like the server (409)", () => {
+    expect(ALL.filter((status) => !canDelete(status))).toEqual(["queued", "running"]);
+  });
+
+  it("names the deletion log entry afterwards", () => {
+    const record: DeletionRecord = {
+      deletion_id: "4f2a9c",
+      deleted_at: "2026-12-08T10:00:00Z",
+      source: "api",
+      files: 1234,
+      bytes: 2.5 * 1024 ** 3,
+      jobs_removed: 3,
+      complete: true,
+    };
+    expect(deletedText("Büro OG", record)).toBe("„Büro OG“ wurde endgültig gelöscht (1234 Dateien, 2,50 GB). Löschprotokoll: 4f2a9c");
+    expect(deletedText("X", { ...record, files: 1 })).toContain("(1 Datei,");
   });
 });

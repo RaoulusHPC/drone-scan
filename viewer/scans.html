@@ -19,6 +19,7 @@
         <ul id="scans-error-hints"></ul>
       </div>
 
+      <p id="scans-notice" role="status" hidden></p>
       <p id="scans-loading" role="status">Scans werden geladen …</p>
       <p id="scans-empty" hidden>Noch keine Scans. Lege mit „Neuer Scan / Video hochladen“ den ersten an.</p>
       <ul id="scan-list" aria-label="Scans"></ul>
@@ -46,12 +47,14 @@
 
     <dialog id="delete-dialog" aria-labelledby="delete-title">
       <form method="dialog">
-        <h2 id="delete-title">Scan löschen?</h2>
+        <h2 id="delete-title">Scan endgültig löschen?</h2>
         <p id="delete-text"></p>
-        <p>Videos, Zwischenstände und die Begehung werden endgültig entfernt. Das lässt sich nicht rückgängig machen.</p>
+        <p>Gelöscht werden alle Videos, Einzelbilder, Modelle (auch die Begehung), Zwischenstände und die Job-Historie. Das lässt sich nicht rückgängig machen.</p>
+        <label for="delete-name">Zur Bestätigung den Namen des Scans eingeben</label>
+        <input id="delete-name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
         <div class="actions">
           <button id="delete-cancel" type="submit" value="cancel" class="button" autofocus>Abbrechen</button>
-          <button id="delete-confirm" type="submit" value="delete" class="button danger">Endgültig löschen</button>
+          <button id="delete-confirm" type="submit" value="delete" class="button danger" disabled>Endgültig löschen</button>
         </div>
       </form>
     </dialog>

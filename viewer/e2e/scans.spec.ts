@@ -37,8 +37,16 @@ async function serve(page: Page, scans: ScanSummary[], busy: string[] = []): Pro
           hints: ["Abhilfe: den laufenden Job abwarten oder abbrechen."],
         });
       }
-      scans.splice(index, 1);
-      return route.fulfill({ status: 204 });
+      const [removed] = scans.splice(index, 1);
+      return json(200, {
+        deletion_id: "4f2a9c",
+        deleted_at: "2026-12-08T10:00:00Z",
+        source: "api",
+        files: 42,
+        bytes: removed?.size_bytes ?? 0,
+        jobs_removed: 1,
+        complete: true,
+      });
     }
     return json(405, {});
   });
@@ -119,27 +127,49 @@ test("renames a scan and edits its notes (AC 1)", async ({ page }) => {
   expect(log).toHaveLength(2);
 });
 
-test("deletes a scan only after the confirmation (AC 2)", async ({ page }) => {
+test("deletes a scan only after the confirmation with its name (AC 2, KAN-63)", async ({ page }) => {
   /** Given two scans, When delete is cancelled in the dialog, Then nothing is sent;
-   *  When it is confirmed, Then the scan disappears from the list. */
+   *  When a wrong name is typed, Then the delete button stays disabled;
+   *  When the exact name is typed and confirmed, Then the scan disappears and the deletion log id is shown. */
   const log = await serve(page, fixtures());
   await page.goto("./scans.html");
   const office = page.locator('li[data-scan="buero-og"]');
+  const confirm = page.getByRole("button", { name: "Endgültig löschen" });
 
   await office.getByRole("button", { name: "Löschen" }).click();
   await expect(page.locator("#delete-dialog")).toBeVisible();
   await expect(page.locator("#delete-text")).toContainText("„Büro OG“");
+  await expect(page.locator("#delete-dialog")).toContainText("Job-Historie");
   await page.getByRole("button", { name: "Abbrechen" }).click();
   await expect(page.locator("#delete-dialog")).toBeHidden();
   await expect(page.locator(".scan-card")).toHaveCount(2);
   expect(log).toEqual(["GET"]);
 
   await office.getByRole("button", { name: "Löschen" }).click();
-  await page.getByRole("button", { name: "Endgültig löschen" }).click();
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel("Zur Bestätigung den Namen des Scans eingeben").fill("Büro");
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel("Zur Bestätigung den Namen des Scans eingeben").fill("Büro OG");
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
 
   await expect(page.locator(".scan-card h2")).toHaveText(["Wohnung EG"]);
   await expect(page.locator("#scans-total")).toHaveText("1 Scan · 4 kB belegt");
+  await expect(page.locator("#scans-notice")).toContainText("„Büro OG“ wurde endgültig gelöscht (42 Dateien");
+  await expect(page.locator("#scans-notice")).toContainText("Löschprotokoll: 4f2a9c");
   expect(log).toEqual(["GET", "DELETE buero-og"]);
+});
+
+test("offers no deletion while a job of the scan runs (KAN-63)", async ({ page }) => {
+  /** Given a scan whose job runs, Then its delete button is disabled with the remedy as tooltip. */
+  const scans = fixtures();
+  Object.assign(scans[0] as ScanSummary, { status: "running" });
+  await serve(page, scans);
+  await page.goto("./scans.html");
+
+  const remove = page.locator(`li[data-scan="${(scans[0] as ScanSummary).id}"]`).getByRole("button", { name: "Löschen" });
+  await expect(remove).toBeDisabled();
+  await expect(remove).toHaveAttribute("title", /Verarbeitung abwarten oder abbrechen/);
 });
 
 test("explains why a scan with a running job cannot be deleted (AC 2)", async ({ page }) => {
@@ -149,6 +179,7 @@ test("explains why a scan with a running job cannot be deleted (AC 2)", async ({
   await page.goto("./scans.html");
 
   await page.locator('li[data-scan="buero-og"]').getByRole("button", { name: "Löschen" }).click();
+  await page.getByLabel("Zur Bestätigung den Namen des Scans eingeben").fill("Büro OG");
   await page.getByRole("button", { name: "Endgültig löschen" }).click();
 
   await expect(page.locator("#scans-error-text")).toHaveText("Für diesen Scan wartet oder läuft bereits ein Job.");

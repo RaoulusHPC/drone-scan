@@ -2,8 +2,8 @@
 """Scan overview and management for the API (KAN-55): status, disk usage, deletion.
 
 The status of a scan is derived, not stored: from its newest job and the ``compress`` result
-(the scene the viewer loads). Deleting renames the directory to ``.deleted-*`` first, so a
-half-removed scan never shows up; leftovers of a crash are removed at server start.
+(the scene the viewer loads). Deleting a whole scan (and its deletion log) is in
+``server.deletion`` (KAN-63).
 
 Removing one flight (KAN-83) follows the same pattern: everything that goes is renamed into a
 hidden ``.deleted-*`` entry inside the scan directory first (same file system, also for a
@@ -74,30 +74,12 @@ def disk_usage(path: Path) -> int:
     return total
 
 
-def move_to_trash(workspace: Path, scan_id: str) -> Path:
-    """Rename ``workspace/scan_id`` to a hidden name (atomic, same file system)."""
-    trash = workspace / f"{TRASH_PREFIX}{uuid.uuid4().hex[:12]}"
-    (workspace / scan_id).rename(trash)
-    return trash
-
-
 def remove_trash(trash: Path) -> None:
     """Remove a renamed scan, flight directory or manifest; a symlink only loses the link."""
     if trash.is_symlink() or trash.is_file():
         trash.unlink(missing_ok=True)
     else:
         shutil.rmtree(trash, ignore_errors=True)
-
-
-def purge_trash(workspace: Path) -> int:
-    """Remove directories of deletions a crash cut off; returns the count."""
-    removed = 0
-    for entry in workspace.glob(f"{TRASH_PREFIX}*"):
-        remove_trash(entry)
-        removed += 1
-    if removed:
-        log.info("deleted_scans_purged", count=removed)
-    return removed
 
 
 class FlightNotFoundError(Exception):
