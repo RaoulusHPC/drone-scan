@@ -369,7 +369,8 @@ def from_splats(splats: Splats, device: torch.device) -> torch.nn.ParameterDict:
 
 
 def evaluate_variants(
-    params: torch.nn.ParameterDict,
+    splats: Splats,
+    device: torch.device,
     data: Data,
     indices: list[int],
     variants: list[SceneVariant],
@@ -378,16 +379,15 @@ def evaluate_variants(
 ) -> None:
     """Held-out PSNR/SSIM of each phone scene as the viewer gets it: pruned and SH-reduced like
     stage ``compress``, then SPZ-encoded and decoded again (8-bit quantisation, KAN-96).
-    Appends to ``result.variants`` one by one, so an error keeps the finished ones."""
+    Appends to ``result.variants`` one by one, so an error keeps the finished ones; raises
+    ValueError for a variant without visible Gaussians."""
     from dronescan.export.prune import phone_scene  # numpy only
     from dronescan.export.spz import decode, encode
 
-    device = params["means"].device
-    splats = to_splats(params)
     for variant in variants:
         scene = phone_scene(splats, variant.min_opacity, variant.max_gaussians, variant.sh_degree)
         if len(scene) == 0:
-            raise SceneError(f"Variante {variant.name}: keine sichtbaren Gaussians.")
+            raise ValueError(f"variant {variant.name}: no visible Gaussians")
         content = encode(scene, variant.sh1_bits, variant.sh_rest_bits)
         quantised = decode(content)
         if variant.raw:  # diagnosis: keep these attributes at full precision
@@ -407,6 +407,30 @@ def evaluate_variants(
             )
         )
         print(result.variants[-1].model_dump_json(), flush=True)
+
+
+def measure_variants(
+    params: torch.nn.ParameterDict,
+    data: Data,
+    holdout: list[int],
+    job: TrainJob,
+    result: TrainResult,
+) -> None:
+    """Phone scenes after training (KAN-96). The model is finished and saved: any failure here
+    only sets ``result.variants_error`` and never fails or repeats the training."""
+    device = params["means"].device
+    splats = to_splats(params)  # CPU copy; the GPU then holds one scene at a time
+    params.clear()
+    torch.cuda.empty_cache()
+    try:
+        evaluate_variants(splats, device, data, holdout, job.eval_variants, job.packed, result)
+    except Exception as exc:  # noqa: BLE001 - a failed measurement is reported, not raised
+        traceback.print_exc()
+        detail = str(exc).splitlines()[0] if str(exc) else ""
+        result.variants_error = (
+            "out of memory" if is_oom(exc) else f"{type(exc).__name__}: {detail}".rstrip(": ")
+        )
+        torch.cuda.empty_cache()
 
 
 def save_ply(params: torch.nn.ParameterDict, path: Path) -> None:
@@ -536,15 +560,7 @@ def train(
         # Only rendering follows: release the training state (the scheduler holds the means
         # optimizer, `info` the rasteriser buffers of the last step; vram-guard KAN-96).
         del optimizers, scheduler, state, strategy, info, prediction, target, loss
-        torch.cuda.empty_cache()
-        try:
-            evaluate_variants(params, data, holdout, job.eval_variants, job.packed, result)
-        except Exception as exc:
-            if not is_oom(exc):
-                raise
-            # the model is finished: a measurement must not repeat the training (exit 30)
-            result.variants_error = "out of memory"
-            torch.cuda.empty_cache()
+        measure_variants(params, data, holdout, job, result)
     result.ok = True
 
 

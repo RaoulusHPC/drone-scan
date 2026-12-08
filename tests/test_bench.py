@@ -791,8 +791,9 @@ def test_variants_take_unnamed_values_from_the_profile() -> None:
 
 @pytest.mark.parametrize("spec", ["sh4", "xy1", "sh1,sh1", "op-1", "rawfoo-sh1", "bits9"])
 def test_invalid_variants_are_refused(spec: str) -> None:
-    with pytest.raises(BenchError):
+    with pytest.raises(BenchError) as error:
         bench.parse_variants(spec, "low_vram_6gb")
+    assert error.value.code == "bench.invalid_variants"
 
 
 def test_bench_passes_variants_and_the_training_cap_to_recon(

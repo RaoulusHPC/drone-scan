@@ -15,7 +15,7 @@ from typing import Any, ClassVar
 import structlog
 
 from dronescan.common import error_catalog as catalog
-from dronescan.common.config import Settings
+from dronescan.common.config import CompressSettings, Settings
 from dronescan.common.stage import (
     MANIFEST_NAME,
     WRITE_HINT,
@@ -27,7 +27,6 @@ from dronescan.common.stage import (
     load_manifest,
     require_uncleaned,
 )
-from dronescan.export.spz import SH1_BITS, SH_REST_BITS
 from dronescan.recon.job import PLY_NAME
 from dronescan.recon.stage import SPLAT_DIR, ReconStage
 
@@ -62,8 +61,8 @@ class CompressStage(Stage):
         params = settings.compress.model_dump()
         # the SH precision joined the key later (KAN-96): at the reference values it stays out,
         # so existing scenes remain cache hits
-        for name, reference in (("sh1_bits", SH1_BITS), ("sh_rest_bits", SH_REST_BITS)):
-            if params[name] == reference:
+        for name in ("sh1_bits", "sh_rest_bits"):
+            if params[name] == CompressSettings.model_fields[name].default:  # = spz.SH*_BITS
                 del params[name]
         return params
 

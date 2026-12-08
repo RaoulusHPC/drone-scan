@@ -763,7 +763,8 @@ def parse_variants(text: str, profile: str) -> list[SceneVariant]:
     """``sh3,op0.002-sh2,cap1000000-sh1,raw-sh3``: phone scenes; unnamed values come from the
     ``compress`` settings of ``profile``. ``raw`` skips the SPZ quantisation, ``rawpos``,
     ``rawsh`` ... only that of one attribute (diagnosis), ``bits8`` sets the SH precision. The
-    spec is the variant's name."""
+    spec is the variant's name; ``-`` separates its parts, so opacities are decimals (op0.001,
+    not op1e-3)."""
     try:
         base = load_settings(profile).compress
     except (ProfileError, ValueError) as exc:
@@ -779,7 +780,7 @@ def parse_variants(text: str, profile: str) -> list[SceneVariant]:
                 attribute = token[len("raw") :]
                 if attribute and attribute not in RAW_FIELDS:
                     raise BenchError(
-                        f"Variante {spec}: unbekannter Teil {token}.", "bench.room_failed"
+                        f"Variante {spec}: unbekannter Teil {token}.", "bench.invalid_variants"
                     )
                 values.setdefault("raw", [])
                 values["raw"] += [attribute] if attribute else list(RAW_FIELDS)
@@ -789,15 +790,17 @@ def parse_variants(text: str, profile: str) -> list[SceneVariant]:
                 continue
             prefix = next((p for p in keys if token.startswith(p)), None)
             if prefix is None:
-                raise BenchError(f"Variante {spec}: unbekannter Teil {token}.", "bench.room_failed")
+                raise BenchError(
+                    f"Variante {spec}: unbekannter Teil {token}.", "bench.invalid_variants"
+                )
             values[keys[prefix]] = token[len(prefix) :]
         try:
             variants.append(SceneVariant(name=spec, **values))
         except ValidationError as exc:
-            raise BenchError(f"Variante {spec} ungültig.", "bench.room_failed") from exc
+            raise BenchError(f"Variante {spec} ungültig.", "bench.invalid_variants") from exc
     names = [v.name for v in variants]
     if len(set(names)) != len(names):
-        raise BenchError("Varianten doppelt.", "bench.room_failed")
+        raise BenchError("Varianten doppelt.", "bench.invalid_variants")
     return variants
 
 

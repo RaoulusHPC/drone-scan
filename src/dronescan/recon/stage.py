@@ -167,6 +167,8 @@ class ReconStage(Stage):
                     code="recon.image_unavailable",
                 )
         ctx.metrics["worker_image_id"] = docker_image_id(ctx.settings.worker_image)
+        if ctx.settings.worker_image != WORKER_IMAGE:  # tools lists the default tag (cache key)
+            ctx.metrics["worker_image"] = ctx.settings.worker_image
         work, splat = ctx.out_dir / WORK_DIR, ctx.out_dir / SPLAT_DIR
         try:
             for old in (work, splat):

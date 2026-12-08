@@ -39,7 +39,7 @@ from pydantic_settings import (
 )
 
 from dronescan.common.camera_models import CameraModel
-from dronescan.recon.job import SceneVariant
+from dronescan.recon.job import SceneVariant  # pydantic-only contract module, no cycle
 
 DEFAULT_PROFILE = "low_vram_6gb"
 ENV_PREFIX = "DRONESCAN_"

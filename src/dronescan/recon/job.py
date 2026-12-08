@@ -45,7 +45,7 @@ class SceneVariant(BaseModel):
     min_opacity: float = Field(ge=0, lt=1)
     max_gaussians: PositiveInt
     sh_degree: int = Field(ge=0, le=3)
-    sh1_bits: int = Field(default=5, ge=1, le=8)  # SH precision in the SPZ file
+    sh1_bits: int = Field(default=5, ge=1, le=8)  # SH precision, = export.spz.SH1_BITS (test)
     sh_rest_bits: int = Field(default=4, ge=1, le=8)
     # attributes taken unquantised (diagnosis: which part of the SPZ quantisation costs quality)
     raw: list[RawAttribute] = []

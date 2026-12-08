@@ -1028,5 +1028,18 @@ def test_a_bench_image_tag_trains_with_that_image_and_its_own_cache_key(
     [run] = [call for call in docker.calls() if "drone-scan/worker:kan96" in call]
     assert WORKER_IMAGE not in run
     assert result.manifest.params["worker_image"] == "drone-scan/worker:kan96"
+    assert result.manifest.metrics["worker_image"] == "drone-scan/worker:kan96"
     assert "worker_image" not in ReconStage().params(load_settings())
     assert not recon(scan).skipped
+
+
+def test_variant_defaults_are_the_reference_sh_bits() -> None:
+    """Given the SPZ encoder, the compress settings and the variant contract
+    When their SH bit defaults are compared
+    Then all three are the reference 5/4 bits (job.py may not import the encoder)."""
+    from dronescan.export.spz import SH1_BITS, SH_REST_BITS
+
+    variant = SceneVariant(name="sh1", min_opacity=0.005, max_gaussians=1, sh_degree=1)
+    compress_cfg = load_settings().compress
+    assert (variant.sh1_bits, variant.sh_rest_bits) == (SH1_BITS, SH_REST_BITS) == (5, 4)
+    assert (compress_cfg.sh1_bits, compress_cfg.sh_rest_bits) == (SH1_BITS, SH_REST_BITS)

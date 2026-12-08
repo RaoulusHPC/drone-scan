@@ -332,3 +332,60 @@ def test_trainer_measures_phone_scenes_after_spz_quantisation(tmp_path: Path, sc
     assert all(0 < v.ssim <= 1 for v in result.variants)
     assert result.peak_reserved_mib is not None and result.peak_reserved_mib < 5.0 * GIB_MIB
     print(f"\nvariants: {[v.model_dump() for v in result.variants]}, model {result.psnr_db}")
+
+
+def test_a_variant_without_visible_gaussians_keeps_the_model(tmp_path: Path, scene: Path) -> None:
+    """Given a phone scene whose opacity threshold drops every Gaussian (reviewer KAN-96)
+    When the trainer measures it after training
+    Then the training still succeeds (exit 0, scene.ply written) and only variants_error names
+    the failed measurement; the variant before it is kept."""
+    variants = [
+        SceneVariant(name="sh1", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=1),
+        SceneVariant(name="op0.9999", min_opacity=0.9999, max_gaussians=1_500_000, sh_degree=1),
+    ]
+
+    code, result, out = train(tmp_path, scene, eval_variants=variants)
+
+    assert code == TrainExit.OK and result.ok, result.error
+    assert (out / "scene.ply").is_file()
+    assert [v.name for v in result.variants] == ["sh1"]
+    assert result.variants_error is not None and "no visible Gaussians" in result.variants_error
+
+
+def test_out_of_memory_while_measuring_does_not_repeat_the_training(
+    tmp_path: Path, scene: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given a trainer whose phone-scene measurement runs out of GPU memory
+    When it finishes training (in-process, same code as the container)
+    Then it exits 0 with ok=True and variants_error "out of memory": the stage does not take
+    it for an OOM of the training and does not retrain with the smaller values."""
+    import torch
+
+    from dronescan.recon import train as trainer
+
+    def oom(*_args: object) -> None:
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB")
+
+    monkeypatch.setattr(trainer, "evaluate_variants", oom)
+    variants = [SceneVariant(name="sh1", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=1)]
+    job = TrainJob(
+        profile="low_vram_6gb",
+        vram_limit_gb=5.0,
+        iterations=100,
+        max_gaussians=800,
+        max_image_edge_px=320,
+        sh_degree=1,
+        holdout_every=4,
+        eval_variants=variants,
+    )
+    (tmp_path / "job.json").write_text(job.to_json())
+    out = tmp_path / "out"
+
+    code = trainer.main(
+        ["--scene", str(scene), "--raw", str(scene / "raw")]
+        + ["--job", str(tmp_path / "job.json"), "--out", str(out)]
+    )
+
+    result = TrainResult.model_validate_json((out / "metrics.json").read_text())
+    assert code == TrainExit.OK and result.ok
+    assert result.variants == [] and result.variants_error == "out of memory"

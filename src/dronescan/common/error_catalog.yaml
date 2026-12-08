@@ -291,6 +291,15 @@ codes:
     hints:
       - "Abhilfe: Raum-Id und Stufe stehen im Bericht (report.md, mit den Hinweisen der Stufe); den Clip-Pfad in der Raumliste prüfen."
       - "Abhilfe: den Raum mit `make bench ROOMS=<id> KEEP=1` erneut messen und das Log der Stufe im Scan unter workspace/bench/<lauf>/rooms/<id>/ lesen."
+  - id: bench.invalid_variants
+    exit_code: 1
+    scope: bench
+    cause: >-
+      Die Handy-Varianten für `make bench VARIANTS=…` (KAN-96) sind ungültig: unbekannter Teil,
+      Wert außerhalb des erlaubten Bereichs oder eine Variante doppelt.
+    hints:
+      - "Abhilfe: Varianten mit Komma trennen, Teile mit Bindestrich, z. B. `VARIANTS=sh1,sh3-bits6,op0.002-sh2,cap1000000-sh1`."
+      - "Abhilfe: erlaubt sind sh0–sh3, bits1–bits8, op<Opazität 0–1, als Dezimalzahl>, cap<Anzahl> und raw, rawpos, rawcol, rawsh, rawalpha, rawscale, rawrot."
   - id: capture.scan_invalid
     exit_code: 10
     scope: capture
