@@ -50,7 +50,7 @@ function buildInfo(): { sourceUrl: string; version: string; commit: string | nul
     if (head.status === 0 && COMMIT.test(head.stdout.trim())) commit = head.stdout.trim();
   }
   return {
-    sourceUrl: process.env["SOURCE_URL"] ?? "https://github.com/RaoulusHPC/drone-scan",
+    sourceUrl: process.env["SOURCE_URL"] || "https://github.com/RaoulusHPC/drone-scan",
     version: pkg.version,
     commit,
   };

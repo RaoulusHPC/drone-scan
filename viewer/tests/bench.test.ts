@@ -63,6 +63,14 @@ describe("summarize", () => {
     expect(s.min).toBeCloseTo(20, 0);
     expect(s.p95Ms).toBeCloseTo(50, 6);
     expect(s.frames).toBe(times.length - 1);
+    expect(s.hitchShare).toBe(0);
+  });
+
+  it("reports the share of hitches (KAN-95)", () => {
+    /** Given 33 ms frames with a 200 ms hitch every tenth frame, When summarized, Then the hitch share is 10 %. */
+    const times = [0];
+    for (let i = 1; i <= 100; i++) times.push((times.at(-1) as number) + (i % 10 === 0 ? 200 : 33));
+    expect(summarize(times).hitchShare).toBeCloseTo(0.1, 9);
   });
 
   it("never reports a minimum above the mean at very low frame rates", () => {
@@ -96,18 +104,18 @@ describe("BenchRun", () => {
 
   it("writes a German numbers-only report", () => {
     const text = benchReport(
-      { fps: 31.25, min: 24.4, p95Ms: 41.2, frames: 625 },
+      { fps: 31.25, min: 24.4, p95Ms: 41.2, frames: 625, hitchShare: 0.012 },
       { splats: 538_000, budget: 350_000, render: "auto", ratio: [1.2, 2], levels: [0, 6], version: "Version 0.1.0" },
     );
-    expect(text).toContain("fps 31,3 · min 24 · p95 41 ms");
+    expect(text).toContain("fps 31,3 · min 24 · p95 41 ms · Hänger 1,2 %");
     expect(text).toContain("Splats 538.000 · Budget 350.000 · Pixel-Ratio 1,20–2,00 · Stufe 0–6");
     const full = benchReport(
-      { fps: 50, min: 37, p95Ms: 22, frames: 1000 },
+      { fps: 50, min: 37, p95Ms: 22, frames: 1000, hitchShare: 0 },
       { splats: 538_000, budget: null, render: "auto", ratio: [2, 2], levels: [0, 0], version: "Version 0.1.0" },
     );
     expect(full).toContain("Budget alle · Pixel-Ratio 2,00 · Stufe 0\n");
     const splatBound = benchReport(
-      { fps: 32, min: 26, p95Ms: 40, frames: 640 },
+      { fps: 32, min: 26, p95Ms: 40, frames: 640, hitchShare: 0 },
       { splats: 1_500_000, fileBytes: 23.4 * 1024 * 1024, budget: 600_000, render: "auto", ratio: [2, 2], levels: [0, 2], noEffect: ["Pixel-Ratio"], version: "Version 0.1.0" },
     );
     expect(splatBound).toContain("Splats 1.500.000 (23,4 MB) · Budget 600.000 · Pixel-Ratio 2,00 · Stufe 0–2 · ohne Wirkung: Pixel-Ratio");

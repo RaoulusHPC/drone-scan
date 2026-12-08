@@ -30,6 +30,14 @@ export function safeSourceUrl(url: string): string {
   }
 }
 
+/** Content hash of the running bundle (Vite names it assets/main-<hash>.js), so a report shows
+ *  which build ran even without a commit (KAN-95: was an old version cached?); null in dev. */
+export function bundleId(moduleUrl: string): string | null {
+  // Vite's hash: 8 characters of [A-Za-z0-9_-], e.g. main-Bu_OhD-f.js
+  const match = /-([A-Za-z0-9_-]{8})\.js(?:\?.*)?$/.exec(moduleUrl);
+  return match ? (match[1] as string) : null;
+}
+
 export function aboutView(info: BuildInfo): AboutView {
   const commit = info.commit ? `, Commit ${info.commit.slice(0, 12)}` : "";
   return {

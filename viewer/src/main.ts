@@ -5,7 +5,7 @@
 import "./style.css";
 import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 import * as THREE from "three";
-import { aboutView } from "./about";
+import { aboutView, bundleId } from "./about";
 import { AdaptiveQuality, optionsForTarget } from "./adaptive";
 import { BenchRun, benchReport } from "./bench";
 import { registerServiceWorker } from "./pwa";
@@ -170,6 +170,8 @@ function start(): void {
   // (KAN-95) starts with full quality once the scene is shown
   const settings = renderSettings(params, { touch: isTouch, devicePixelRatio: window.devicePixelRatio });
   const maxRatio = settings.pixelRatio[1];
+  const bundle = bundleId(import.meta.url);
+  const buildText = `${aboutView(__BUILD_INFO__).versionText}${bundle ? ` · Build ${bundle}` : ""}`;
   const renderText =
     params.renderUnknown === null ? params.render : `${params.render} (unbekannter Wert „${params.renderUnknown}“)`;
   let adaptive: AdaptiveQuality | null = null;
@@ -272,7 +274,7 @@ function start(): void {
               ...(adaptive.bottleneck.budget ? [] : ["Budget"]),
             ]
           : [],
-        version: aboutView(__BUILD_INFO__).versionText,
+        version: buildText,
       });
       ui.bench.textContent = report;
       ui.bench.dataset["state"] = "done";
