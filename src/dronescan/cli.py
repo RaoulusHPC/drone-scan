@@ -154,19 +154,20 @@ def _format_bytes(count: int) -> str:
 
 
 @contextlib.contextmanager
-def _no_server(workspace: Path) -> Iterator[None]:
-    """Hold the server lock of ``workspace`` while cleaning, so no server runs a job meanwhile
-    (a server started meanwhile refuses to start); exit 1 if a server holds it."""
+def _no_server(workspace: Path, code: str = "cli.cleanup_server_running") -> Iterator[None]:
+    """Hold the server lock of ``workspace`` while cleaning or deleting, so no server runs a job
+    meanwhile (a server started meanwhile refuses to start); exit 1 with ``code`` if a server
+    holds it."""
     from dronescan.server.queue import SERVER_LOCK  # the server modules only when needed
 
     with (workspace / SERVER_LOCK).open("ab") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            typer.echo(catalog.cause("cli.cleanup_server_running"), err=True)
-            for hint in catalog.hints("cli.cleanup_server_running"):
+            typer.echo(catalog.cause(code), err=True)
+            for hint in catalog.hints(code):
                 typer.echo(hint, err=True)
-            _echo_code("cli.cleanup_server_running")
+            _echo_code(code)
             raise typer.Exit(code=int(ExitCode.ERROR)) from None
         yield
 
@@ -214,6 +215,81 @@ def scan_clean(
         )
     label = "Speicherbedarf" if dry_run else "Speicherbedarf jetzt"
     typer.echo(f"{label}: {_format_bytes(result.size_bytes)}")
+
+
+@scan_app.command("delete")
+def scan_delete(
+    scan: Annotated[str, typer.Argument(help="Scan-ID (Ordnername im Workspace).")],
+    workspace: WorkspaceOption = Path("workspace"),
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Ohne Rückfrage löschen (für Skripte).")
+    ] = False,
+) -> None:
+    """Scan endgültig löschen: Videos, Einzelbilder, Modelle, Zwischenstände und Job-Historie.
+
+    Das lässt sich nicht rückgängig machen. Ohne --yes wird zur Bestätigung der Scan-Name
+    abgefragt. Das Löschprotokoll (deletions.jsonl im Workspace) enthält keine Namen.
+    """
+    from dronescan.capture.scan import display_name, load_info, load_scan
+    from dronescan.server.deletion import DeletionLogError, TakenOut, finish_deletion, take_out
+    from dronescan.server.store import DB_NAME, JobStore
+
+    try:
+        scan_dir = resolve_scan_dir(workspace, scan)
+        name = display_name(load_scan(scan_dir), load_info(scan_dir))
+    except ScanError as exc:
+        typer.echo(str(exc), err=True)
+        _echo_code("capture.scan_invalid")
+        raise typer.Exit(code=int(ExitCode.INPUT_MISSING)) from exc
+    # only a scan directly in the workspace: its server lock and job history are checked there
+    if scan_dir.absolute().parent.resolve() != workspace.resolve() or scan_dir.name in ("", ".."):
+        typer.echo(catalog.cause("cli.delete_outside_workspace"), err=True)
+        typer.echo(catalog.hint("cli.delete_outside_workspace"), err=True)
+        _echo_code("cli.delete_outside_workspace")
+        raise typer.Exit(code=int(ExitCode.INPUT_MISSING))
+    if not yes:
+        typer.echo(
+            f"„{name}“ wird mit allen Videos, Einzelbildern, Modellen (auch der Begehung), "
+            "Zwischenständen und der Job-Historie endgültig gelöscht."
+        )
+        typed = typer.prompt("Zur Bestätigung den Scan-Namen eingeben", default="")
+        if typed.strip() != name.strip():  # same rule as the PWA (deleteConfirmed)
+            typer.echo(catalog.cause("cli.delete_not_confirmed"), err=True)
+            typer.echo(catalog.hint("cli.delete_not_confirmed"), err=True)
+            _echo_code("cli.delete_not_confirmed")
+            raise typer.Exit(code=int(ExitCode.ERROR))
+    failure: str | None = None
+    try:
+        with _no_server(workspace, "cli.delete_server_running"):
+            # history first (as the server does), also queued jobs: nothing runs for it later
+            db = workspace / DB_NAME
+            jobs = JobStore(db).delete_jobs(scan_dir.name) if db.exists() else 0
+            trash = take_out(workspace, scan_dir.name)
+            taken = TakenOut(trash=trash, jobs_removed=jobs)
+            try:
+                record = finish_deletion(workspace, taken, "cli")
+            except DeletionLogError as exc:
+                record, failure = exc.record, "server.deletion_log_failed"
+    except ScanError as exc:  # deleted meanwhile (or unreadable)
+        typer.echo(str(exc), err=True)
+        _echo_code("capture.scan_invalid")
+        raise typer.Exit(code=int(ExitCode.INPUT_MISSING)) from exc
+    except OSError as exc:
+        typer.echo(catalog.cause("server.scan_delete_failed"), err=True)
+        typer.echo(catalog.hint("server.scan_delete_failed"), err=True)
+        _echo_code("server.scan_delete_failed")
+        raise typer.Exit(code=int(ExitCode.ERROR)) from exc
+    typer.echo(
+        f"Gelöscht: {record.files} Dateien ({_format_bytes(record.bytes)}), "
+        f"{record.jobs_removed} Jobs. Löschprotokoll: {record.deletion_id}"
+    )
+    if failure is None and not record.complete:
+        failure = "server.scan_delete_incomplete"
+    if failure is not None:
+        typer.echo(catalog.cause(failure), err=True)
+        typer.echo(catalog.hint(failure), err=True)
+        _echo_code(failure)
+        raise typer.Exit(code=int(ExitCode.ERROR))
 
 
 @flight_app.command("add")

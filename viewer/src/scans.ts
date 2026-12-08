@@ -15,8 +15,13 @@ import {
   NAME_MAX,
   NOTES_MAX,
   type ScanSummary,
+  DELETE_BUSY_HINT,
+  type DeletionRecord,
   canClean,
+  canDelete,
   canRemoveFlight,
+  deleteConfirmed,
+  deletedText,
   cleanedText,
   cleanupPlanText,
   flightLabel,
@@ -57,6 +62,9 @@ const ui = {
   errorHints: el<HTMLUListElement>("scans-error-hints"),
   dialog: el<HTMLDialogElement>("delete-dialog"),
   dialogText: el<HTMLParagraphElement>("delete-text"),
+  dialogName: el<HTMLInputElement>("delete-name"),
+  dialogConfirm: el<HTMLButtonElement>("delete-confirm"),
+  notice: el<HTMLParagraphElement>("scans-notice"),
   flightDialog: el<HTMLDialogElement>("flight-dialog"),
   flightText: el<HTMLParagraphElement>("flight-text"),
   cleanupDialog: el<HTMLDialogElement>("cleanup-dialog"),
@@ -85,6 +93,7 @@ function showError(err: unknown): void {
 
 function clearError(): void {
   ui.error.hidden = true;
+  ui.notice.hidden = true;
 }
 
 async function request(url: string, init?: RequestInit): Promise<Response> {
@@ -142,6 +151,8 @@ function card(scan: ScanSummary): HTMLLIElement {
   }
   actions.append(node("a", { className: "button", href: uploadHref(scan.id), textContent: "Video hochladen" }));
   const remove = node("button", { type: "button", className: "button danger delete-button", textContent: "Löschen" });
+  remove.disabled = !canDelete(scan.status);
+  remove.title = remove.disabled ? DELETE_BUSY_HINT : "";
   remove.addEventListener("click", () => confirmDelete(scan));
   actions.append(remove);
 
@@ -335,22 +346,42 @@ async function saveScan(id: string, changes: { name?: string; notes?: string }):
 
 function confirmDelete(scan: ScanSummary): void {
   ui.dialogText.textContent = `„${scan.name}“ (${flightsText(scan.flights)}, ${formatSize(scan.size_bytes)}) wird gelöscht.`;
+  ui.dialogName.value = "";
+  ui.dialogConfirm.disabled = true;
+  ui.dialogName.oninput = () => {
+    ui.dialogConfirm.disabled = !deleteConfirmed(ui.dialogName.value, scan.name);
+  };
   ui.dialog.returnValue = "";
   ui.dialog.onclose = () => {
-    if (ui.dialog.returnValue === "delete") void deleteScan(scan.id);
+    // checked again: Enter in the name field submits the form with the first button's value
+    if (ui.dialog.returnValue === "delete" && deleteConfirmed(ui.dialogName.value, scan.name)) {
+      void deleteScan(scan);
+    }
   };
   ui.dialog.showModal();
 }
 
-async function deleteScan(id: string): Promise<void> {
+async function deleteScan(scan: ScanSummary): Promise<void> {
   clearError();
   try {
-    await request(scanUrl(id), { method: "DELETE" });
-    scans = scans.filter((scan) => scan.id !== id);
-    render();
+    const record = (await (await request(scanUrl(scan.id), { method: "DELETE" })).json()) as DeletionRecord;
+    ui.notice.textContent = deletedText(scan.name, record);
+    ui.notice.hidden = false;
+    drop(scan.id);
   } catch (err) {
+    // the scan is out of the workspace already; the next server start removes any rest
+    if (err instanceof UploadError && DELETED_ANYWAY.has(err.code ?? "")) drop(scan.id);
     showError(err);
   }
+}
+
+/** Failures after which the scan is out of the workspace anyway (KAN-63). */
+const DELETED_ANYWAY = new Set(["server.scan_delete_incomplete", "server.deletion_log_failed"]);
+
+function drop(id: string): void {
+  scans = scans.filter((entry) => entry.id !== id);
+  cleaned.delete(id);
+  render();
 }
 
 function render(): void {

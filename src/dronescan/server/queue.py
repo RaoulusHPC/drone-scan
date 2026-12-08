@@ -42,17 +42,18 @@ from typing import IO, Literal
 
 import structlog
 
-from dronescan.capture.scan import SCAN_FILE, ScanError, scan_lock
+from dronescan.capture.scan import SCAN_FILE, ScanError
 from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, ServerSettings, Settings, load_settings
 from dronescan.common.gpu import gpu_name
 from dronescan.common.progress import progress_file, read_progress, started_marker
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
 from dronescan.server.cleanup import CleanupArea, finish_cleanup, move_intermediates
+from dronescan.server.deletion import TakenOut, take_out
 from dronescan.server.eta import StageTracker, estimate_stages
 from dronescan.server.procs import process_start_ticks, stop_stage_group
 from dronescan.server.published import publish
-from dronescan.server.scans import move_to_trash, remove_flight
+from dronescan.server.scans import remove_flight
 from dronescan.server.store import Job, JobEvent, JobStatus, JobStore, StageStatus, new_job_id
 from dronescan.server.uploads import PartialUpload, add_pending, pending_uploads
 
@@ -217,22 +218,21 @@ class JobQueue:
         )
         return job
 
-    def delete_scan(self, scan_id: str) -> Path:
-        """Take ``scan_id`` out of the workspace and drop its job history (KAN-55).
+    def delete_scan(self, scan_id: str) -> TakenOut:
+        """Take ``scan_id`` out of the workspace and drop its job history (KAN-55, KAN-63).
 
-        The directory is renamed under the lock (no job can be submitted for it afterwards) and
-        returned; the caller removes it. Refused while a job of the scan waits or runs.
+        The directory is renamed under the lock (no job can be submitted for it afterwards);
+        the caller erases it with `finish_deletion`, without a lock. Refused while a job of the
+        scan waits or runs.
         """
         with self._lock:
             self._wait_for_imports(scan_id)
             if self.active_job(scan_id) is not None:
                 raise JobStateError("server.job_conflict")
-            # The scan lock waits for a running flight import (upload) and edits of info.yaml.
-            with scan_lock(self.workspace / scan_id):
-                trash = move_to_trash(self.workspace, scan_id)
-            self.store.delete_jobs(scan_id)
-        log.info("scan_deleted")  # no id: ids are slugs of names
-        return trash
+            # history first: after the rename a crash would leave rows nobody can map any more
+            jobs = self.store.delete_jobs(scan_id)
+            trash = take_out(self.workspace, scan_id)
+        return TakenOut(trash=trash, jobs_removed=jobs)
 
     def remove_flight(self, scan_id: str, flight_id: str) -> list[Path]:
         """Remove one flight from ``scan_id`` (KAN-83); returns the renamed leftovers to delete.

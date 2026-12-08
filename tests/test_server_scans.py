@@ -2,7 +2,8 @@
 """Scan overview and management over the API (KAN-55, US-040).
 
 AC 1: list with name, date, status and disk usage; rename and notes.
-AC 2: delete (US-048 adds the deletion log) – the confirmation is asked by the UI.
+AC 2: delete (deletion log and completeness: tests/test_scan_delete.py, KAN-63) – the
+confirmation is asked by the UI.
 """
 
 from __future__ import annotations
@@ -281,7 +282,7 @@ def test_delete_removes_the_directory_and_the_job_history(
 
     response = client.delete(f"/api/scans/{scan_id}")
 
-    assert response.status_code == 204
+    assert response.status_code == 200
     assert not (workspace / scan_id).exists()
     assert list(workspace.glob(f"{TRASH_PREFIX}*")) == []
     assert list(scans_by_id(client)) == [other]
@@ -309,7 +310,7 @@ def test_delete_is_refused_while_a_job_waits_or_runs(client: TestClient, workspa
     assert (workspace / scan_id / SCAN_FILE).is_file()
     client.post(f"/api/jobs/{job['id']}/cancel")
     assert wait_for(client, job["id"])["status"] == "cancelled"
-    assert client.delete(f"/api/scans/{scan_id}").status_code == 204
+    assert client.delete(f"/api/scans/{scan_id}").status_code == 200
 
 
 def test_no_job_can_be_submitted_for_a_deleted_scan(workspace: Path) -> None:
@@ -375,7 +376,7 @@ def test_delete_waits_for_a_running_import_and_later_imports_fail(
         assert (scan / SCAN_FILE).is_file()  # still waiting for the import
     deleter.join(timeout=10)
 
-    assert answers == [204]
+    assert answers == [200]
     assert not scan.exists()
     video = tmp_path / "flug.mp4"
     video.write_bytes(b"x")
@@ -391,7 +392,7 @@ def test_second_delete_of_the_same_scan_is_404(client: TestClient, workspace: Pa
     When it is deleted again
     Then the answer is 404 server.scan_not_found, not a server error."""
     scan_id = new_scan(client, workspace)
-    assert client.delete(f"/api/scans/{scan_id}").status_code == 204
+    assert client.delete(f"/api/scans/{scan_id}").status_code == 200
 
     response = client.delete(f"/api/scans/{scan_id}")
 
@@ -412,22 +413,4 @@ def test_scan_with_unreadable_info_stays_listed_and_repairable(
     response = client.patch(f"/api/scans/{scan_id}", json={"notes": "x"})
     assert response.status_code == 422
     assert response.json()["code"] == "capture.scan_invalid"
-    assert client.delete(f"/api/scans/{scan_id}").status_code == 204
-
-
-def test_deleting_a_symlinked_scan_removes_only_the_link(
-    client: TestClient, workspace: Path, tmp_path: Path
-) -> None:
-    """Given a scan directory that is a symlink to a folder outside the workspace
-    When the scan is deleted
-    Then the link is gone, no trash stays behind and the target is untouched."""
-    scan_id = new_scan(client, workspace)
-    outside = tmp_path / "elsewhere"
-    (workspace / scan_id).rename(outside)
-    (workspace / scan_id).symlink_to(outside, target_is_directory=True)
-
-    assert client.delete(f"/api/scans/{scan_id}").status_code == 204
-
-    assert not (workspace / scan_id).is_symlink()
-    assert list(workspace.glob(f"{TRASH_PREFIX}*")) == []
-    assert (outside / SCAN_FILE).is_file()
+    assert client.delete(f"/api/scans/{scan_id}").status_code == 200

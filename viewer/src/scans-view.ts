@@ -174,3 +174,32 @@ export const CLEANUP_CONSEQUENCE =
 export function cleanedText(result: CleanupResult): string {
   return `${formatSize(result.freed_bytes)} freigegeben, der Scan belegt jetzt ${formatSize(result.size_bytes)}.`;
 }
+
+// --- complete deletion (KAN-63, US-048) --------------------------------------------------
+
+/** Answer of DELETE /api/scans/{id}: the entry of the deletion log (no names or paths). */
+export interface DeletionRecord {
+  deletion_id: string;
+  deleted_at: string;
+  source: "api" | "cli" | "purge";
+  files: number;
+  bytes: number;
+  jobs_removed: number;
+  complete: boolean;
+}
+
+/** Same rule as flights: the server refuses (409) while a job waits or runs. */
+export const canDelete = canRemoveFlight;
+
+export const DELETE_BUSY_HINT = "Während der Verarbeitung nicht möglich. Abhilfe: Verarbeitung abwarten oder abbrechen.";
+
+/** Explicit confirmation: the typed name must equal the scan name (spaces around ignored). */
+export function deleteConfirmed(typed: string, name: string): boolean {
+  return typed.trim() === name.trim() && name.trim() !== "";
+}
+
+/** Notice after the deletion; the id lets the user find the entry in deletions.jsonl. */
+export function deletedText(name: string, record: DeletionRecord): string {
+  const files = record.files === 1 ? "1 Datei" : `${record.files} Dateien`;
+  return `„${name}“ wurde endgültig gelöscht (${files}, ${formatSize(record.bytes)}). Löschprotokoll: ${record.deletion_id}`;
+}

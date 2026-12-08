@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -18,10 +19,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+import structlog
 from pydantic import BaseModel, Field
 
 DB_NAME = "jobs.sqlite3"
 _BUSY_TIMEOUT_S = 30.0
+_CHECKPOINT_TRIES = 5
+_CHECKPOINT_WAIT_S = 0.05
+
+log = structlog.get_logger(__name__)
 
 JobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled", "interrupted"]
 FINAL: frozenset[JobStatus] = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
@@ -156,9 +162,15 @@ class JobStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        """One connection per operation; the ``with`` block is one transaction."""
-        with closing(sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_S)) as conn, conn:
-            yield conn
+        """One connection per operation; the ``with`` block is one transaction.
+
+        ``secure_delete``: deleted rows (scan ids are slugs of names) are overwritten on disk
+        instead of staying readable in free pages (KAN-63).
+        """
+        with closing(sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_S)) as conn:
+            conn.execute("PRAGMA secure_delete=ON")
+            with conn:
+                yield conn
 
     def add(self, job: Job, event: JobEvent | None = None) -> Job:
         with self._connect() as conn:
@@ -199,7 +211,24 @@ class JobStore:
                 "DELETE FROM job_events WHERE job_id IN (SELECT id FROM jobs WHERE scan_id = ?)",
                 (scan_id,),
             )
-            return conn.execute("DELETE FROM jobs WHERE scan_id = ?", (scan_id,)).rowcount
+            count = conn.execute("DELETE FROM jobs WHERE scan_id = ?", (scan_id,)).rowcount
+        self._truncate_wal()
+        return count
+
+    def _truncate_wal(self) -> None:
+        """Write the WAL back (deleted rows overwritten) and empty it (KAN-63).
+
+        A concurrent reader (job list, event stream) makes the checkpoint busy; it is retried
+        briefly (short busy timeout: the queue lock is held), then the remaining frames are left
+        to SQLite's own checkpoints.
+        """
+        with closing(sqlite3.connect(self.path, timeout=_CHECKPOINT_WAIT_S)) as conn:
+            for attempt in range(_CHECKPOINT_TRIES):
+                busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                if not busy:
+                    return
+                time.sleep(_CHECKPOINT_WAIT_S * (attempt + 1))
+        log.warning("job_wal_not_truncated")
 
     def save(self, job: Job, event: JobEvent | None = None) -> Job:
         """Store the new state of ``job`` (and its event) atomically."""
