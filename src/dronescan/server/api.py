@@ -28,7 +28,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 import anyio
@@ -242,6 +242,22 @@ _ERRORS: dict[int | str, dict[str, object]] = {
 
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class ViewerFiles(StaticFiles):
+    """The built viewer (KAN-95): pages, service worker and manifest are revalidated on every
+    request, so a phone never runs an old build from the HTTP cache; bundles under assets/ carry a
+    content hash in their name and may be cached for good."""
+
+    def file_response(
+        self, full_path: str | os.PathLike[str], *args: Any, **kwargs: Any
+    ) -> Response:
+        response = super().file_response(full_path, *args, **kwargs)
+        immutable = Path(full_path).parent.name == "assets"
+        response.headers["Cache-Control"] = (
+            "public, max-age=31536000, immutable" if immutable else "no-cache"
+        )
+        return response
 
 
 def _host_name(host_header: str) -> str:
@@ -1082,7 +1098,7 @@ def create_app(
     # --- PWA (KAN-54): after all routes, so /api, /pair and /ca.crt take precedence -------
     viewer_dir = server.viewer_dir or DEFAULT_VIEWER_DIR
     if (viewer_dir / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=viewer_dir, html=True), name="viewer")
+        app.mount("/", ViewerFiles(directory=viewer_dir, html=True), name="viewer")
     else:
         log.warning("viewer_missing", hint="make viewer-build")  # no path: may contain names
 

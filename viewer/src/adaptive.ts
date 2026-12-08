@@ -6,9 +6,10 @@
 // gain, and an axis whose step brought less than gainMin is left alone from then on. It starts with
 // the pixel ratio. Raising undoes the steps in reverse order, with hysteresis. Pure logic.
 //
-// Single long frames (sorting, LoD switches, a stalled software renderer: once 12 s in CI) are not
-// load: per window, the longest frame is left out if it took more than outlierFactor x the median
-// (one only: recurring hitches are load), and lowering needs lowerWindows windows in a row below
+// Single long frames (a LoD switch, a stalled software renderer: once 12 s in CI) are not load:
+// the longest frame of a window is left out if it took more than outlierFactor x the median, but
+// only one every outlierSeconds. Recurring hitches (e.g. Spark sorting about twice a second, PO
+// test 08.12.) are load: hiding one per window made a 21 fps device look like 30 fps. Lowering needs lowerWindows windows in a row below
 // the minimum (or a mean below the target over meanWindows windows). The frame rate is measured
 // only while the camera moves; standing still shows the full pixel ratio (the splat budget stays,
 // switching it costs a frame of its own).
@@ -45,8 +46,10 @@ export interface AdaptiveOptions {
   readonly windowFrames: number;
   /** Frames longer than this multiple of the window's median are outliers, not load ... */
   readonly outlierFactor: number;
-  /** ... at most this many per window (the longest). */
+  /** ... at most this many per window (the longest) ... */
   readonly maxOutliers: number;
+  /** ... and at most one every this many seconds: only rare long frames are outliers. */
+  readonly outlierSeconds: number;
   /** Lower after this many windows in a row below minFps, or when the mean of the last
    *  meanWindows windows is below targetFps. */
   readonly lowerWindows: number;
@@ -91,6 +94,7 @@ export const DEFAULT_ADAPTIVE: AdaptiveOptions = {
   windowFrames: 3,
   outlierFactor: 4,
   maxOutliers: 1,
+  outlierSeconds: 5,
   lowerWindows: 2,
   meanWindows: 4,
   raiseWindows: 6,
@@ -151,6 +155,8 @@ export class AdaptiveQuality {
   /** Last step down and the frame rate measured just before it, until its gain is measured. */
   private pending: { axis: Axis; fps: number; count: number } | null = null;
   private now = 0;
+  /** Time of the last frame left out as an outlier. */
+  private lastOutlier = -Infinity;
   private window: number[] = [];
   private windowTime = 0;
   private results: WindowResult[] = [];
@@ -235,7 +241,10 @@ export class AdaptiveQuality {
     this.window.push(dt);
     this.windowTime += dt;
     if (this.windowTime < o.windowSeconds || this.window.length < o.windowFrames) return;
-    this.results.push(robustWindow(this.window, o.outlierFactor, o.maxOutliers));
+    const allowed = this.now - this.lastOutlier >= o.outlierSeconds ? o.maxOutliers : 0;
+    const result = robustWindow(this.window, o.outlierFactor, allowed);
+    if (result.frames < this.window.length) this.lastOutlier = this.now;
+    this.results.push(result);
     if (this.results.length > Math.max(o.meanWindows, o.raiseWindows)) this.results.shift();
     this.window = [];
     this.windowTime = 0;

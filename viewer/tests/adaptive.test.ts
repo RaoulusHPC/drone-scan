@@ -63,11 +63,18 @@ describe("AdaptiveQuality (KAN-95)", () => {
     expect(q.budget).toBeNull();
   });
 
-  it("keeps full quality at 31 fps with single long frames (no reaction to outliers)", () => {
-    /** Given 31 fps and a 12 s frame plus a 300 ms hitch every 2 s, When the camera moves for 60 s, Then nothing is reduced. */
+  it("keeps full quality at 32 fps with rare long frames (no reaction to outliers)", () => {
+    /** Given 32 fps with a 12 s frame (KAN-97) and later a 300 ms hitch every 8 s, When the camera moves for 90 s, Then nothing is reduced. */
     const q = new AdaptiveQuality(phone(S));
-    run(q, () => 1 / 31, 60, (i) => (i === 200 ? 12 : i % 62 === 30 ? 0.3 : 0));
+    run(q, () => 1 / 32, 90, (i) => (i === 200 ? 12 : i >= 400 && i % 256 === 128 ? 0.3 : 0));
     expect(q.changes).toBe(0);
+  });
+
+  it("counts a hitch every 2 s as load (KAN-95: the 1 s minimum would miss 24 fps)", () => {
+    /** Given 31 fps with a 300 ms hitch every 2 s (about 27 fps, a 1 s window at about 22), pixel bound, When the camera moves for 20 s, Then the quality drops. */
+    const q = new AdaptiveQuality(phone(S));
+    run(q, (a) => (1 / 31) * (a.ratio / 2) ** 2, 20, (i) => (i % 62 === 30 ? 0.3 * (q.ratio / 2) ** 2 : 0));
+    expect(q.level).toBeGreaterThan(0);
   });
 
   it("treats recurring hitches as load, not as outliers", () => {
@@ -75,6 +82,34 @@ describe("AdaptiveQuality (KAN-95)", () => {
     const q = new AdaptiveQuality(phone(S));
     run(q, (a) => 0.004 * a.ratio * a.ratio, 10, (i) => (i % 3 === 2 ? 0.021 * q.ratio * q.ratio : 0));
     expect(q.level).toBeGreaterThan(0);
+  });
+
+  it("counts recurring sort hitches as load and lowers the budget (PO test 08.12.)", () => {
+    /** Given 33 ms frames plus a 200 ms hitch every 0.45 s whose cost grows with the splats (406 k splats, about 21 fps like the Pixel 8 Pro on 08.12.), When BENCH_WARMUP seconds pass, Then the budget is lowered and the measured frame rate including the hitches is >= 30. */
+    const splats = 406_000;
+    const q = new AdaptiveQuality(phone(splats));
+    const share = (): number => (q.budget === null ? 1 : q.budget / splats);
+    let sinceHitch = 0;
+    const frame = (): number => {
+      let dt = 0.012 + 0.002 * q.ratio ** 2 + 0.012 * share();
+      sinceHitch += dt;
+      if (sinceHitch >= 0.45) {
+        dt += 0.19 * share();
+        sinceHitch = 0;
+      }
+      return dt;
+    };
+    expect(1 / (0.012 + 0.008 + 0.012 + 0.19 / 14)).toBeLessThan(23); // about 21 fps at full quality
+    run(q, frame, BENCH_WARMUP);
+    expect(q.budget).not.toBeNull();
+    let frames = 0;
+    let seconds = 0;
+    for (; seconds < 20; frames++) {
+      const dt = frame();
+      q.update(dt, true);
+      seconds += dt;
+    }
+    expect(frames / seconds).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
   });
 
   it("keeps full quality on a display capped at 30 Hz", () => {
