@@ -388,7 +388,7 @@ def evaluate_variants(
         scene = phone_scene(splats, variant.min_opacity, variant.max_gaussians, variant.sh_degree)
         if len(scene) == 0:
             raise SceneError(f"Variante {variant.name}: keine sichtbaren Gaussians.")
-        content = encode(scene)
+        content = encode(scene, variant.sh1_bits, variant.sh_rest_bits)
         quantised = decode(content)
         if variant.raw:  # diagnosis: keep these attributes at full precision
             fields = {name: getattr(quantised, name) for name in RAW_FIELDS.values()}

@@ -27,6 +27,7 @@ from dronescan.common.stage import (
     load_manifest,
     require_uncleaned,
 )
+from dronescan.export.spz import SH1_BITS, SH_REST_BITS
 from dronescan.recon.job import PLY_NAME
 from dronescan.recon.stage import SPLAT_DIR, ReconStage
 
@@ -58,7 +59,13 @@ class CompressStage(Stage):
         return [ply]
 
     def params(self, settings: Settings) -> dict[str, Any]:
-        return settings.compress.model_dump()
+        params = settings.compress.model_dump()
+        # the SH precision joined the key later (KAN-96): at the reference values it stays out,
+        # so existing scenes remain cache hits
+        for name, reference in (("sh1_bits", SH1_BITS), ("sh_rest_bits", SH_REST_BITS)):
+            if params[name] == reference:
+                del params[name]
+        return params
 
     def tool_versions(self) -> dict[str, str]:
         from dronescan.export.spz import VERSION
@@ -103,7 +110,7 @@ class CompressStage(Stage):
             )
         scene = reduce_sh(kept, cfg.sh_degree)
         try:
-            size = write_spz(scene_path, scene)
+            size = write_spz(scene_path, scene, cfg.sh1_bits, cfg.sh_rest_bits)
         except OSError as exc:
             raise StageError(
                 "Ergebnisse konnten nicht geschrieben werden.",

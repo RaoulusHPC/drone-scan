@@ -471,3 +471,43 @@ def test_phone_scene_matches_what_the_stage_writes(tmp_path: Path) -> None:
     scene = phone_scene(read_ply(scan / "recon" / "splat" / "scene.ply"), min_opacity, 300, 2)
     assert len(scene) == 300 and scene.sh_degree == 2
     assert encode(scene) == (scan / "compress" / SCENE_NAME).read_bytes()
+
+
+# ---------- KAN-96: SH precision ----------
+
+
+def test_finer_sh_bits_stay_standard_spz_and_keep_the_detail() -> None:
+    """Given SH coefficients of degree 3
+    When they are encoded with 8 instead of the reference 5/4 bits
+    Then the file is still read by the same decoder (SPZ version 2, only the encoder rounds)
+    and the SH error drops from the 4-bit step (1/16) to the 8-bit step (1/256)."""
+    splats = make_splats(2000, sh_degree=3, seed=5)
+
+    coarse, fine = decode(encode(splats)), decode(encode(splats, 8, 8))
+
+    error = np.abs(fine.sh_rest - splats.sh_rest).max()
+    assert error <= 1 / 256 + 1e-6
+    assert np.abs(coarse.sh_rest - splats.sh_rest)[:, 3:].max() > 1 / 32
+    np.testing.assert_array_equal(fine.means, coarse.means)  # only the SH changed
+
+
+@pytest.mark.parametrize("bits", [(0, 4), (5, 9)])
+def test_sh_bits_outside_1_to_8_are_refused(bits: tuple[int, int]) -> None:
+    with pytest.raises(ValueError, match="SH bits"):
+        encode(make_splats(10), *bits)
+
+
+def test_reference_sh_bits_keep_the_cache_key_and_finer_bits_recompress(scan: Path) -> None:
+    """Given a scene compressed with the profile values (reference SH bits 5/4)
+    When the stage runs again with sh_rest_bits=8
+    Then the cache key of the reference values is the one from before KAN-96 (no new keys),
+    and 8 bits write a new, larger scene that keeps the SH degree-2/3 values."""
+    first = compress(scan)
+    assert "sh_rest_bits" not in first.manifest.params
+    assert set(first.manifest.params) == {"max_gaussians", "min_opacity", "sh_degree"}
+
+    finer = compress(scan, sh_degree=3, sh_rest_bits=8)
+
+    assert not finer.skipped and finer.manifest.params["sh_rest_bits"] == 8
+    reference = compress(scan, force=True, sh_degree=3)
+    assert finer.manifest.metrics["spz_bytes"] > reference.manifest.metrics["spz_bytes"]

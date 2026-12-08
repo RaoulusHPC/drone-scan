@@ -762,7 +762,8 @@ def stage_environment(
 def parse_variants(text: str, profile: str) -> list[SceneVariant]:
     """``sh3,op0.002-sh2,cap1000000-sh1,raw-sh3``: phone scenes; unnamed values come from the
     ``compress`` settings of ``profile``. ``raw`` skips the SPZ quantisation, ``rawpos``,
-    ``rawsh`` ... only that of one attribute (diagnosis). The spec is the variant's name."""
+    ``rawsh`` ... only that of one attribute (diagnosis), ``bits8`` sets the SH precision. The
+    spec is the variant's name."""
     try:
         base = load_settings(profile).compress
     except (ProfileError, ValueError) as exc:
@@ -782,6 +783,9 @@ def parse_variants(text: str, profile: str) -> list[SceneVariant]:
                     )
                 values.setdefault("raw", [])
                 values["raw"] += [attribute] if attribute else list(RAW_FIELDS)
+                continue
+            if token.startswith("bits"):  # SH precision of all degrees, e.g. bits8
+                values["sh1_bits"] = values["sh_rest_bits"] = token[len("bits") :]
                 continue
             prefix = next((p for p in keys if token.startswith(p)), None)
             if prefix is None:

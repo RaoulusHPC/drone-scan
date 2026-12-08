@@ -402,6 +402,19 @@ class CompressSettings(_Section):
         le=3,
         description="Spherical-harmonics degree in the SPZ file (lower = smaller and faster).",
     )
+    sh1_bits: int = Field(
+        default=5,
+        ge=1,
+        le=8,
+        description="Bits per SH coefficient of degree 1 in the SPZ file (reference: 5).",
+    )
+    sh_rest_bits: int = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description="Bits per SH coefficient of degrees 2 and 3 (reference: 4; KAN-96: costs "
+        "~2 dB held-out PSNR at SH degree 3, 8 bits keep the trained detail).",
+    )
 
 
 class SearchSettings(_Section):
