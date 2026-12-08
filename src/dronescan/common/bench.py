@@ -760,8 +760,9 @@ def stage_environment(
 
 
 def parse_variants(text: str, profile: str) -> list[SceneVariant]:
-    """``sh3,op0.002-sh2,cap1000000-sh1``: phone scenes; unnamed values come from the
-    ``compress`` settings of ``profile``. The spec is the variant's name."""
+    """``sh3,op0.002-sh2,cap1000000-sh1,raw-sh3``: phone scenes; unnamed values come from the
+    ``compress`` settings of ``profile``, ``raw`` skips the SPZ quantisation. The spec is the
+    variant's name."""
     try:
         base = load_settings(profile).compress
     except (ProfileError, ValueError) as exc:
@@ -773,6 +774,9 @@ def parse_variants(text: str, profile: str) -> list[SceneVariant]:
             continue
         values: dict[str, Any] = base.model_dump()
         for token in spec.split("-"):
+            if token == "raw":  # without SPZ quantisation
+                values["spz"] = False
+                continue
             prefix = next((p for p in keys if token.startswith(p)), None)
             if prefix is None:
                 raise BenchError(f"Variante {spec}: unbekannter Teil {token}.", "bench.room_failed")

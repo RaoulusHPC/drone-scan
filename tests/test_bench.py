@@ -779,6 +779,7 @@ def test_variants_take_unnamed_values_from_the_profile() -> None:
     assert (op.min_opacity, op.sh_degree) == (0.002, 2)
     assert (cap.max_gaussians, cap.sh_degree) == (1_000_000, 1)
     assert bench.parse_variants("", "low_vram_6gb") == []
+    assert sh3.spz and not bench.parse_variants("raw-sh3", "low_vram_6gb")[0].spz
 
 
 @pytest.mark.parametrize("spec", ["sh4", "xy1", "sh1,sh1", "op-1"])

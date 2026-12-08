@@ -294,7 +294,8 @@ def test_result_is_written_when_the_peak_counters_fail(
 
 
 def test_trainer_measures_phone_scenes_after_spz_quantisation(tmp_path: Path, scene: Path) -> None:
-    """Given three phone scenes: the profile's (SH 1), SH 0, and one capped to 100 Gaussians
+    """Given phone scenes: the profile's (SH 1), SH 0, one capped to 100 Gaussians and one
+    without SPZ quantisation
     When the trainer runs with eval_variants (KAN-96)
     Then each gets held-out PSNR/SSIM of the SPZ-decoded scene: the full one stays close to the
     trained model (8-bit quantisation only), fewer Gaussians cost quality, and the scene and
@@ -303,14 +304,18 @@ def test_trainer_measures_phone_scenes_after_spz_quantisation(tmp_path: Path, sc
         SceneVariant(name="sh1", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=1),
         SceneVariant(name="sh0", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=0),
         SceneVariant(name="cap100-sh1", min_opacity=0.005, max_gaussians=100, sh_degree=1),
+        SceneVariant(
+            name="raw-sh1", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=1, spz=False
+        ),
     ]
 
     code, result, _ = train(tmp_path, scene, eval_variants=variants)
 
     assert code == TrainExit.OK, result.error
     assert result.psnr_db is not None
-    full, sh0, capped = result.variants
-    assert [v.name for v in result.variants] == ["sh1", "sh0", "cap100-sh1"]
+    full, sh0, capped, raw = result.variants
+    assert [v.name for v in result.variants] == ["sh1", "sh0", "cap100-sh1", "raw-sh1"]
+    assert abs(raw.psnr_db - result.psnr_db) < 0.1  # without quantisation: only pruning
     assert 0 < full.gaussians <= result.gaussians and capped.gaussians == 100
     assert abs(full.psnr_db - result.psnr_db) < 1.0
     assert capped.psnr_db < full.psnr_db - 1.0

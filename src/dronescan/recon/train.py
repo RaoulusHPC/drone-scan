@@ -388,7 +388,7 @@ def evaluate_variants(
         if len(scene) == 0:
             raise SceneError(f"Variante {variant.name}: keine sichtbaren Gaussians.")
         content = encode(scene)
-        decoded = from_splats(decode(content), device)
+        decoded = from_splats(decode(content) if variant.spz else scene, device)
         value_psnr, value_ssim = evaluate(decoded, data, indices, scene.sh_degree, packed)
         del decoded
         result.variants.append(

@@ -32,6 +32,7 @@ class SceneVariant(BaseModel):
     min_opacity: float = Field(ge=0, lt=1)
     max_gaussians: PositiveInt
     sh_degree: int = Field(ge=0, le=3)
+    spz: bool = True  # False: skip the 8-bit SPZ quantisation (separates its loss from pruning)
 
 
 class TrainJob(BaseModel):
