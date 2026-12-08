@@ -43,3 +43,22 @@ def test_hashed_assets_are_immutable(client: TestClient) -> None:
     answer = client.get("/assets/main-a5yG6xSF.js")
     assert answer.status_code == 200
     assert answer.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/index.html", "no-cache"),
+        ("/assets/main-a5yG6xSF.js", "public, max-age=31536000, immutable"),
+    ],
+)
+def test_not_modified_answers_keep_the_cache_header(
+    client: TestClient, path: str, expected: str
+) -> None:
+    """Given a phone with a cached copy,
+    When it revalidates (If-None-Match),
+    Then the 304 answer carries the same cache header."""
+    etag = client.get(path).headers["etag"]
+    answer = client.get(path, headers={"If-None-Match": etag})
+    assert answer.status_code == 304
+    assert answer.headers["cache-control"] == expected

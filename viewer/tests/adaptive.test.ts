@@ -66,7 +66,7 @@ describe("AdaptiveQuality (KAN-95)", () => {
   it("keeps full quality at 32 fps with rare long frames (no reaction to outliers)", () => {
     /** Given 32 fps with a 12 s frame (KAN-97) and later a 300 ms hitch every 8 s, When the camera moves for 90 s, Then nothing is reduced. */
     const q = new AdaptiveQuality(phone(S));
-    run(q, () => 1 / 32, 90, (i) => (i === 200 ? 12 : i >= 400 && i % 256 === 128 ? 0.3 : 0));
+    run(q, () => 1 / 32, 90, (i) => (i === 200 ? 12 : i % 256 === 128 ? 0.3 : 0));
     expect(q.changes).toBe(0);
   });
 
@@ -102,6 +102,7 @@ describe("AdaptiveQuality (KAN-95)", () => {
     expect(1 / (0.012 + 0.008 + 0.012 + 0.19 / 14)).toBeLessThan(23); // about 21 fps at full quality
     run(q, frame, BENCH_WARMUP);
     expect(q.budget).not.toBeNull();
+    const settled = q.changes;
     let frames = 0;
     let seconds = 0;
     for (; seconds < 20; frames++) {
@@ -110,6 +111,7 @@ describe("AdaptiveQuality (KAN-95)", () => {
       seconds += dt;
     }
     expect(frames / seconds).toBeGreaterThanOrEqual(DEFAULT_ADAPTIVE.targetFps);
+    expect(q.changes - settled).toBe(0); // settled: no pendulum during the measured flight
   });
 
   it("keeps full quality on a display capped at 30 Hz", () => {

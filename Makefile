@@ -102,7 +102,7 @@ viewer-dev: ## Vite dev server for viewer/ (SCAN=workspace/<id> serves that scan
 viewer-build: ## Static viewer bundle in viewer/dist/ (installs missing packages first)
 	@[ -d viewer/node_modules ] || $(MAKE) viewer-install
 	@# the Node container has no git: the commit comes from the host (report and about panel, KAN-95)
-	SOURCE_COMMIT=$$(git rev-parse HEAD 2>/dev/null) $(PNPM) run build
+	SOURCE_COMMIT=$${SOURCE_COMMIT:-$$(git rev-parse HEAD 2>/dev/null)} $(PNPM) run build
 
 viewer-serve: viewer-build ## LAN server for phone measurements (Q-7): only scans of data/samples/kurz.mp4, never private scans
 	@echo "Achtung: viewer/dist/ und SCAN=$(SCAN) sind jetzt im ganzen LAN erreichbar (Port 4173)." \

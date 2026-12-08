@@ -253,7 +253,8 @@ class ViewerFiles(StaticFiles):
         self, full_path: str | os.PathLike[str], *args: Any, **kwargs: Any
     ) -> Response:
         response = super().file_response(full_path, *args, **kwargs)
-        immutable = Path(full_path).parent.name == "assets"
+        relative = Path(full_path).relative_to(Path(str(self.directory)).resolve())
+        immutable = relative.parts[:1] == ("assets",)
         response.headers["Cache-Control"] = (
             "public, max-age=31536000, immutable" if immutable else "no-cache"
         )
