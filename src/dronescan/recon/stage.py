@@ -144,6 +144,13 @@ class ReconStage(Stage):
                 exclude={"timeout_s", "eval_at", "eval_variants", "progress_every"}
             ),
             "vram_limit_gb": settings.vram_limit_gb,
+            # another trainer image (bench of a branch, KAN-96) must not reuse a normal result;
+            # the default stays out of the key, so existing results remain cache hits
+            **(
+                {"worker_image": settings.worker_image}
+                if settings.worker_image != WORKER_IMAGE
+                else {}
+            ),
         }
 
     def tool_versions(self) -> dict[str, str]:
@@ -152,14 +159,14 @@ class ReconStage(Stage):
 
     def run(self, ctx: StageContext) -> None:
         cfg = ctx.settings.splat
-        for image in (WORKER_IMAGE, COLMAP_IMAGE):  # before old results are removed
+        for image in (ctx.settings.worker_image, COLMAP_IMAGE):  # before old results are removed
             if docker_image_id(image) == "missing":
                 raise StageError(
                     f"Das Docker-Image '{image}' fehlt oder Docker ist nicht erreichbar.",
                     UNAVAILABLE_HINTS,
                     code="recon.image_unavailable",
                 )
-        ctx.metrics["worker_image_id"] = docker_image_id(WORKER_IMAGE)
+        ctx.metrics["worker_image_id"] = docker_image_id(ctx.settings.worker_image)
         work, splat = ctx.out_dir / WORK_DIR, ctx.out_dir / SPLAT_DIR
         try:
             for old in (work, splat):
@@ -246,6 +253,7 @@ class ReconStage(Stage):
         worker = Worker(
             mounts=[Mount(work, "/recon"), Mount(progress.parent, _PROGRESS_MOUNT)],
             gpu_device=ctx.settings.gpu_device,
+            image=ctx.settings.worker_image,
         )
         job = TrainJob(
             profile=ctx.settings.profile,
@@ -300,7 +308,7 @@ class ReconStage(Stage):
         self, ctx: StageContext, worker: Worker, work: Path, job: TrainJob, attempt: int
     ) -> _Attempt:
         job_file = work / f"{attempt}-{JOB_NAME}"
-        job_file.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+        job_file.write_text(job.to_json(), encoding="utf-8")
         out = f"/recon/attempt-{attempt}"
         code = worker.run(
             _TRAIN_MODULE,

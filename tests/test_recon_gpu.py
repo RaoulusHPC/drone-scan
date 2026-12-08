@@ -9,6 +9,7 @@ a real recording.
 from __future__ import annotations
 
 import importlib.util
+import json
 import signal
 import subprocess
 import sys
@@ -27,6 +28,7 @@ pytestmark = [
     ),
 ]
 GIB_MIB = 1024
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(scope="module")
@@ -95,6 +97,9 @@ def test_trainer_learns_a_synthetic_scene_within_the_limit(tmp_path: Path, scene
     vertices, names = read_ply_header(out / "scene.ply")
     assert vertices == result.gaussians > 0
     assert names.count("f_rest_0") == 1 and "f_rest_8" in names  # SH degree 1: 3 x 3 rest
+    # a normal run writes only fields the host of the shared image knows (KAN-96)
+    contract = json.loads((ROOT / "tests" / "golden" / "train_contract_0.1.0.json").read_text())
+    assert set(json.loads((out / "metrics.json").read_text())) <= set(contract["TrainResult"])
     assert result.peak_reserved_mib is not None and result.peak_reserved_mib < 5.0 * GIB_MIB
 
 

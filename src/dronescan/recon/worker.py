@@ -23,6 +23,7 @@ from typing import Self
 
 import structlog
 
+from dronescan.common.config import DEFAULT_WORKER_IMAGE
 from dronescan.sfm.colmap import (
     GPU_RUNTIME_MESSAGE,
     WATCHDOG,
@@ -30,7 +31,7 @@ from dronescan.sfm.colmap import (
     is_gpu_runtime_failure,
 )
 
-WORKER_IMAGE = "drone-scan/worker:0.1.0"  # same tag as in compose.yaml (checked by a test)
+WORKER_IMAGE = DEFAULT_WORKER_IMAGE
 _SAMPLE_INTERVAL_S = 0.5
 _TOOL_TIMEOUT_S = 10
 DOCKER_FAILED = 125  # `docker run` itself failed, the trainer never started
@@ -126,9 +127,10 @@ class ContainerVramSampler:
 class Worker:
     """Runs Python modules of drone-scan in the worker image with fixed mounts."""
 
-    def __init__(self, mounts: list[Mount], gpu_device: int) -> None:
+    def __init__(self, mounts: list[Mount], gpu_device: int, image: str = WORKER_IMAGE) -> None:
         self._mounts = mounts
         self._gpu_device = gpu_device
+        self._image = image
         self.peak_vram_mib: float | None = None  # over all runs, also failed ones
         self.last_peak_vram_mib: float | None = None  # of the last run
 
@@ -136,9 +138,9 @@ class Worker:
         """Run ``python -m module args``; returns its exit code (output goes to ``log_file``)."""
         if shutil.which("docker") is None:
             raise WorkerUnavailableError("Docker ist nicht installiert.")
-        if docker_image_id(WORKER_IMAGE) == "missing":
+        if docker_image_id(self._image) == "missing":
             raise WorkerUnavailableError(
-                f"Das Docker-Image '{WORKER_IMAGE}' fehlt oder Docker ist nicht erreichbar."
+                f"Das Docker-Image '{self._image}' fehlt oder Docker ist nicht erreichbar."
             )
         container = f"dronescan-worker-{uuid.uuid4().hex[:12]}"
         arguments = [
@@ -149,7 +151,7 @@ class Worker:
         ]  # fmt: skip
         for mount in self._mounts:
             arguments += ["--mount", mount.argument()]
-        arguments += [WORKER_IMAGE, "sh", "-c", WATCHDOG, "sh", "python", "-m", module, *args]
+        arguments += [self._image, "sh", "-c", WATCHDOG, "sh", "python", "-m", module, *args]
 
         log_file.parent.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()

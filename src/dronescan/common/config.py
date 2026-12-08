@@ -587,6 +587,9 @@ class _EnvWithoutProfile(EnvSettingsSource):
         return data
 
 
+DEFAULT_WORKER_IMAGE = "drone-scan/worker:0.1.0"  # same tag as in compose.yaml (checked by a test)
+
+
 class Settings(BaseSettings):
     """Effective configuration of one pipeline run."""
 
@@ -613,6 +616,12 @@ class Settings(BaseSettings):
         description="nvidia-smi index of the GPU for containers started by stages and of the "
         "GPU lock taken by GPU stages (KAN-92); same variable (DRONESCAN_GPU_DEVICE) as "
         "compose.yaml.",
+    )
+    worker_image: str = Field(
+        default=DEFAULT_WORKER_IMAGE,
+        min_length=1,
+        description="Docker image of the trainer (stage recon). Only `make bench WORKER_IMAGE=` "
+        "sets another tag, so a branch build never replaces the shared one (KAN-96).",
     )
     gpu: GpuSettings
     ingest: IngestSettings

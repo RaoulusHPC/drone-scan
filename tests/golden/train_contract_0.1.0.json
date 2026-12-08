@@ -1,0 +1,41 @@
+{
+  "note": "Fields of TrainJob/TrainResult known to the worker image and host of tag drone-scan/worker:0.1.0 (main before KAN-96). Both sides use extra=forbid: a normal run must not write other keys (KAN-96).",
+  "TrainJob": [
+    "eval_at",
+    "holdout_every",
+    "iterations",
+    "log_every",
+    "max_gaussians",
+    "max_image_edge_px",
+    "packed",
+    "profile",
+    "progress_every",
+    "seed",
+    "sh_degree",
+    "vram_limit_gb"
+  ],
+  "TrainResult": [
+    "capability",
+    "curve",
+    "device",
+    "error",
+    "gaussians",
+    "image_edge_px",
+    "images_holdout",
+    "images_train",
+    "init_points",
+    "init_points_used",
+    "iterations",
+    "max_gaussians",
+    "ok",
+    "packed",
+    "peak_allocated_mib",
+    "peak_reserved_mib",
+    "psnr_db",
+    "seconds_per_iteration",
+    "ssim",
+    "train_psnr_db",
+    "train_seconds",
+    "vram_limit_gb"
+  ]
+}

@@ -579,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
         failure = TrainResult(
             ok=False, vram_limit_gb=0.0, error=f"{JOB_MISMATCH} ({type(exc).__name__})"
         )
-        (out / RESULT_NAME).write_text(failure.model_dump_json(indent=2), encoding="utf-8")
+        (out / RESULT_NAME).write_text(failure.to_json(indent=2), encoding="utf-8")
         return TrainExit.ERROR
     result = TrainResult(
         ok=False,
@@ -600,8 +600,8 @@ def main(argv: list[str] | None = None) -> int:
         result.error = f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
         code = TrainExit.OOM if is_oom(exc) else TrainExit.ERROR
     _peaks(result)
-    (out / RESULT_NAME).write_text(result.model_dump_json(indent=2), encoding="utf-8")
-    print(result.model_dump_json(exclude={"curve"}), flush=True)
+    (out / RESULT_NAME).write_text(result.to_json(indent=2), encoding="utf-8")
+    print(result.to_json(exclude={"curve", "variants"}), flush=True)
     return code
 
 

@@ -7,7 +7,7 @@ the splat. Both sides import only this module and pydantic, so no PyTorch is nee
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
@@ -67,6 +67,11 @@ class TrainJob(BaseModel):
     log_every: PositiveInt = 500
     progress_every: PositiveInt = 100  # progress file for the remaining time (KAN-93)
 
+    def to_json(self) -> str:
+        """``job.json``; fields added after the image tag was set only when used, so an older
+        worker image (``extra="forbid"``) still reads the job of a normal run."""
+        return self.model_dump_json(indent=2, exclude=_unused(self, LATER_JOB_FIELDS))
+
 
 class Evaluation(BaseModel):
     step: int
@@ -115,3 +120,18 @@ class TrainResult(BaseModel):
     curve: list[Evaluation] = []
     variants: list[VariantEvaluation] = []
     variants_error: str | None = None  # measuring the phone scenes failed (model still ok)
+
+    def to_json(self, **kwargs: Any) -> str:
+        """``metrics.json``; fields added after the image tag was set only when used, so an
+        older host (``extra="forbid"``) still reads the result of a normal run (KAN-96)."""
+        exclude = _unused(self, LATER_RESULT_FIELDS) | set(kwargs.pop("exclude", set()))
+        return self.model_dump_json(exclude=exclude, **kwargs)
+
+
+# Fields that newer code added to the contract; an image or host from before does not know them.
+LATER_JOB_FIELDS = frozenset({"eval_variants"})
+LATER_RESULT_FIELDS = frozenset({"variants", "variants_error"})
+
+
+def _unused(model: BaseModel, fields: frozenset[str]) -> set[str]:
+    return {name for name in fields if not getattr(model, name)}

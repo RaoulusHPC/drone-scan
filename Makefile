@@ -75,10 +75,11 @@ smoke: ## Pipeline on data/samples/kurz.mp4 (poses + mini splat), GTX 1060
 	CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$(GPU_DEVICES) DRONESCAN_GPU_DEVICE=$(GPU_DEVICES) \
 		DRONESCAN_VRAM_LIMIT_GB=$(VRAM_LIMIT_GB) $(UV) run python -m dronescan.common.smoke
 
-bench: ## Benchmarks on reference rooms (KAN-27): GPU=1 uses the RTX 2070 SUPER (PO approval), ROOMS=a,b, PROFILE=preview_6gb, EVAL_AT=3000,5000, ITERATIONS=n, GAUSSIANS=n, VARIANTS=sh1,sh3 (phone scenes, KAN-96), KEEP=1 keeps the scans
+bench: ## Benchmarks on reference rooms (KAN-27): GPU=1 uses the RTX 2070 SUPER (PO approval), ROOMS=a,b, PROFILE=preview_6gb, EVAL_AT=3000,5000, ITERATIONS=n, GAUSSIANS=n, VARIANTS=sh1,sh3 (phone scenes, KAN-96), WORKER_IMAGE=tag (branch build, never the shared tag), KEEP=1 keeps the scans
 	@mkdir -p workspace/bench
 	CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$(GPU) DRONESCAN_GPU_DEVICE=$(GPU) \
-		DRONESCAN_VRAM_LIMIT_GB=$(VRAM_LIMIT_GB) $(UV) run python -m dronescan.common.bench \
+		DRONESCAN_VRAM_LIMIT_GB=$(VRAM_LIMIT_GB) $(if $(WORKER_IMAGE),DRONESCAN_WORKER_IMAGE=$(WORKER_IMAGE)) \
+		$(UV) run python -m dronescan.common.bench \
 		$(if $(ROOMS),--rooms $(ROOMS)) $(if $(PROFILE),--profile $(PROFILE)) $(if $(EVAL_AT),--eval-at $(EVAL_AT)) $(if $(ITERATIONS),--iterations $(ITERATIONS)) \
 		$(if $(GAUSSIANS),--gaussians $(GAUSSIANS)) $(if $(VARIANTS),--variants $(VARIANTS)) $(if $(KEEP),--keep)
 

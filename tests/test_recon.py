@@ -34,7 +34,7 @@ from dronescan.common.stage import (
     StageResult,
     run_stage,
 )
-from dronescan.recon.job import SceneVariant, TrainJob
+from dronescan.recon.job import SceneVariant, TrainJob, TrainResult, VariantEvaluation
 from dronescan.recon.scene import (
     SceneError,
     View,
@@ -672,10 +672,12 @@ def test_cli_command_uses_environment_overrides(
 def test_worker_image_tag_matches_compose() -> None:
     """Given compose.yaml,
     When the stage starts the worker,
-    Then it uses the same image tag as `docker compose build worker`.
+    Then it uses the same image tag as `docker compose build worker`, also as the default of
+    `worker_image` (DRONESCAN_WORKER_IMAGE only for a bench of a branch build, KAN-96).
     """
     compose = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
     assert compose["services"]["worker"]["image"] == WORKER_IMAGE
+    assert load_settings().worker_image == WORKER_IMAGE
 
 
 def test_sampler_sums_only_the_containers_processes(
@@ -972,3 +974,59 @@ def test_without_eval_variants_the_manifest_has_none(scan: Path, docker: FakeDoc
     [run] = docker.jobs()
     assert TrainJob.model_validate(run["job"]).eval_variants == []
     assert "variants" not in result.manifest.metrics
+
+
+# ---------- KAN-96: the shared worker image stays compatible in both directions ----------
+
+CONTRACT_0_1_0 = json.loads((ROOT / "tests" / "golden" / "train_contract_0.1.0.json").read_text())
+
+
+def test_a_normal_job_uses_only_fields_the_shared_image_knows(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given the profile defaults (no eval_variants)
+    When the stage writes job.json
+    Then it holds only fields of the 0.1.0 contract: an image built before KAN-96
+    (extra="forbid") still reads it."""
+    recon(scan)
+
+    [run] = docker.jobs()
+    assert set(run["job"]) <= set(CONTRACT_0_1_0["TrainJob"])
+
+
+def test_a_normal_result_uses_only_fields_the_shared_host_knows() -> None:
+    """Given a trainer result without phone scenes
+    When metrics.json is written
+    Then it holds only fields of the 0.1.0 contract (a host on main rejected `variants: []`
+    and failed two jobs with recon.prepare_failed); measured variants are written."""
+    result = TrainResult(ok=True, vram_limit_gb=5.0, psnr_db=25.0)
+    assert set(json.loads(result.to_json())) <= set(CONTRACT_0_1_0["TrainResult"])
+
+    measured = result.model_copy(
+        update={
+            "variants": [
+                VariantEvaluation(name="sh1", gaussians=1, spz_bytes=1, psnr_db=1.0, ssim=0.5)
+            ]
+        }
+    )
+    assert "variants" in json.loads(measured.to_json())
+    assert "variants_error" not in json.loads(measured.to_json())
+    assert TrainResult.model_validate_json(measured.to_json()) == measured
+
+
+def test_a_bench_image_tag_trains_with_that_image_and_its_own_cache_key(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given `make bench WORKER_IMAGE=drone-scan/worker:kan96` (a branch build, KAN-96)
+    When the stage runs
+    Then the trainer runs in that image, and its result is no cache hit for the default image
+    (whose cache key stays as before)."""
+    settings = load_settings().model_copy(update={"worker_image": "drone-scan/worker:kan96"})
+
+    result = recon(scan, settings)
+
+    [run] = [call for call in docker.calls() if "drone-scan/worker:kan96" in call]
+    assert WORKER_IMAGE not in run
+    assert result.manifest.params["worker_image"] == "drone-scan/worker:kan96"
+    assert "worker_image" not in ReconStage().params(load_settings())
+    assert not recon(scan).skipped
