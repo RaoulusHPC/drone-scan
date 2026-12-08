@@ -12,7 +12,6 @@ only; `bench.gpu_busy` in the error catalog; eval_at = [] changes nothing (tests
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import time
 from datetime import UTC, datetime, timedelta
@@ -39,9 +38,11 @@ from dronescan.common.bench import (
     to_csv,
     to_markdown,
 )
+from dronescan.common.config import load_settings
 from dronescan.common.progress import progress_file, write_progress
 from dronescan.common.stage import MANIFEST_NAME, Manifest
 from dronescan.server.eta import EtaTrace, StageTrace
+from tests.test_scan_import import require_ffmpeg  # noqa: F401  (fixture)
 from tests.test_server_eta import flight, write_manifest, write_scan
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -477,15 +478,22 @@ def fake_cli(
     return cli, calls
 
 
-@pytest.fixture
-def project(tmp_path: Path) -> Path:
-    """A root with the shared config and a (fake) sample clip."""
-    (tmp_path / "tests" / "bench").mkdir(parents=True)
-    shutil.copy(ROOT / CONFIG_DEFAULT, tmp_path / CONFIG_DEFAULT)
-    clip = tmp_path / "data" / "samples" / "kurz.mp4"
+def write_project(root: Path, room_ids: set[str]) -> Path:
+    """``root`` with the shared config, reduced to ``room_ids``, and a (fake) sample clip."""
+    (root / "tests" / "bench").mkdir(parents=True)
+    config = yaml.safe_load((ROOT / CONFIG_DEFAULT).read_text(encoding="utf-8"))
+    config["rooms"] = [r for r in config["rooms"] if r["id"] in room_ids]
+    (root / CONFIG_DEFAULT).write_text(yaml.safe_dump(config), encoding="utf-8")
+    clip = root / "data" / "samples" / "kurz.mp4"
     clip.parent.mkdir(parents=True)
     clip.write_bytes(b"\0" * 4096)
-    return tmp_path
+    return root
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    """A root with the shared config (sample room ``kurz`` only) and a (fake) sample clip."""
+    return write_project(tmp_path, {"kurz"})
 
 
 def test_bench_run_writes_csv_and_report_and_passes_the_overrides(
@@ -759,3 +767,171 @@ def test_bench_processes_red_rooms_anyway(project: Path) -> None:
 
     flags = {args[0]: "--accept-quality" in args for args, _ in calls if args[0] in bench.STAGES}
     assert flags == {"ingest": True, "sfm": False, "recon": False, "compress": False}
+
+
+# ---------- several flights (KAN-103) ----------
+
+
+def test_sample_room_in_three_flights_forces_sequential_matching() -> None:
+    """Given the shared room list, Then ``kurz-3`` cuts kurz.mp4 into 3 flights and forces
+    sequential matching below its 30 keyframes, so sfm matches the pairs between the flights
+    (KAN-103 AC 2: kurz.mp4 in 3 parts in the bench report)."""
+    config = load_config(ROOT / CONFIG_DEFAULT, None)
+    [room3] = [r for r in config.rooms if r.id == "kurz-3"]
+    assert (room3.clip, room3.parts) == ("data/samples/kurz.mp4", 3)
+    assert int(room3.sfm_overrides["exhaustive_max_keyframes"]) < 30
+    env = bench.stage_environment(room3, [], None, 60)
+    assert env["DRONESCAN_SFM__EXHAUSTIVE_MAX_KEYFRAMES"] == "20"
+
+
+def test_room_parts_are_limited() -> None:
+    base = {"id": "a", "category": "sample", "clip": "data/samples/kurz.mp4"}
+    assert Room.model_validate(base).parts == 1
+    with pytest.raises(ValueError):
+        Room.model_validate({**base, "parts": 0})
+
+
+def test_clip_is_cut_into_flights_of_equal_length(tmp_path: Path, require_ffmpeg: None) -> None:  # noqa: F811
+    """Given a synthetic 3 s video, When it is cut into 3 parts,
+    Then there are 3 videos of about 1 s each."""
+    clip = tmp_path / "test.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=3:size=160x120:rate=10"]
+        + ["-c:v", "mpeg4", str(clip)],
+        check=True,
+    )
+
+    parts = bench.split_clip(clip, 3, tmp_path / "teile")
+
+    assert [p.name for p in parts] == ["teil1.mp4", "teil2.mp4", "teil3.mp4"]
+    for part in parts:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]
+            + [str(part)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert float(probe.stdout) == pytest.approx(1.0, abs=0.15)
+
+
+def test_unreadable_clip_gives_no_parts(tmp_path: Path, require_ffmpeg: None) -> None:  # noqa: F811
+    clip = tmp_path / "kaputt.mp4"
+    clip.write_bytes(b"\0" * 4096)
+    assert bench.split_clip(clip, 3, tmp_path / "teile") == []
+
+
+def fake_ffmpeg(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """ffprobe reports 15 s; ffmpeg writes its output file."""
+    if args[0] == "ffprobe":
+        return completed("15.0\n")
+    Path(args[-1]).write_bytes(b"\0" * 4096)
+    return completed()
+
+
+def test_room_in_three_parts_adds_three_flights_and_records_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given the room kurz-3, When the bench runs (fake stages and ffmpeg),
+    Then three flights are added, the sfm overrides reach the stages, and the trace holds
+    the flight lengths and the overrides for the replay."""
+    root = write_project(tmp_path, {"kurz-3"})
+    monkeypatch.setattr(bench, "_run", fake_ffmpeg)
+    cli, calls = fake_cli()
+
+    bench.main(["--root", str(root)], cli, smi())
+
+    added = [args for args, _ in calls if args[:2] == ["flight", "add"]]
+    assert [Path(args[3]).name for args in added] == ["teil1.mp4", "teil2.mp4", "teil3.mp4"]
+    sfm_env = next(env for args, env in calls if args[0] == "sfm")
+    assert sfm_env["DRONESCAN_SFM__EXHAUSTIVE_MAX_KEYFRAMES"] == "20"
+
+
+def test_failed_split_fails_the_room(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = write_project(tmp_path, {"kurz-3"})
+    monkeypatch.setattr(bench, "_run", lambda args, env: completed("", 1))
+    cli, calls = fake_cli()
+
+    assert bench.main(["--root", str(root)], cli, smi()) == 1
+
+    [run_dir] = (root / "workspace" / "bench").iterdir()
+    run = BenchRun.model_validate_json((run_dir / "bench.json").read_text())
+    assert (run.rooms[0].failed_stage, run.rooms[0].error_code) == ("clip", "bench.room_failed")
+    assert not [args for args, _ in calls if args[0] in bench.STAGES]
+
+
+def test_eta_trace_of_three_flights_holds_their_lengths_and_the_overrides(tmp_path: Path) -> None:
+    """Given a finished room of three flights with forced sequential matching,
+    Then its trace holds the flight lengths and the sfm overrides, and the replay as well as
+    the sfm start estimate use them (sequential pairs plus the pairs between flights)."""
+    scan = write_scan(tmp_path, "kurz-3", flight(1, 5), flight(2, 5), flight(3, 5))
+    write_manifest(scan, "ingest", 10, metrics={"keyframes": 30})
+    result = room(
+        id="kurz-3",
+        iterations=15000,
+        stages={s: bench.StageMeasure(status="ok", seconds=50.0) for s in bench.STAGES},
+    )
+    traces = [StageTrace(stage=s, seconds=0.0) for s in bench.STAGES]
+
+    trace = bench.eta_trace(scan, result, "low_vram_6gb", traces, {"exhaustive_max_keyframes": 20})
+
+    assert trace is not None
+    assert trace.flights_s == [5.0, 5.0, 5.0] and trace.video_s == 15.0
+    assert trace.overrides == {"sfm": {"exhaustive_max_keyframes": 20}}
+    assert bench.eta_accuracy(trace) is not None
+    sfm = load_settings("low_vram_6gb").server.eta["sfm"]
+    # sequential: 30 x 10 pairs; between 3 flights of 10 keyframes: 3 x 10 x 10 pairs
+    expected = sfm.fixed_s + sfm.per_keyframe_s * 30 + sfm.per_pair_s * (300 + 300)
+    assert bench.sfm_estimate(trace) == pytest.approx(expected, abs=0.1)
+    single = trace.model_copy(update={"flights_s": [], "overrides": {}})
+    assert bench.sfm_estimate(single) == pytest.approx(
+        sfm.fixed_s + sfm.per_keyframe_s * 30 + sfm.per_pair_s * 435, abs=0.1
+    )
+
+
+def test_report_compares_the_sfm_start_estimate_with_the_measurement() -> None:
+    """Given kurz-3 with sfm estimated at 55 s and measured at 50 s (KAN-103 acceptance),
+    Then the report lists flights, pairs between flights, both times and +10 % within ±25 %."""
+    trace = EtaTrace(
+        profile="low_vram_6gb",
+        gpu="GTX 1060",
+        video_s=15,
+        flights_s=[5, 5, 5],
+        iterations=100,
+        stages=[],
+    )
+    result = room(
+        id="kurz-3",
+        eta_trace=trace,
+        eta_max_deviation=0.05,
+        merge_pairs=300,
+        sfm_estimate_s=55.0,
+        stages={"sfm": bench.StageMeasure(status="ok", seconds=50.0)},
+    )
+    report = to_markdown(run_with(result), quality(), None)
+    assert "| kurz-3 | 3 | 300 | 55 | 50 | +10% | ✅ |" in report
+
+
+def test_split_without_ffmpeg_fails_only_the_room(tmp_path: Path) -> None:
+    def missing(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError(args[0])
+
+    assert bench.split_clip(tmp_path / "a.mp4", 3, tmp_path / "teile", missing) == []
+
+
+def test_invalid_overrides_of_a_trace_give_n_a() -> None:
+    trace = EtaTrace(
+        profile="low_vram_6gb",
+        gpu=None,
+        video_s=15,
+        iterations=100,
+        stages=[],
+        overrides={"gibtsnicht": {"a": 1}},
+    )
+    assert bench.eta_accuracy(trace) is None and bench.sfm_estimate(trace) is None
+
+
+def test_report_shows_n_a_without_sfm_measurement() -> None:
+    trace = EtaTrace(profile="low_vram_6gb", gpu=None, video_s=15, iterations=100, stages=[])
+    report = to_markdown(run_with(room(id="kurz", eta_trace=trace)), quality(), None)
+    assert "| kurz | 1 | n/a | n/a | n/a | n/a | ❌ |" in report

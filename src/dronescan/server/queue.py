@@ -44,12 +44,18 @@ import structlog
 
 from dronescan.capture.scan import SCAN_FILE, ScanError, scan_lock
 from dronescan.common import error_catalog as catalog
-from dronescan.common.config import ProfileError, ServerSettings, Settings, load_settings
+from dronescan.common.config import (
+    ProfileError,
+    ServerSettings,
+    Settings,
+    StageEta,
+    load_settings,
+)
 from dronescan.common.gpu import gpu_name
 from dronescan.common.progress import progress_file, read_progress, started_marker
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, Manifest, load_manifest
 from dronescan.server.cleanup import CleanupArea, finish_cleanup, move_intermediates
-from dronescan.server.eta import StageTracker, estimate_stages
+from dronescan.server.eta import StageTracker, estimate_stages, scan_features, stage_model
 from dronescan.server.procs import process_start_ticks, stop_stage_group
 from dronescan.server.published import publish
 from dronescan.server.scans import move_to_trash, remove_flight
@@ -594,18 +600,27 @@ class JobQueue:
         settings of the job's profile (None: the default profile, as the stage process)."""
         estimates: list[float | None] = [None] * len(job.stages)
         settings: Settings | None = None
+        model: StageEta | None = None
         with contextlib.suppress(ProfileError, ValueError):
             settings = load_settings(job.profile)
         if settings is not None:
             device = settings.gpu_device
             if device not in self._gpus:
                 self._gpus[device] = (self.gpu or gpu_name)(device)
+            model = settings.server.eta.get(job.stages[index])
             with contextlib.suppress(OSError):  # workspace not readable: no remaining time
-                estimates = estimate_stages(
-                    self.workspace, job.scan_id, job.stages, settings, self._gpus[device]
-                )
+                values = scan_features(self.workspace, job.scan_id, settings)
+                if values is not None:
+                    estimates = estimate_stages(
+                        self.workspace,
+                        job.scan_id,
+                        job.stages,
+                        settings,
+                        self._gpus[device],
+                        values,
+                    )
+                    model = stage_model(job.stages[index], values, settings)  # KAN-103
         server = settings.server if settings is not None else self.settings
-        model = server.eta.get(job.stages[index]) if settings is not None else None
         return StageTracker.for_stage(estimates, index, model, server, time.monotonic())
 
     def _retry_profile(self, job: Job) -> str | None:

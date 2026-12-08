@@ -22,6 +22,10 @@ previous run of the same profile on the same GPU.
   (``gpu_fp32_tflops``); the report marks it as an estimate.
 * Training curve: ``--eval-at`` sets ``splat.eval_at``, so one training run yields the held-out
   PSNR/SSIM at several iteration counts.
+* Several flights (KAN-103): ``parts`` cuts the clip into that many flights of equal length
+  (ffmpeg, in the room's work folder); ``sfm_overrides`` changes sfm profile values for the room,
+  e.g. forces sequential matching so the pairs between flights are matched. The report compares
+  the start estimate of sfm with its measured runtime.
 """
 
 from __future__ import annotations
@@ -47,7 +51,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from dronescan.capture.scan import ScanError, load_scan
 from dronescan.common import error_catalog as catalog
-from dronescan.common.config import ProfileError, load_settings
+from dronescan.common.config import ProfileError, Settings, load_settings
 from dronescan.common.progress import progress_file, read_progress
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
 from dronescan.server.eta import (
@@ -57,6 +61,8 @@ from dronescan.server.eta import (
     TraceSample,
     max_deviation,
     replay,
+    start_estimate,
+    with_overrides,
 )
 
 CONFIG_DEFAULT = "tests/bench/bench.yaml"
@@ -99,6 +105,12 @@ class Room(BaseModel):
     search_items: list[str] = Field(default=[], description="Placed objects (Q-5).")
     overrides: dict[str, int | float | str] = Field(
         default={}, description="splat profile values for this room (DRONESCAN_SPLAT__<NAME>)."
+    )
+    sfm_overrides: dict[str, int | float | str] = Field(
+        default={}, description="sfm profile values for this room (DRONESCAN_SFM__<NAME>)."
+    )
+    parts: int = Field(
+        default=1, ge=1, le=9, description="Cut the clip into this many flights (KAN-103)."
     )
 
 
@@ -268,6 +280,8 @@ class RoomResult(BaseModel):
     curve: list[dict[str, Any]] = []
     eta_trace: EtaTrace | None = None  # progress over time, numbers only (KAN-93)
     eta_max_deviation: float | None = None  # replayed remaining time, from 25 % on
+    merge_pairs: int | None = None  # pairs between flights sfm matched (KAN-38)
+    sfm_estimate_s: float | None = None  # start estimate of sfm, keyframes known (KAN-103)
     # capture quality ampel of ingest (KAN-99); the bench always processes red rooms anyway
     quality: str | None = None  # overall light: grün, gelb, rot
     quality_accepted: bool = False  # red, processed anyway
@@ -355,6 +369,7 @@ def collect(scan: Path, result: RoomResult, seconds: dict[str, float]) -> RoomRe
         result.registration_ratio = _number(m, "registration_ratio")
         result.reproj_error_px = _number(m, "mean_reprojection_error_px")
         result.points = _integer(m, "points")
+        result.merge_pairs = _integer(m, "merge_pairs")  # pairs between flights (KAN-38)
         result.scale_error_pct = _number(m, "scale_error_pct")  # AprilTag stage (KAN-37)
     if (recon := manifests.get("recon")) is not None:
         m = recon.metrics
@@ -632,6 +647,17 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
             ok = deviation is not None and deviation <= REPLAY_TOLERANCE
             shown = NA if deviation is None else f"{deviation:.0%}"
             lines.append(f"| {r.id} | {shown} | {'✅' if ok else '❌'} |")
+        lines += [
+            "",
+            "Startschätzung von sfm (Keyframes bekannt, ohne frühere Läufe) gegen die Messung, "
+            f"mit den Paaren zwischen den Flügen (KAN-103, Ziel ±{REPLAY_TOLERANCE:.0%}):",
+            "",
+            "| Raum | Flüge | Paare zw. Flügen | sfm geschätzt s | sfm gemessen s | Abweichung "
+            "| Ziel |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for r in timed:
+            lines.append(_sfm_estimate_row(r))
     curves = [r for r in run.rooms if r.curve]
     if curves:
         lines += [
@@ -648,6 +674,23 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
                     f"| {point.get('ssim')} | {point.get('gaussians')} | {point.get('seconds')} |"
                 )
     return "\n".join(lines) + "\n"
+
+
+def _sfm_estimate_row(r: RoomResult) -> str:
+    trace = r.eta_trace
+    flights = (len(trace.flights_s) or 1) if trace is not None else None
+    measured = r.stages["sfm"].seconds if "sfm" in r.stages else None
+    deviation = (
+        None
+        if r.sfm_estimate_s is None or not measured
+        else (r.sfm_estimate_s - measured) / measured
+    )
+    ok = deviation is not None and abs(deviation) <= REPLAY_TOLERANCE
+    shown = NA if deviation is None else f"{deviation:+.0%}"
+    return (
+        f"| {r.id} | {_fmt(flights)} | {_fmt(r.merge_pairs)} | {_fmt(r.sfm_estimate_s, 0)} "
+        f"| {_fmt(measured, 0)} | {shown} | {'✅' if ok else '❌'} |"
+    )
 
 
 def find_previous(out: Path, run: BenchRun) -> BenchRun | None:
@@ -679,6 +722,7 @@ def stage_environment(
     room: Room, eval_at: list[int], iterations: int | None, lock_timeout_s: int
 ) -> dict[str, str]:
     env = {f"DRONESCAN_SPLAT__{k.upper()}": str(v) for k, v in room.overrides.items()}
+    env |= {f"DRONESCAN_SFM__{k.upper()}": str(v) for k, v in room.sfm_overrides.items()}
     env["DRONESCAN_GPU__LOCK_TIMEOUT_S"] = str(lock_timeout_s)
     if iterations is not None:
         env["DRONESCAN_SPLAT__MAX_ITERATIONS"] = str(iterations)
@@ -726,11 +770,15 @@ class ProgressRecorder:
 
 
 def eta_trace(
-    scan: Path, result: RoomResult, profile: str, traces: list[StageTrace]
+    scan: Path,
+    result: RoomResult,
+    profile: str,
+    traces: list[StageTrace],
+    sfm_overrides: dict[str, int | float | str] | None = None,
 ) -> EtaTrace | None:
     """The recorded run of ``scan`` for the remaining-time replay; None if incomplete."""
     try:
-        video_s = sum(flight.duration_s for flight in load_scan(scan).flights)
+        flights_s = [flight.duration_s for flight in load_scan(scan).flights]
     except ScanError:
         return None
     ingest = load_manifest(scan / "ingest" / MANIFEST_NAME)
@@ -748,20 +796,62 @@ def eta_trace(
     return EtaTrace(
         profile=profile,
         gpu=None,
-        video_s=video_s,
+        video_s=sum(flights_s),
+        flights_s=flights_s if len(flights_s) > 1 else [],
         keyframes=keyframes or result.keyframes,
         iterations=result.iterations,
+        overrides={"sfm": dict(sfm_overrides)} if sfm_overrides else {},
         stages=stages,
     )
 
 
-def eta_accuracy(trace: EtaTrace) -> float | None:
-    """Largest deviation of the replayed remaining time from 25 % of the job on."""
+def _trace_settings(trace: EtaTrace) -> Settings | None:
+    """The profile of ``trace`` with the values the room changed."""
     try:
-        settings = load_settings(trace.profile)
+        return with_overrides(load_settings(trace.profile), trace.overrides)
     except (ProfileError, ValueError):
         return None
+
+
+def eta_accuracy(trace: EtaTrace) -> float | None:
+    """Largest deviation of the replayed remaining time from 25 % of the job on."""
+    settings = _trace_settings(trace)
+    if settings is None:
+        return None
     return round(max_deviation(replay(trace, settings)), 3)
+
+
+def sfm_estimate(trace: EtaTrace) -> float | None:
+    """Start estimate of sfm for the recorded run (KAN-103), rounded to 0.1 s."""
+    settings = _trace_settings(trace)
+    value = None if settings is None else start_estimate(trace, "sfm", settings)
+    return None if value is None else round(value, 1)
+
+
+def split_clip(clip: Path, parts: int, out_dir: Path, run: Runner | None = None) -> list[Path]:
+    """Cut ``clip`` into ``parts`` videos of equal length, re-encoded so every cut is exact
+    (one flight each, KAN-103); empty on any ffmpeg error. Paths are not logged."""
+    runner = run or _run
+    probe_args = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]
+    try:
+        probe = runner([*probe_args, str(clip)], {})
+        duration = float(probe.stdout.strip())
+        if probe.returncode != 0 or duration <= 0:
+            return []
+        out_dir.mkdir(parents=True, exist_ok=True)
+        length = duration / parts
+        clips: list[Path] = []
+        for index in range(parts):
+            target = out_dir / f"teil{index + 1}.mp4"
+            command = ["ffmpeg", "-v", "error", "-y", "-ss", f"{index * length:.3f}"]
+            command += ["-i", str(clip), "-t", f"{length:.3f}", "-map", "0:v:0", "-an"]
+            command += ["-c:v", "mpeg4", "-q:v", "2", str(target)]
+            if runner(command, {}).returncode != 0:
+                return []
+            clips.append(target)
+    except (OSError, ValueError):  # ffmpeg missing, no duration
+        return []
+    return clips
 
 
 def run_room(
@@ -784,9 +874,16 @@ def run_room(
     if cli(["scan", "create", room.id, "--workspace", str(workspace)], {}).returncode != 0:
         result.failed_stage, result.error_code = "scan", "bench.room_failed"
         return result
-    if cli(["flight", "add", str(scan), str(clip), "--workspace", str(workspace)], {}).returncode:
-        result.failed_stage, result.error_code = "flight", "bench.room_failed"
+    clips = [clip] if room.parts == 1 else split_clip(clip, room.parts, work / "teile")
+    if not clips:
+        result.failed_stage, result.error_code = "clip", "bench.room_failed"
+        log.error("bench_clip_split_failed", room=room.id)
         return result
+    for part in clips:
+        added = cli(["flight", "add", str(scan), str(part), "--workspace", str(workspace)], {})
+        if added.returncode:
+            result.failed_stage, result.error_code = "flight", "bench.room_failed"
+            return result
     seconds: dict[str, float] = {}
     traces: list[StageTrace] = []
     for stage in STAGES:
@@ -806,7 +903,7 @@ def run_room(
             log.error("bench_stage_failed", room=room.id, stage=stage, error_code=result.error_code)
             return result
     collect(scan, result, seconds)
-    result.eta_trace = eta_trace(scan, result, profile, traces)
+    result.eta_trace = eta_trace(scan, result, profile, traces, room.sfm_overrides)
     result.ok = True
     return result
 
@@ -911,6 +1008,7 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
         if result.eta_trace is not None:
             result.eta_trace.gpu = gpu_name
             result.eta_max_deviation = eta_accuracy(result.eta_trace)
+            result.sfm_estimate_s = sfm_estimate(result.eta_trace)
         keep_manifests(work / "ws" / room.id, run_dir / "manifests" / room.id)
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)

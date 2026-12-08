@@ -31,3 +31,12 @@ rooms:
     category: sample
     clip: data/samples/kurz.mp4 # 15 s, released sample (CLAUDE.md rule 3)
     # no area: too small for a Q-1 projection; full profile values (15k iterations)
+  - id: kurz-3
+    category: sample
+    clip: data/samples/kurz.mp4
+    # KAN-103: the same clip as three flights. Sequential matching is forced (30 keyframes would
+    # be matched exhaustively), so sfm also matches the pairs between the flights (KAN-38) and
+    # the report compares their start estimate with the measurement.
+    parts: 3
+    sfm_overrides:
+      exhaustive_max_keyframes: 20
