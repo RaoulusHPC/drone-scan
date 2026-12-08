@@ -219,9 +219,10 @@ class JobStore:
         """Write the WAL back (deleted rows overwritten) and empty it (KAN-63).
 
         A concurrent reader (job list, event stream) makes the checkpoint busy; it is retried
-        briefly, then the remaining frames are left to SQLite's own checkpoints.
+        briefly (short busy timeout: the queue lock is held), then the remaining frames are left
+        to SQLite's own checkpoints.
         """
-        with closing(sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_S)) as conn:
+        with closing(sqlite3.connect(self.path, timeout=_CHECKPOINT_WAIT_S)) as conn:
             for attempt in range(_CHECKPOINT_TRIES):
                 busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
                 if not busy:

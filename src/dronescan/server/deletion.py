@@ -75,8 +75,10 @@ def _marks_target(workspace: Path, scan_dir: Path) -> Path | None:
     target inside the workspace (another scan there would go too: only the link is removed)."""
     if not scan_dir.is_symlink():
         return None
-    target = scan_dir.resolve()
-    if target.is_relative_to(workspace.resolve()) or not (target / SCAN_FILE).is_file():
+    target, root = scan_dir.resolve(), workspace.resolve()
+    if target.is_relative_to(root) or root.is_relative_to(target):
+        return None
+    if not (target / SCAN_FILE).is_file():
         return None
     return target / DELETING_MARKER
 
