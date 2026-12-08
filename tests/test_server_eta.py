@@ -10,6 +10,7 @@ never "gleich fertig". Accuracy: replayed traces stay within ±25 % from 25 % of
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,16 +26,22 @@ from dronescan.server.eta import (
     StageTracker,
     TraceSample,
     estimate_stages,
+    features,
     gpu_factor,
     image_pairs,
     max_deviation,
     replay,
     stage_fraction,
+    stage_model,
     stage_remaining,
+    start_value,
     time_share,
     video_seconds,
+    with_overrides,
 )
-from dronescan.server.queue import PIPELINE
+from dronescan.server.queue import PIPELINE, JobQueue
+from dronescan.server.store import Job, JobStore
+from dronescan.sfm.merge import merge_pairs
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 GTX_1060 = "NVIDIA GeForce GTX 1060 6GB"
@@ -466,3 +473,210 @@ def test_restart_counts_the_stage_from_its_real_start() -> None:
     tracker.restart(600.0)
     assert tracker.remaining(progress(50), 1100.0) == pytest.approx(500, rel=0.01)
     assert tracker.due(500.0, 600.5)
+
+
+# --- several flights (KAN-103) ---------------------------------------------------------------
+SEQUENTIAL_SFM = StageEta(
+    fixed_s=0,
+    per_keyframe_s=1.2,
+    per_pair_s=0.1,
+    phases={"extract": 0.1, "match": 0.4, "map": 0.5},
+)
+
+
+def flights_settings(**sfm: object) -> Settings:
+    """MODEL with SEQUENTIAL_SFM; ``sfm``: values of the sfm section (e.g. the pair budget)."""
+    base = settings(eta={**MODEL, "sfm": SEQUENTIAL_SFM})
+    return base.model_copy(update={"sfm": base.sfm.model_copy(update=sfm)})
+
+
+def test_merge_pairs_only_with_several_flights_and_sequential_matching() -> None:
+    """Given 600 keyframes (sequential matching) in 3 flights of equal length,
+    Then the pairs between flights are those `merge_pairs` chooses for 3 x 200 keyframes;
+    one flight or exhaustive matching (few keyframes) adds none."""
+    cfg = flights_settings()
+    sfm = cfg.sfm
+    names = {f"f0{i}": [f"f0{i}/{n:06d}.jpg" for n in range(200)] for i in (1, 2, 3)}
+    expected = len(
+        merge_pairs(names, sfm.merge_edge_keyframes, sfm.merge_stride, sfm.merge_max_pairs)
+    )
+
+    assert features(300, 600, ITERATIONS, cfg, [100, 100, 100]).merge_pairs == expected > 0
+    assert features(300, 600, ITERATIONS, cfg, [300]).merge_pairs == 0
+    assert features(300, 600, ITERATIONS, cfg).merge_pairs == 0
+    few = sfm.exhaustive_max_keyframes
+    assert features(300, few, ITERATIONS, cfg, [100, 100, 100]).merge_pairs == 0
+
+
+def test_keyframes_are_split_by_flight_length() -> None:
+    """Given flights of 100 s and 300 s and 400 keyframes, Then the pairs are counted for
+    100 and 300 keyframes (ingest records only the sum, at a fixed rate per second)."""
+    cfg = flights_settings()
+    sfm = cfg.sfm
+    names = {
+        "f01": [f"f01/{n:06d}.jpg" for n in range(100)],
+        "f02": [f"f02/{n:06d}.jpg" for n in range(300)],
+    }
+    expected = len(
+        merge_pairs(names, sfm.merge_edge_keyframes, sfm.merge_stride, sfm.merge_max_pairs)
+    )
+    assert features(400, 400, ITERATIONS, cfg, [100, 300]).merge_pairs == expected
+
+
+def test_start_estimate_of_sfm_counts_the_pairs_between_flights(tmp_path: Path) -> None:
+    """Given the same 600 keyframes in one flight and in three (KAN-103 AC 1),
+    Then sfm of the three flights is estimated longer by per_pair_s x pairs between flights;
+    the other stages do not change."""
+    one = write_scan(tmp_path, "eins", flight(1, 300))
+    three = write_scan(tmp_path, "drei", flight(1, 100), flight(2, 100), flight(3, 100))
+    for scan in (one, three):
+        write_manifest(scan, "ingest", 10, metrics={"keyframes": 600}, started=T0)
+    cfg = flights_settings()
+    stages = ["ingest", "sfm", "recon"]
+
+    single = estimate_stages(tmp_path, "eins", stages, cfg, GTX_1060)
+    merged = estimate_stages(tmp_path, "drei", stages, cfg, GTX_1060)
+
+    between = features(300, 600, ITERATIONS, cfg, [100, 100, 100]).merge_pairs
+    assert merged[1] == pytest.approx((single[1] or 0) + SEQUENTIAL_SFM.per_pair_s * between)
+    assert (merged[0], merged[2]) == (single[0], single[2])
+
+
+def test_history_counts_the_pairs_between_the_flights_of_the_run(tmp_path: Path) -> None:
+    """Given an earlier sfm run on three flights that took exactly its start value with the
+    pairs between flights, Then the history factor is 1 (the run is not mistaken as slow)."""
+    old = write_scan(tmp_path, "alt", flight(1, 100), flight(2, 100), flight(3, 100))
+    cfg = flights_settings()
+    values = features(300, 600, ITERATIONS, cfg, [100, 100, 100])
+    seconds = start_value(SEQUENTIAL_SFM, values)
+    write_manifest(old, "sfm", seconds, metrics={"keyframes": 600, "gpu": GTX_1060})
+    write_scan(tmp_path, "neu", flight(1, 300))
+    write_manifest(tmp_path / "neu", "ingest", 10, metrics={"keyframes": 600}, started=T0)
+
+    [estimate_sfm] = estimate_stages(tmp_path, "neu", ["sfm"], cfg, GTX_1060)
+
+    assert estimate_sfm == pytest.approx(start_value(SEQUENTIAL_SFM, features(300, 600, 1, cfg)))
+
+
+def test_match_phase_carries_the_pairs_between_flights() -> None:
+    """Given sfm phases extract 0.1 / match 0.4 / map 0.5 and pairs between flights (AC 1),
+    Then match weighs (0.4 T + E) / (T + E), the others shrink in proportion, the sum stays 1;
+    without such pairs, and for every other stage, the profile's weights stay."""
+    cfg = flights_settings()
+    values = features(300, 600, ITERATIONS, cfg, [100, 100, 100])
+    base = start_value(SEQUENTIAL_SFM, replace(values, merge_pairs=0))
+    extra = SEQUENTIAL_SFM.per_pair_s * values.merge_pairs
+
+    model = stage_model("sfm", values, cfg)
+
+    assert model is not None and extra > 0
+    assert model.phases["match"] == pytest.approx((0.4 * base + extra) / (base + extra))
+    assert model.phases["map"] == pytest.approx(0.5 * base / (base + extra))
+    assert sum(model.phases.values()) == pytest.approx(1.0)
+    single = features(300, 600, ITERATIONS, cfg, [300])
+    assert stage_model("sfm", single, cfg) == SEQUENTIAL_SFM
+    assert stage_model("recon", values, cfg) == MODEL["recon"]
+    assert stage_model("search", values, cfg) is None
+
+
+def test_queue_tracks_sfm_with_the_phase_weights_of_the_scan(tmp_path: Path) -> None:
+    """Given a job on three flights with 600 keyframes, When the queue starts tracking sfm,
+    Then its tracker weighs the phases of this scan (match heavier than in the profile)."""
+    scan = write_scan(tmp_path, "drei", flight(1, 100), flight(2, 100), flight(3, 100))
+    write_manifest(scan, "ingest", 10, metrics={"keyframes": 600}, started=T0)
+    profile = load_settings("low_vram_6gb")
+    queue = JobQueue(JobStore(tmp_path / "jobs.db"), tmp_path, profile.server, gpu=lambda _: None)
+    job = Job(
+        id="j1", scan_id="drei", stages=["ingest", "sfm"], profile="low_vram_6gb", force=False
+    )
+
+    tracker = queue._tracker(job, 1)
+
+    assert tracker.model is not None
+    assert tracker.model.phases["match"] > profile.server.eta["sfm"].phases["match"]
+    assert sum(tracker.model.phases.values()) == pytest.approx(1.0)
+
+
+def sfm_trace(cfg: Settings, flights_s: list[float], keyframes: int) -> EtaTrace:
+    """A job (ingest, sfm) whose sfm runs as its start values say: extract and map as the
+    profile's weights of T, match with the pairs between flights in addition (``E``), its
+    progress split by pairs as `dronescan.sfm.progress` does."""
+    values = features(sum(flights_s), keyframes, ITERATIONS, cfg, flights_s)
+    base = start_value(SEQUENTIAL_SFM, replace(values, merge_pairs=0))
+    extra = SEQUENTIAL_SFM.per_pair_s * values.merge_pairs
+    phases = SEQUENTIAL_SFM.phases
+    durations = {
+        "extract": phases["extract"] * base,
+        "match": phases["match"] * base + extra,
+        "map": phases["map"] * base,
+    }
+    samples: list[TraceSample] = []
+    t = 0.0
+    for phase, seconds in durations.items():
+        total = 1000 if phase == "match" else keyframes
+        for step in range(0, 101):
+            done = round(total * step / 100)
+            samples.append(
+                TraceSample(t=t + seconds * step / 100, phase=phase, done=done, total=total)
+            )
+        t += seconds
+    return EtaTrace(
+        profile="low_vram_6gb",
+        gpu=GTX_1060,
+        video_s=sum(flights_s),
+        flights_s=flights_s,
+        keyframes=keyframes,
+        iterations=ITERATIONS,
+        stages=[
+            StageTrace(stage="ingest", seconds=MODEL["ingest"].fixed_s + sum(flights_s)),
+            StageTrace(stage="sfm", seconds=t, samples=samples),
+        ],
+    )
+
+
+def test_replay_of_three_flights_within_25_percent() -> None:
+    """Given a recorded job of three flights whose sfm also matches the pairs between them
+    (KAN-103 AC 2, synthetic), When it is replayed,
+    Then the shown remaining time stays within ±25 % from 25 % of the job on, closer than an
+    estimate that ignores the pairs between flights (the model before KAN-103)."""
+    cfg = flights_settings(merge_max_pairs=100_000, merge_stride=1)
+    trace = sfm_trace(cfg, [100, 100, 100], 600)
+    without = cfg.model_copy(update={"sfm": cfg.sfm.model_copy(update={"merge_max_pairs": 0})})
+
+    with_pairs = max_deviation(replay(trace, cfg))
+    ignored = max_deviation(replay(trace, without))
+
+    assert with_pairs <= 0.25
+    assert with_pairs < 0.25 < ignored
+
+
+def test_history_takes_the_pairs_sfm_really_matched(tmp_path: Path) -> None:
+    """Given an earlier sfm run whose manifest records the pairs between flights it matched
+    (e.g. under another pair budget), Then its ratio uses that number, not a recount."""
+    old = write_scan(tmp_path, "alt", flight(1, 100), flight(2, 100), flight(3, 100))
+    cfg = flights_settings()
+    values = replace(features(300, 600, ITERATIONS, cfg, [100, 100, 100]), merge_pairs=50)
+    seconds = start_value(SEQUENTIAL_SFM, values)
+    metrics = {"keyframes": 600, "gpu": GTX_1060, "merge_pairs": 50}
+    write_manifest(old, "sfm", seconds, metrics=metrics)
+    write_scan(tmp_path, "neu", flight(1, 300))
+    write_manifest(tmp_path / "neu", "ingest", 10, metrics={"keyframes": 600}, started=T0)
+
+    [estimate_sfm] = estimate_stages(tmp_path, "neu", ["sfm"], cfg, GTX_1060)
+
+    assert estimate_sfm == pytest.approx(start_value(SEQUENTIAL_SFM, features(300, 600, 1, cfg)))
+
+
+def test_overrides_of_a_trace_are_validated() -> None:
+    """An unknown section or an invalid value of a recorded run is a ValueError, never a crash
+    of another kind (the bench then reports n/a)."""
+    cfg = load_settings("low_vram_6gb")
+    assert (
+        with_overrides(cfg, {"sfm": {"exhaustive_max_keyframes": 20}}).sfm.exhaustive_max_keyframes
+        == 20
+    )
+    assert with_overrides(cfg, {}) is cfg
+    with pytest.raises(ValueError):
+        with_overrides(cfg, {"gibtsnicht": {"a": 1}})
+    with pytest.raises(ValueError):
+        with_overrides(cfg, {"sfm": {"exhaustive_max_keyframes": 0}})

@@ -3,10 +3,12 @@
 
 Start estimate: per stage ``server.eta`` of the job's profile (`StageEta`) from what drives
 its runtime: video seconds (ingest), keyframes and matched image pairs (sfm), training
-iterations (recon). The values hold for the reference GPU (GTX 1060); ``server.eta_gpu`` scales
-them for other GPUs. Earlier successful runs in the workspace correct them by the median ratio
-of measured to estimated runtime, but only runs with the same profile and, for GPU stages, the
-same GPU.
+iterations (recon). With several flights and sequential matching, sfm also matches pairs between
+the flights (KAN-38); they count as image pairs and add their time to the phase ``match``
+(`stage_model`, KAN-103). The values hold for the reference GPU (GTX 1060); ``server.eta_gpu``
+scales them for other GPUs. Earlier successful runs in the workspace correct them by the median
+ratio of measured to estimated runtime, but only runs with the same profile and, for GPU stages,
+the same GPU.
 
 While a stage runs, its progress file (`dronescan.common.progress`) gives the done fraction.
 From ``eta_min_fraction`` on the stage's total runtime is extrapolated as elapsed time divided
@@ -20,7 +22,7 @@ from __future__ import annotations
 import bisect
 import statistics
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -31,16 +33,23 @@ from dronescan.capture.scan import SCAN_FILE, FlightMeta, ScanError, ScanMeta, l
 from dronescan.common.config import ServerSettings, Settings, StageEta
 from dronescan.common.progress import StageProgress
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
+from dronescan.sfm.merge import merge_pair_count
+from dronescan.sfm.progress import MATCH
 
 GPU_STAGES = frozenset({"sfm", "recon"})
 """Stages whose runtime depends on the GPU (``uses_gpu``); they record ``metrics.gpu``."""
 INGEST = "ingest"
 
 
+def flight_seconds(meta: ScanMeta, until: datetime | None = None) -> list[float]:
+    """Video length per flight; ``until``: only flights added up to then."""
+    flights: list[FlightMeta] = [f for f in meta.flights if until is None or f.added <= until]
+    return [flight.duration_s for flight in flights]
+
+
 def video_seconds(meta: ScanMeta, until: datetime | None = None) -> float:
     """Total video length of the scan; ``until``: only flights added up to then."""
-    flights: list[FlightMeta] = [f for f in meta.flights if until is None or f.added <= until]
-    return sum(flight.duration_s for flight in flights)
+    return sum(flight_seconds(meta, until))
 
 
 @dataclass(frozen=True)
@@ -51,6 +60,7 @@ class Features:
     keyframes: float
     pairs: float
     iterations: float
+    merge_pairs: float = 0.0  # pairs between flights (KAN-38), in addition to ``pairs``
 
 
 def image_pairs(keyframes: float, settings: Settings) -> float:
@@ -60,12 +70,32 @@ def image_pairs(keyframes: float, settings: Settings) -> float:
     return keyframes * settings.sfm.sequential_overlap
 
 
+def between_flight_pairs(keyframes: float, flights_s: Sequence[float], settings: Settings) -> float:
+    """Pairs between flights sfm matches in addition (KAN-38): only with sequential matching
+    and several flights. The keyframes are split by flight length (ingest records only their
+    sum; it selects them at a fixed rate per second)."""
+    cfg = settings.sfm
+    total = sum(flights_s)
+    if len(flights_s) < 2 or keyframes <= cfg.exhaustive_max_keyframes or total <= 0:
+        return 0.0
+    sizes = tuple(max(1, round(keyframes * seconds / total)) for seconds in flights_s)
+    return float(
+        merge_pair_count(sizes, cfg.merge_edge_keyframes, cfg.merge_stride, cfg.merge_max_pairs)
+    )
+
+
 def features(
-    video_s: float, keyframes: float | None, iterations: float, settings: Settings
+    video_s: float,
+    keyframes: float | None,
+    iterations: float,
+    settings: Settings,
+    flights_s: Sequence[float] = (),
 ) -> Features:
-    """Features with ``keyframes`` estimated from the video length when not known yet."""
+    """Features with ``keyframes`` estimated from the video length when not known yet;
+    ``flights_s``: length per flight (empty: one flight)."""
     count = keyframes if keyframes is not None else video_s * settings.ingest.keyframes_per_s
-    return Features(video_s, count, image_pairs(count, settings), iterations)
+    between = between_flight_pairs(count, flights_s, settings)
+    return Features(video_s, count, image_pairs(count, settings), iterations, between)
 
 
 def start_value(model: StageEta, values: Features) -> float:
@@ -74,9 +104,28 @@ def start_value(model: StageEta, values: Features) -> float:
         model.fixed_s
         + model.per_video_s * values.video_s
         + model.per_keyframe_s * values.keyframes
-        + model.per_pair_s * values.pairs
+        + model.per_pair_s * (values.pairs + values.merge_pairs)
         + model.per_iteration_s * values.iterations
     )
+
+
+def stage_model(stage: str, values: Features, settings: Settings) -> StageEta | None:
+    """Start values of ``stage`` for this scan: for sfm the phase ``match`` also carries the
+    pairs between flights (KAN-103), so its weight grows by their time ``E`` against the
+    estimate ``T`` without them: ``(w_match * T + E) / (T + E)``, the other phases ``w * T /
+    (T + E)``. Without such pairs the profile's weights (calibrated per matcher: KAN-98)."""
+    model = settings.server.eta.get(stage)
+    if model is None or values.merge_pairs <= 0 or MATCH not in model.phases:
+        return model
+    extra = model.per_pair_s * values.merge_pairs
+    base = start_value(model, replace(values, merge_pairs=0.0))
+    if extra <= 0 or base + extra <= 0:
+        return model
+    phases = {
+        phase: (weight * base + (extra if phase == MATCH else 0.0)) / (base + extra)
+        for phase, weight in model.phases.items()
+    }
+    return model.model_copy(update={"phases": phases})
 
 
 def gpu_factor(table: Mapping[str, Mapping[str, float]], gpu: str | None, stage: str) -> float:
@@ -118,12 +167,16 @@ def _run_features(scan_dir: Path, manifest: Manifest, settings: Settings) -> Fea
     iterations = _number(manifest.metrics, "iterations") or _number(
         manifest.params, "max_iterations"
     )
-    return features(
-        video_seconds(meta, until=manifest.started),
+    flights_s = flight_seconds(meta, until=manifest.started)
+    values = features(
+        sum(flights_s),
         keyframes,
         iterations if iterations is not None else settings.splat.max_iterations,
         settings,
+        flights_s,
     )
+    matched = _number(manifest.metrics, "merge_pairs")  # what sfm really matched (KAN-38)
+    return values if matched is None else replace(values, merge_pairs=matched)
 
 
 def _ratios(
@@ -152,20 +205,30 @@ def _ratios(
     return ratios
 
 
+def scan_features(workspace: Path, scan_id: str, settings: Settings) -> Features | None:
+    """What drives the runtime of ``scan_id`` now; None if the scan is gone."""
+    scan_dir = workspace / scan_id
+    try:
+        flights_s = flight_seconds(load_scan(scan_dir))
+    except ScanError:  # deleted meanwhile
+        return None
+    keyframes = ingest_keyframes(scan_dir)
+    return features(sum(flights_s), keyframes, settings.splat.max_iterations, settings, flights_s)
+
+
 def estimate_stages(
     workspace: Path,
     scan_id: str,
     stages: Sequence[str],
     settings: Settings,
     gpu: str | None,
+    values: Features | None = None,
 ) -> list[float | None]:
-    """Estimated seconds per stage of ``scan_id``; None for a stage without start values."""
-    scan_dir = workspace / scan_id
-    try:
-        video_s = video_seconds(load_scan(scan_dir))
-    except ScanError:  # deleted meanwhile
+    """Estimated seconds per stage of ``scan_id``; None for a stage without start values.
+    ``values``: the scan's `scan_features` if the caller already read them."""
+    current = values if values is not None else scan_features(workspace, scan_id, settings)
+    if current is None:
         return [None] * len(stages)
-    current = features(video_s, ingest_keyframes(scan_dir), settings.splat.max_iterations, settings)
     estimates: list[float | None] = []
     for stage in stages:
         model = settings.server.eta.get(stage)
@@ -330,8 +393,16 @@ class EtaTrace(BaseModel):
     profile: str
     gpu: str | None
     video_s: float = Field(ge=0)
+    flights_s: list[float] = Field(
+        default=[], description="Video seconds per flight (KAN-103); empty: one flight."
+    )
     keyframes: int | None = Field(default=None, description="After ingest; None: unknown.")
     iterations: PositiveInt
+    overrides: dict[str, dict[str, int | float | str]] = Field(
+        default={},
+        description="Profile values the run changed, per section (e.g. sfm), so that the replay "
+        "estimates the same matcher (KAN-103).",
+    )
     stages: list[StageTrace]
 
 
@@ -347,6 +418,39 @@ class ReplayPoint:
         if self.shown_s is None:
             return float("inf")
         return abs(self.shown_s - self.actual_s) / max(self.actual_s, REPLAY_FLOOR_S)
+
+
+def trace_estimates(
+    trace: EtaTrace, values: Features, stages: Sequence[str], settings: Settings
+) -> list[float | None]:
+    """Start estimates of ``stages`` for the recorded run, without history (factor 1)."""
+    estimates: list[float | None] = []
+    for name in stages:
+        model = settings.server.eta.get(name)
+        scale = gpu_factor(settings.server.eta_gpu, trace.gpu, name)
+        estimates.append(None if model is None else start_value(model, values) * scale)
+    return estimates
+
+
+def start_estimate(trace: EtaTrace, stage: str, settings: Settings) -> float | None:
+    """Start estimate of ``stage`` once ingest has run (keyframes known): ``make bench`` compares
+    it with the measured runtime (KAN-103)."""
+    values = features(trace.video_s, trace.keyframes, trace.iterations, settings, trace.flights_s)
+    return trace_estimates(trace, values, [stage], settings)[0]
+
+
+def with_overrides(settings: Settings, overrides: Mapping[str, Mapping[str, Any]]) -> Settings:
+    """``settings`` with the profile values a recorded run changed (`EtaTrace.overrides`),
+    validated like the environment variables the stages read; ValueError for an unknown
+    section or an invalid value."""
+    if not overrides:
+        return settings
+    data = settings.model_dump()
+    for section, values in overrides.items():
+        if not isinstance(data.get(section), dict):
+            raise ValueError(f"unknown settings section: {section}")
+        data[section] = {**data[section], **values}
+    return Settings.model_validate(data)
 
 
 def _progress_at(stage: StageTrace, t: float) -> StageProgress | None:
@@ -370,14 +474,10 @@ def replay(trace: EtaTrace, settings: Settings) -> list[ReplayPoint]:
     offset = 0.0
     for index, stage in enumerate(trace.stages):
         keyframes = trace.keyframes if index > 0 else None  # known once ingest has run
-        values = features(trace.video_s, keyframes, trace.iterations, settings)
-        estimates: list[float | None] = []
-        for name in names:
-            model = server.eta.get(name)
-            scale = gpu_factor(server.eta_gpu, trace.gpu, name)
-            estimates.append(None if model is None else start_value(model, values) * scale)
+        values = features(trace.video_s, keyframes, trace.iterations, settings, trace.flights_s)
+        estimates = trace_estimates(trace, values, names, settings)
         tracker = StageTracker.for_stage(
-            estimates, index, server.eta.get(stage.stage), server, offset
+            estimates, index, stage_model(stage.stage, values, settings), server, offset
         )
         tracker.sent(tracker.remaining(None, offset), offset)
         t = 0.0

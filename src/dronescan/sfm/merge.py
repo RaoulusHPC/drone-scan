@@ -17,6 +17,7 @@ at the smallest setting (one keyframe per edge) the list is cut to the budget.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from itertools import combinations
 
 Pair = tuple[str, str]
@@ -73,6 +74,16 @@ def merge_pairs(
         edge //= 2
     ordered = sorted(pairs, key=lambda pair: (order[pair[0]], order[pair[1]]))
     return ordered[:max_pairs]
+
+
+@lru_cache(maxsize=256)
+def merge_pair_count(sizes: tuple[int, ...], edge: int, stride: int, max_pairs: int) -> int:
+    """How many pairs `merge_pairs` chooses for flights of ``sizes`` keyframes (remaining-time
+    estimate, KAN-103): the same selection on placeholder names, so the two cannot drift apart."""
+    flights = {
+        f"f{i:02d}": [f"f{i:02d}/{n:06d}" for n in range(size)] for i, size in enumerate(sizes)
+    }
+    return len(merge_pairs(flights, edge, stride, max_pairs))
 
 
 def pair_list(pairs: Sequence[Pair]) -> str:

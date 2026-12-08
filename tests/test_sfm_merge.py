@@ -22,7 +22,7 @@ from dronescan.common.config import load_settings
 from dronescan.common.smoke import _cli
 from dronescan.common.stage import MANIFEST_NAME, ExitCode, load_manifest
 from dronescan.sfm.diagnosis import find_bridge
-from dronescan.sfm.merge import merge_pairs, pair_list
+from dronescan.sfm.merge import merge_pair_count, merge_pairs, pair_list
 from tests.synthetic_room import View, aligned_position_errors, views, write_jpegs
 from tests.test_docker import require_image
 from tests.test_sfm import (
@@ -104,6 +104,28 @@ def test_budget_below_the_smallest_setting_cuts_the_list() -> None:
     flights = {f: names(f, 50) for f in ("f01", "f02", "f03")}
 
     assert len(merge_pairs(flights, edge=20, stride=5, max_pairs=2)) == 2
+
+
+@pytest.mark.parametrize(
+    ("sizes", "max_pairs"),
+    [
+        ((10, 10), 1000),
+        ((200, 200, 200), 20000),
+        ((50, 300), 2000),
+        ((80, 80, 80), 5),
+        ((40,), 100),
+    ],
+)
+def test_pair_count_for_the_remaining_time_is_the_stage_selection(
+    sizes: tuple[int, ...], max_pairs: int
+) -> None:
+    """Given flights of ``sizes`` keyframes, Then the count the remaining time uses (KAN-103)
+    equals the number of pairs the stage matches, budget included."""
+    flights = {f"f{i:02d}": names(f"f{i:02d}", size) for i, size in enumerate(sizes, 1)}
+
+    count = merge_pair_count(sizes, 20, 5, max_pairs)
+
+    assert count == len(merge_pairs(flights, edge=20, stride=5, max_pairs=max_pairs))
 
 
 def test_no_pairs_for_one_flight_or_without_budget() -> None:
