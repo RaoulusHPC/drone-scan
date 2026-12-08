@@ -7,6 +7,8 @@ the splat. Both sides import only this module and pydantic, so no PyTorch is nee
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 JOB_NAME = "job.json"
@@ -23,6 +25,17 @@ class TrainExit:
     OOM = 30
 
 
+RawAttribute = Literal["pos", "col", "sh", "alpha", "scale", "rot"]
+RAW_FIELDS: dict[str, str] = {  # RawAttribute -> Splats field
+    "pos": "means",
+    "col": "sh0",
+    "sh": "sh_rest",
+    "alpha": "opacity_logits",
+    "scale": "log_scales",
+    "rot": "quats_wxyz",
+}
+
+
 class SceneVariant(BaseModel):
     """Settings of a phone scene (stage ``compress``) measured after training (KAN-96)."""
 
@@ -32,7 +45,8 @@ class SceneVariant(BaseModel):
     min_opacity: float = Field(ge=0, lt=1)
     max_gaussians: PositiveInt
     sh_degree: int = Field(ge=0, le=3)
-    spz: bool = True  # False: skip the 8-bit SPZ quantisation (separates its loss from pruning)
+    # attributes taken unquantised (diagnosis: which part of the SPZ quantisation costs quality)
+    raw: list[RawAttribute] = []
 
 
 class TrainJob(BaseModel):

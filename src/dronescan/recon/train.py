@@ -38,6 +38,7 @@ from dronescan.common.progress import write_progress
 from dronescan.common.stage import is_oom
 from dronescan.recon.job import (
     PLY_NAME,
+    RAW_FIELDS,
     RESULT_NAME,
     Evaluation,
     SceneVariant,
@@ -388,7 +389,12 @@ def evaluate_variants(
         if len(scene) == 0:
             raise SceneError(f"Variante {variant.name}: keine sichtbaren Gaussians.")
         content = encode(scene)
-        decoded = from_splats(decode(content) if variant.spz else scene, device)
+        quantised = decode(content)
+        if variant.raw:  # diagnosis: keep these attributes at full precision
+            fields = {name: getattr(quantised, name) for name in RAW_FIELDS.values()}
+            fields.update({RAW_FIELDS[a]: getattr(scene, RAW_FIELDS[a]) for a in variant.raw})
+            quantised = Splats(**fields)
+        decoded = from_splats(quantised, device)
         value_psnr, value_ssim = evaluate(decoded, data, indices, scene.sh_degree, packed)
         del decoded
         result.variants.append(

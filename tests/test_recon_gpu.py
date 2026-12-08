@@ -305,7 +305,11 @@ def test_trainer_measures_phone_scenes_after_spz_quantisation(tmp_path: Path, sc
         SceneVariant(name="sh0", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=0),
         SceneVariant(name="cap100-sh1", min_opacity=0.005, max_gaussians=100, sh_degree=1),
         SceneVariant(
-            name="raw-sh1", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=1, spz=False
+            name="raw-sh1",
+            min_opacity=0.005,
+            max_gaussians=1_500_000,
+            sh_degree=1,
+            raw=["pos", "col", "sh", "alpha", "scale", "rot"],
         ),
     ]
 

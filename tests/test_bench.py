@@ -779,10 +779,12 @@ def test_variants_take_unnamed_values_from_the_profile() -> None:
     assert (op.min_opacity, op.sh_degree) == (0.002, 2)
     assert (cap.max_gaussians, cap.sh_degree) == (1_000_000, 1)
     assert bench.parse_variants("", "low_vram_6gb") == []
-    assert sh3.spz and not bench.parse_variants("raw-sh3", "low_vram_6gb")[0].spz
+    raw, pos_sh = bench.parse_variants("raw-sh3,rawpos-rawsh-sh3", "low_vram_6gb")
+    assert sh3.raw == [] and set(raw.raw) == {"pos", "col", "sh", "alpha", "scale", "rot"}
+    assert pos_sh.raw == ["pos", "sh"]
 
 
-@pytest.mark.parametrize("spec", ["sh4", "xy1", "sh1,sh1", "op-1"])
+@pytest.mark.parametrize("spec", ["sh4", "xy1", "sh1,sh1", "op-1", "rawfoo-sh1"])
 def test_invalid_variants_are_refused(spec: str) -> None:
     with pytest.raises(BenchError):
         bench.parse_variants(spec, "low_vram_6gb")

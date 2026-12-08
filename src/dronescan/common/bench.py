@@ -53,7 +53,7 @@ from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, load_settings
 from dronescan.common.progress import progress_file, read_progress
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
-from dronescan.recon.job import SceneVariant, VariantEvaluation
+from dronescan.recon.job import RAW_FIELDS, SceneVariant, VariantEvaluation
 from dronescan.server.eta import (
     REPLAY_TOLERANCE,
     EtaTrace,
@@ -761,8 +761,8 @@ def stage_environment(
 
 def parse_variants(text: str, profile: str) -> list[SceneVariant]:
     """``sh3,op0.002-sh2,cap1000000-sh1,raw-sh3``: phone scenes; unnamed values come from the
-    ``compress`` settings of ``profile``, ``raw`` skips the SPZ quantisation. The spec is the
-    variant's name."""
+    ``compress`` settings of ``profile``. ``raw`` skips the SPZ quantisation, ``rawpos``,
+    ``rawsh`` ... only that of one attribute (diagnosis). The spec is the variant's name."""
     try:
         base = load_settings(profile).compress
     except (ProfileError, ValueError) as exc:
@@ -774,8 +774,14 @@ def parse_variants(text: str, profile: str) -> list[SceneVariant]:
             continue
         values: dict[str, Any] = base.model_dump()
         for token in spec.split("-"):
-            if token == "raw":  # without SPZ quantisation
-                values["spz"] = False
+            if token.startswith("raw"):  # diagnosis: attributes without SPZ quantisation
+                attribute = token[len("raw") :]
+                if attribute and attribute not in RAW_FIELDS:
+                    raise BenchError(
+                        f"Variante {spec}: unbekannter Teil {token}.", "bench.room_failed"
+                    )
+                values.setdefault("raw", [])
+                values["raw"] += [attribute] if attribute else list(RAW_FIELDS)
                 continue
             prefix = next((p for p in keys if token.startswith(p)), None)
             if prefix is None:
