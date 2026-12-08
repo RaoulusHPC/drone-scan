@@ -8,6 +8,7 @@ Q-7) needs a real device and the viewer (KAN-43) and is measured by hand.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import struct
 from datetime import UTC, datetime
 from pathlib import Path
@@ -511,3 +512,23 @@ def test_reference_sh_bits_keep_the_cache_key_and_finer_bits_recompress(scan: Pa
     assert not finer.skipped and finer.manifest.params["sh_rest_bits"] == 8
     reference = compress(scan, force=True, sh_degree=3)
     assert finer.manifest.metrics["spz_bytes"] > reference.manifest.metrics["spz_bytes"]
+
+
+# SHA-256 of encode() on main before KAN-96 (computed with origin/main:src/dronescan/export/spz.py)
+MAIN_SPZ_SHA256 = {
+    1: "ef0dcb2dbb283aec5b6995f5892e741883151a119b28e0600ba11b148884d25e",
+    3: "709f761a8ac955c12c55e6f5b0f82a314920152ce2238c6d7dfb5f66822fc79e",
+}
+
+
+@pytest.mark.parametrize("degree", [1, 3])
+def test_reference_sh_bits_write_the_same_bytes_as_before(degree: int) -> None:
+    """Given a scene of SH degree 1 (profile) or 3
+    When it is encoded with the default SH bits of the profiles
+    Then the bytes equal those of the encoder before KAN-96: the defaults change no scene."""
+    splats = reduce_sh(make_splats(3000, sh_degree=3, seed=11), degree)
+    cfg = load_settings("low_vram_6gb").compress
+
+    content = encode(splats, cfg.sh1_bits, cfg.sh_rest_bits)
+
+    assert hashlib.sha256(content).hexdigest() == MAIN_SPZ_SHA256[degree]
