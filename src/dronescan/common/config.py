@@ -39,6 +39,7 @@ from pydantic_settings import (
 )
 
 from dronescan.common.camera_models import CameraModel
+from dronescan.recon.job import SceneVariant  # pydantic-only contract module, no cycle
 
 DEFAULT_PROFILE = "low_vram_6gb"
 ENV_PREFIX = "DRONESCAN_"
@@ -368,6 +369,12 @@ class SplatSettings(_Section):
         description="The trainer writes its progress every this many iterations (KAN-93); "
         "does not change the result.",
     )
+    eval_variants: list[SceneVariant] = Field(
+        default=[],
+        description="Phone scenes (compress settings) whose held-out PSNR/SSIM the trainer "
+        "measures after SPZ quantisation (`make bench VARIANTS=...`, KAN-96); empty: none. "
+        "They only measure and do not change the result.",
+    )
 
     @model_validator(mode="after")
     def _smaller_retry(self) -> Self:
@@ -394,6 +401,19 @@ class CompressSettings(_Section):
         ge=0,
         le=3,
         description="Spherical-harmonics degree in the SPZ file (lower = smaller and faster).",
+    )
+    sh1_bits: int = Field(
+        default=5,
+        ge=1,
+        le=8,
+        description="Bits per SH coefficient of degree 1 in the SPZ file (reference: 5).",
+    )
+    sh_rest_bits: int = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description="Bits per SH coefficient of degrees 2 and 3 (reference: 4; KAN-96: costs "
+        "~2 dB held-out PSNR at SH degree 3, 8 bits keep the trained detail).",
     )
 
 
@@ -580,6 +600,9 @@ class _EnvWithoutProfile(EnvSettingsSource):
         return data
 
 
+DEFAULT_WORKER_IMAGE = "drone-scan/worker:0.1.0"  # same tag as in compose.yaml (checked by a test)
+
+
 class Settings(BaseSettings):
     """Effective configuration of one pipeline run."""
 
@@ -606,6 +629,12 @@ class Settings(BaseSettings):
         description="nvidia-smi index of the GPU for containers started by stages and of the "
         "GPU lock taken by GPU stages (KAN-92); same variable (DRONESCAN_GPU_DEVICE) as "
         "compose.yaml.",
+    )
+    worker_image: str = Field(
+        default=DEFAULT_WORKER_IMAGE,
+        min_length=1,
+        description="Docker image of the trainer (stage recon). Only `make bench WORKER_IMAGE=` "
+        "sets another tag, so a branch build never replaces the shared one (KAN-96).",
     )
     gpu: GpuSettings
     ingest: IngestSettings

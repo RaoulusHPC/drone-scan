@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as functional
 from gsplat import rasterization
@@ -35,9 +36,20 @@ from dronescan.common.config import load_settings
 from dronescan.common.gpu import apply_vram_limit
 from dronescan.common.progress import write_progress
 from dronescan.common.stage import is_oom
-from dronescan.recon.job import PLY_NAME, RESULT_NAME, Evaluation, TrainExit, TrainJob, TrainResult
+from dronescan.recon.job import (
+    PLY_NAME,
+    RAW_FIELDS,
+    RESULT_NAME,
+    Evaluation,
+    SceneVariant,
+    TrainExit,
+    TrainJob,
+    TrainResult,
+    VariantEvaluation,
+)
 from dronescan.recon.scene import (
     SceneError,
+    Splats,
     View,
     read_raw,
     read_scene,
@@ -321,6 +333,106 @@ def evaluate(
     return sum(scores_psnr) / len(scores_psnr), sum(scores_ssim) / len(scores_ssim)
 
 
+def to_splats(params: torch.nn.ParameterDict) -> Splats:
+    """The trained parameters as numpy splats (CPU copy)."""
+    with torch.no_grad():
+        arrays = {name: params[name].detach().float().cpu().numpy() for name in params}
+    return Splats(
+        means=arrays["means"],
+        sh0=arrays["sh0"],
+        sh_rest=arrays["shN"],
+        opacity_logits=arrays["opacities"],
+        log_scales=arrays["scales"],
+        quats_wxyz=arrays["quats"],
+    )
+
+
+def from_splats(splats: Splats, device: torch.device) -> torch.nn.ParameterDict:
+    """Render parameters of numpy splats (no gradients needed)."""
+    arrays = {
+        "means": splats.means,
+        "scales": splats.log_scales,
+        "quats": splats.quats_wxyz,
+        "opacities": splats.opacity_logits,
+        "sh0": splats.sh0,
+        "shN": splats.sh_rest,
+    }
+    return torch.nn.ParameterDict(
+        {
+            name: torch.nn.Parameter(
+                torch.from_numpy(np.ascontiguousarray(value, dtype=np.float32)).to(device),
+                requires_grad=False,
+            )
+            for name, value in arrays.items()
+        }
+    )
+
+
+def evaluate_variants(
+    splats: Splats,
+    device: torch.device,
+    data: Data,
+    indices: list[int],
+    variants: list[SceneVariant],
+    packed: bool,
+    result: TrainResult,
+) -> None:
+    """Held-out PSNR/SSIM of each phone scene as the viewer gets it: pruned and SH-reduced like
+    stage ``compress``, then SPZ-encoded and decoded again (8-bit quantisation, KAN-96).
+    Appends to ``result.variants`` one by one, so an error keeps the finished ones; raises
+    ValueError for a variant without visible Gaussians."""
+    from dronescan.export.prune import phone_scene  # numpy only
+    from dronescan.export.spz import decode, encode
+
+    for variant in variants:
+        scene = phone_scene(splats, variant.min_opacity, variant.max_gaussians, variant.sh_degree)
+        if len(scene) == 0:
+            raise ValueError(f"variant {variant.name}: no visible Gaussians")
+        content = encode(scene, variant.sh1_bits, variant.sh_rest_bits)
+        quantised = decode(content)
+        if variant.raw:  # diagnosis: keep these attributes at full precision
+            fields = {name: getattr(quantised, name) for name in RAW_FIELDS.values()}
+            fields.update({RAW_FIELDS[a]: getattr(scene, RAW_FIELDS[a]) for a in variant.raw})
+            quantised = Splats(**fields)
+        decoded = from_splats(quantised, device)
+        value_psnr, value_ssim = evaluate(decoded, data, indices, scene.sh_degree, packed)
+        del decoded
+        result.variants.append(
+            VariantEvaluation(
+                name=variant.name,
+                gaussians=len(scene),
+                spz_bytes=len(content),
+                psnr_db=round(value_psnr, 3),
+                ssim=round(value_ssim, 4),
+            )
+        )
+        print(result.variants[-1].model_dump_json(), flush=True)
+
+
+def measure_variants(
+    params: torch.nn.ParameterDict,
+    data: Data,
+    holdout: list[int],
+    job: TrainJob,
+    result: TrainResult,
+) -> None:
+    """Phone scenes after training (KAN-96). The model is finished and saved: any failure here
+    only sets ``result.variants_error`` and never fails or repeats the training."""
+    device = params["means"].device
+    splats = to_splats(params)  # CPU copy; the GPU then holds one scene at a time
+    params.clear()
+    torch.cuda.empty_cache()
+    try:
+        evaluate_variants(splats, device, data, holdout, job.eval_variants, job.packed, result)
+    except Exception as exc:  # noqa: BLE001 - a failed measurement is reported, not raised
+        traceback.print_exc()
+        detail = str(exc).splitlines()[0] if str(exc) else ""
+        result.variants_error = (
+            "out of memory" if is_oom(exc) else f"{type(exc).__name__}: {detail}".rstrip(": ")
+        )
+        torch.cuda.empty_cache()
+
+
 def save_ply(params: torch.nn.ParameterDict, path: Path) -> None:
     with torch.no_grad():
         arrays = {name: params[name].detach().float().cpu().numpy() for name in params}
@@ -444,6 +556,11 @@ def train(
     result.train_psnr_db = round(train_psnr, 3)
     result.gaussians = len(params["means"])
     save_ply(params, out / PLY_NAME)
+    if job.eval_variants:
+        # Only rendering follows: release the training state (the scheduler holds the means
+        # optimizer, `info` the rasteriser buffers of the last step; vram-guard KAN-96).
+        del optimizers, scheduler, state, strategy, info, prediction, target, loss
+        measure_variants(params, data, holdout, job, result)
     result.ok = True
 
 
@@ -478,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
         failure = TrainResult(
             ok=False, vram_limit_gb=0.0, error=f"{JOB_MISMATCH} ({type(exc).__name__})"
         )
-        (out / RESULT_NAME).write_text(failure.model_dump_json(indent=2), encoding="utf-8")
+        (out / RESULT_NAME).write_text(failure.to_json(indent=2), encoding="utf-8")
         return TrainExit.ERROR
     result = TrainResult(
         ok=False,
@@ -499,8 +616,8 @@ def main(argv: list[str] | None = None) -> int:
         result.error = f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
         code = TrainExit.OOM if is_oom(exc) else TrainExit.ERROR
     _peaks(result)
-    (out / RESULT_NAME).write_text(result.model_dump_json(indent=2), encoding="utf-8")
-    print(result.model_dump_json(exclude={"curve"}), flush=True)
+    (out / RESULT_NAME).write_text(result.to_json(indent=2), encoding="utf-8")
+    print(result.to_json(exclude={"curve", "variants"}), flush=True)
     return code
 
 

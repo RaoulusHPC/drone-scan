@@ -15,7 +15,7 @@ from typing import Any, ClassVar
 import structlog
 
 from dronescan.common import error_catalog as catalog
-from dronescan.common.config import Settings
+from dronescan.common.config import CompressSettings, Settings
 from dronescan.common.stage import (
     MANIFEST_NAME,
     WRITE_HINT,
@@ -58,7 +58,13 @@ class CompressStage(Stage):
         return [ply]
 
     def params(self, settings: Settings) -> dict[str, Any]:
-        return settings.compress.model_dump()
+        params = settings.compress.model_dump()
+        # the SH precision joined the key later (KAN-96): at the reference values it stays out,
+        # so existing scenes remain cache hits
+        for name in ("sh1_bits", "sh_rest_bits"):
+            if params[name] == CompressSettings.model_fields[name].default:  # = spz.SH*_BITS
+                del params[name]
+        return params
 
     def tool_versions(self) -> dict[str, str]:
         from dronescan.export.spz import VERSION
@@ -103,7 +109,7 @@ class CompressStage(Stage):
             )
         scene = reduce_sh(kept, cfg.sh_degree)
         try:
-            size = write_spz(scene_path, scene)
+            size = write_spz(scene_path, scene, cfg.sh1_bits, cfg.sh_rest_bits)
         except OSError as exc:
             raise StageError(
                 "Ergebnisse konnten nicht geschrieben werden.",

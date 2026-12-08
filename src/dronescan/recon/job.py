@@ -7,6 +7,8 @@ the splat. Both sides import only this module and pydantic, so no PyTorch is nee
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 JOB_NAME = "job.json"
@@ -23,6 +25,32 @@ class TrainExit:
     OOM = 30
 
 
+RawAttribute = Literal["pos", "col", "sh", "alpha", "scale", "rot"]
+RAW_FIELDS: dict[str, str] = {  # RawAttribute -> Splats field
+    "pos": "means",
+    "col": "sh0",
+    "sh": "sh_rest",
+    "alpha": "opacity_logits",
+    "scale": "log_scales",
+    "rot": "quats_wxyz",
+}
+
+
+class SceneVariant(BaseModel):
+    """Settings of a phone scene (stage ``compress``) measured after training (KAN-96)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]{0,39}$")
+    min_opacity: float = Field(ge=0, lt=1)
+    max_gaussians: PositiveInt
+    sh_degree: int = Field(ge=0, le=3)
+    sh1_bits: int = Field(default=5, ge=1, le=8)  # SH precision, = export.spz.SH1_BITS (test)
+    sh_rest_bits: int = Field(default=4, ge=1, le=8)
+    # attributes taken unquantised (diagnosis: which part of the SPZ quantisation costs quality)
+    raw: list[RawAttribute] = []
+
+
 class TrainJob(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -36,8 +64,15 @@ class TrainJob(BaseModel):
     packed: bool = False
     seed: int = 0
     eval_at: list[PositiveInt] = []  # extra held-out evaluations during training (quality curve)
+    # phone scenes (pruned, SH reduced, SPZ-quantised) evaluated on the held-out views (KAN-96)
+    eval_variants: list[SceneVariant] = []
     log_every: PositiveInt = 500
     progress_every: PositiveInt = 100  # progress file for the remaining time (KAN-93)
+
+    def to_json(self) -> str:
+        """``job.json``; fields added after the image tag was set only when used, so an older
+        worker image (``extra="forbid"``) still reads the job of a normal run."""
+        return self.model_dump_json(indent=2, exclude=_unused(self, LATER_JOB_FIELDS))
 
 
 class Evaluation(BaseModel):
@@ -46,6 +81,16 @@ class Evaluation(BaseModel):
     ssim: float
     gaussians: int
     seconds: float
+
+
+class VariantEvaluation(BaseModel):
+    """Held-out quality of one phone scene as the viewer gets it (after SPZ decoding)."""
+
+    name: str
+    gaussians: int
+    spz_bytes: int
+    psnr_db: float
+    ssim: float
 
 
 class TrainResult(BaseModel):
@@ -75,3 +120,20 @@ class TrainResult(BaseModel):
     peak_allocated_mib: float | None = None
     peak_reserved_mib: float | None = None
     curve: list[Evaluation] = []
+    variants: list[VariantEvaluation] = []
+    variants_error: str | None = None  # measuring the phone scenes failed (model still ok)
+
+    def to_json(self, **kwargs: Any) -> str:
+        """``metrics.json``; fields added after the image tag was set only when used, so an
+        older host (``extra="forbid"``) still reads the result of a normal run (KAN-96)."""
+        exclude = _unused(self, LATER_RESULT_FIELDS) | set(kwargs.pop("exclude", set()))
+        return self.model_dump_json(exclude=exclude, **kwargs)
+
+
+# Fields that newer code added to the contract; an image or host from before does not know them.
+LATER_JOB_FIELDS = frozenset({"eval_variants"})
+LATER_RESULT_FIELDS = frozenset({"variants", "variants_error"})
+
+
+def _unused(model: BaseModel, fields: frozenset[str]) -> set[str]:
+    return {name for name in fields if not getattr(model, name)}

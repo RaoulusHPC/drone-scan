@@ -8,6 +8,7 @@ Q-7) needs a real device and the viewer (KAN-43) and is measured by hand.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import struct
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +21,13 @@ from typer.testing import CliRunner
 from dronescan.cli import app
 from dronescan.common.config import Settings, load_settings
 from dronescan.common.stage import ExitCode, Manifest, StageResult, run_stage
-from dronescan.export.prune import cap, drop_non_finite, drop_transparent, reduce_sh
+from dronescan.export.prune import (
+    cap,
+    drop_non_finite,
+    drop_transparent,
+    phone_scene,
+    reduce_sh,
+)
 from dronescan.export.spz import decode, encode, read_spz, to_rub
 from dronescan.export.stage import SCENE_NAME, CompressStage
 from dronescan.recon.scene import SceneError, Splats, read_ply, write_ply
@@ -441,3 +448,87 @@ def test_cli_command_uses_environment_overrides(
 
     assert outcome.exit_code == 0, outcome.output
     assert len(read_spz(scan / "compress" / SCENE_NAME)) == 500
+
+
+# ---------- KAN-96: the phone scene without the stage ----------
+
+
+def test_phone_scene_matches_what_the_stage_writes(tmp_path: Path) -> None:
+    """Given a trained scene with transparent, NaN and surplus Gaussians
+    When the trainer builds the phone scene of the same values (phone_scene)
+    Then its SPZ is byte-identical to the stage's scene.spz: the bench measures exactly what
+    the viewer gets."""
+    splats = make_splats(400, seed=3)
+    splats.opacity_logits[:50] = -12.0  # transparent
+    splats.means[50, 0] = np.nan
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    write_recon(scan, splats)
+
+    result = compress(scan, max_gaussians=300, sh_degree=2)
+
+    assert result.exit_code == ExitCode.OK
+    min_opacity = settings().compress.min_opacity
+    scene = phone_scene(read_ply(scan / "recon" / "splat" / "scene.ply"), min_opacity, 300, 2)
+    assert len(scene) == 300 and scene.sh_degree == 2
+    assert encode(scene) == (scan / "compress" / SCENE_NAME).read_bytes()
+
+
+# ---------- KAN-96: SH precision ----------
+
+
+def test_finer_sh_bits_stay_standard_spz_and_keep_the_detail() -> None:
+    """Given SH coefficients of degree 3
+    When they are encoded with 8 instead of the reference 5/4 bits
+    Then the file is still read by the same decoder (SPZ version 2, only the encoder rounds)
+    and the SH error drops from the 4-bit step (1/16) to the 8-bit step (1/256)."""
+    splats = make_splats(2000, sh_degree=3, seed=5)
+
+    coarse, fine = decode(encode(splats)), decode(encode(splats, 8, 8))
+
+    error = np.abs(fine.sh_rest - splats.sh_rest).max()
+    assert error <= 1 / 256 + 1e-6
+    assert np.abs(coarse.sh_rest - splats.sh_rest)[:, 3:].max() > 1 / 32
+    np.testing.assert_array_equal(fine.means, coarse.means)  # only the SH changed
+
+
+@pytest.mark.parametrize("bits", [(0, 4), (5, 9)])
+def test_sh_bits_outside_1_to_8_are_refused(bits: tuple[int, int]) -> None:
+    with pytest.raises(ValueError, match="SH bits"):
+        encode(make_splats(10), *bits)
+
+
+def test_reference_sh_bits_keep_the_cache_key_and_finer_bits_recompress(scan: Path) -> None:
+    """Given a scene compressed with the profile values (reference SH bits 5/4)
+    When the stage runs again with sh_rest_bits=8
+    Then the cache key of the reference values is the one from before KAN-96 (no new keys),
+    and 8 bits write a new, larger scene that keeps the SH degree-2/3 values."""
+    first = compress(scan)
+    assert "sh_rest_bits" not in first.manifest.params
+    assert set(first.manifest.params) == {"max_gaussians", "min_opacity", "sh_degree"}
+
+    finer = compress(scan, sh_degree=3, sh_rest_bits=8)
+
+    assert not finer.skipped and finer.manifest.params["sh_rest_bits"] == 8
+    reference = compress(scan, force=True, sh_degree=3)
+    assert finer.manifest.metrics["spz_bytes"] > reference.manifest.metrics["spz_bytes"]
+
+
+# SHA-256 of encode() on main before KAN-96 (computed with origin/main:src/dronescan/export/spz.py)
+MAIN_SPZ_SHA256 = {
+    1: "ef0dcb2dbb283aec5b6995f5892e741883151a119b28e0600ba11b148884d25e",
+    3: "709f761a8ac955c12c55e6f5b0f82a314920152ce2238c6d7dfb5f66822fc79e",
+}
+
+
+@pytest.mark.parametrize("degree", [1, 3])
+def test_reference_sh_bits_write_the_same_bytes_as_before(degree: int) -> None:
+    """Given a scene of SH degree 1 (profile) or 3
+    When it is encoded with the default SH bits of the profiles
+    Then the bytes equal those of the encoder before KAN-96: the defaults change no scene."""
+    splats = reduce_sh(make_splats(3000, sh_degree=3, seed=11), degree)
+    cfg = load_settings("low_vram_6gb").compress
+
+    content = encode(splats, cfg.sh1_bits, cfg.sh_rest_bits)
+
+    assert hashlib.sha256(content).hexdigest() == MAIN_SPZ_SHA256[degree]

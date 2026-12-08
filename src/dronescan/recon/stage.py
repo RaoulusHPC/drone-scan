@@ -137,11 +137,20 @@ class ReconStage(Stage):
         return [sfm / COLMAP_DIR / SPARSE_DIR] + [ingest / f.id / FRAMES_DIR for f in flights]
 
     def params(self, settings: Settings) -> dict[str, Any]:
-        # The timeout, the extra evaluations (eval_at) and the progress interval do not change
-        # the result; the VRAM limit can (OOM retry with less detail).
+        # The timeout, the extra evaluations (eval_at, eval_variants) and the progress interval
+        # do not change the result; the VRAM limit can (OOM retry with less detail).
         return {
-            **settings.splat.model_dump(exclude={"timeout_s", "eval_at", "progress_every"}),
+            **settings.splat.model_dump(
+                exclude={"timeout_s", "eval_at", "eval_variants", "progress_every"}
+            ),
             "vram_limit_gb": settings.vram_limit_gb,
+            # another trainer image (bench of a branch, KAN-96) must not reuse a normal result;
+            # the default stays out of the key, so existing results remain cache hits
+            **(
+                {"worker_image": settings.worker_image}
+                if settings.worker_image != WORKER_IMAGE
+                else {}
+            ),
         }
 
     def tool_versions(self) -> dict[str, str]:
@@ -150,14 +159,16 @@ class ReconStage(Stage):
 
     def run(self, ctx: StageContext) -> None:
         cfg = ctx.settings.splat
-        for image in (WORKER_IMAGE, COLMAP_IMAGE):  # before old results are removed
+        for image in (ctx.settings.worker_image, COLMAP_IMAGE):  # before old results are removed
             if docker_image_id(image) == "missing":
                 raise StageError(
                     f"Das Docker-Image '{image}' fehlt oder Docker ist nicht erreichbar.",
                     UNAVAILABLE_HINTS,
                     code="recon.image_unavailable",
                 )
-        ctx.metrics["worker_image_id"] = docker_image_id(WORKER_IMAGE)
+        ctx.metrics["worker_image_id"] = docker_image_id(ctx.settings.worker_image)
+        if ctx.settings.worker_image != WORKER_IMAGE:  # tools lists the default tag (cache key)
+            ctx.metrics["worker_image"] = ctx.settings.worker_image
         work, splat = ctx.out_dir / WORK_DIR, ctx.out_dir / SPLAT_DIR
         try:
             for old in (work, splat):
@@ -244,6 +255,7 @@ class ReconStage(Stage):
         worker = Worker(
             mounts=[Mount(work, "/recon"), Mount(progress.parent, _PROGRESS_MOUNT)],
             gpu_device=ctx.settings.gpu_device,
+            image=ctx.settings.worker_image,
         )
         job = TrainJob(
             profile=ctx.settings.profile,
@@ -254,6 +266,7 @@ class ReconStage(Stage):
             sh_degree=cfg.sh_degree,
             holdout_every=cfg.holdout_every,
             eval_at=[step for step in cfg.eval_at if step <= cfg.max_iterations],
+            eval_variants=cfg.eval_variants,
             progress_every=cfg.progress_every,
         )
         try:
@@ -297,7 +310,7 @@ class ReconStage(Stage):
         self, ctx: StageContext, worker: Worker, work: Path, job: TrainJob, attempt: int
     ) -> _Attempt:
         job_file = work / f"{attempt}-{JOB_NAME}"
-        job_file.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+        job_file.write_text(job.to_json(), encoding="utf-8")
         out = f"/recon/attempt-{attempt}"
         code = worker.run(
             _TRAIN_MODULE,
@@ -338,6 +351,10 @@ class ReconStage(Stage):
         )
         if result.curve:  # only with eval_at (make bench): held-out quality during training
             ctx.metrics["curve"] = [point.model_dump() for point in result.curve]
+        if result.variants:  # only with eval_variants (make bench, KAN-96): phone scenes
+            ctx.metrics["variants"] = [variant.model_dump() for variant in result.variants]
+        if result.variants_error:
+            ctx.metrics["variants_error"] = result.variants_error
         ctx.metrics.setdefault("oom_retry", False)
         held, train = result.psnr_db, result.train_psnr_db
         if held is not None and train is not None and train - held > cfg.overfit_warn_gap_db:

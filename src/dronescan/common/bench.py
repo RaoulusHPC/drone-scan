@@ -22,6 +22,9 @@ previous run of the same profile on the same GPU.
   (``gpu_fp32_tflops``); the report marks it as an estimate.
 * Training curve: ``--eval-at`` sets ``splat.eval_at``, so one training run yields the held-out
   PSNR/SSIM at several iteration counts.
+* Phone scenes (KAN-96): ``--variants sh1,sh3,op0.002-sh2`` sets ``splat.eval_variants``; the
+  trainer measures the held-out PSNR/SSIM of each scene as stage ``compress`` would write it
+  (SPZ-quantised). ``--gaussians`` overrides the training cap ``splat.max_gaussians``.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ from dronescan.common import error_catalog as catalog
 from dronescan.common.config import ProfileError, load_settings
 from dronescan.common.progress import progress_file, read_progress
 from dronescan.common.stage import MANIFEST_NAME, Manifest, load_manifest
+from dronescan.recon.job import RAW_FIELDS, SceneVariant, VariantEvaluation
 from dronescan.server.eta import (
     REPLAY_TOLERANCE,
     EtaTrace,
@@ -266,6 +270,9 @@ class RoomResult(BaseModel):
     search_top3_ratio: float | None = None
     search_seconds: float | None = None
     curve: list[dict[str, Any]] = []
+    variants: list[VariantEvaluation] = []  # phone scenes (KAN-96)
+    variants_error: str | None = None
+    oom_retry: bool = False  # recon trained again with the smaller oom_retry_* values
     eta_trace: EtaTrace | None = None  # progress over time, numbers only (KAN-93)
     eta_max_deviation: float | None = None  # replayed remaining time, from 25 % on
     # capture quality ampel of ingest (KAN-99); the bench always processes red rooms anyway
@@ -287,6 +294,8 @@ class BenchRun(BaseModel):
     vram_limit_gb: float | None
     eval_at: list[int] = []
     iterations: int | None = None
+    max_gaussians: int | None = None  # training cap override (KAN-96)
+    variants: list[SceneVariant] = []
     rooms: list[RoomResult] = []
 
 
@@ -362,6 +371,13 @@ def collect(scan: Path, result: RoomResult, seconds: dict[str, float]) -> RoomRe
         result.iterations = _integer(m, "iterations")
         result.gaussians_trained = _integer(m, "gaussians")
         result.curve = list(m.get("curve", []))
+        result.oom_retry = m.get("oom_retry") is True
+        error = m.get("variants_error")
+        result.variants_error = error if isinstance(error, str) else None
+        try:
+            result.variants = [VariantEvaluation.model_validate(v) for v in m.get("variants", [])]
+        except ValidationError:
+            log.warning("bench_variants_unreadable")
     if (compress := manifests.get("compress")) is not None:
         m = compress.metrics
         result.gaussians_out = _integer(m, "gaussians_out")
@@ -537,6 +553,8 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
         lines.append(f"- Trainingsiterationen (Override): {run.iterations}")
     if run.eval_at:
         lines.append(f"- Zwischenauswertungen bei: {', '.join(map(str, run.eval_at))}")
+    if run.max_gaussians is not None:
+        lines.append(f"- Gaussian-Grenze im Training (Override): {run.max_gaussians:,}")
     lines.append(
         f"- Vergleich mit Lauf {previous.run_id} (Werte in Klammern: Differenz)"
         if previous
@@ -647,12 +665,51 @@ def to_markdown(run: BenchRun, quality: Quality, previous: BenchRun | None) -> s
                     f"| {r.id} | {point.get('step')} | {point.get('psnr_db')} "
                     f"| {point.get('ssim')} | {point.get('gaussians')} | {point.get('seconds')} |"
                 )
+    lines += variant_lines(run)
     return "\n".join(lines) + "\n"
 
 
+def variant_lines(run: BenchRun) -> list[str]:
+    """Report section of the phone scenes (KAN-96); empty without ``--variants``."""
+    rooms = [r for r in run.rooms if r.variants or r.variants_error]
+    if not rooms:
+        return []
+    settings = {v.name: v for v in run.variants}
+    lines = [
+        "",
+        "## Handy-Szenen (Holdout nach SPZ-Quantisierung, KAN-96)",
+        "",
+        "Δ dB: Unterschied zum trainierten Modell (PLY, volles SH). Unterschiede unter etwa "
+        "0,3 dB liegen im Rauschen (ADR-0015).",
+        "",
+        "| Raum | Variante | Opazität ≥ | Grenze | SH | Gaussians | SPZ MiB | PSNR dB | Δ dB "
+        "| SSIM |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    notes = []
+    for r in rooms:
+        if r.oom_retry:
+            notes.append(
+                f"- {r.id}: Training mit den kleineren OOM-Ersatzwerten wiederholt, die "
+                "Gaussian-Grenze oben gilt für diesen Raum nicht."
+            )
+        if r.variants_error:
+            notes.append(f"- {r.id}: Messung abgebrochen ({r.variants_error}).")
+        for v in r.variants:
+            s = settings.get(v.name)
+            delta = NA if r.psnr_db is None else f"{v.psnr_db - r.psnr_db:+.2f}"
+            lines.append(
+                f"| {r.id} | {v.name} | {s.min_opacity if s else NA} "
+                f"| {f'{s.max_gaussians:,}' if s else NA} | {s.sh_degree if s else NA} "
+                f"| {v.gaussians:,} | {v.spz_bytes / MIB:.1f} | {v.psnr_db:.2f} | {delta} "
+                f"| {v.ssim:.3f} |"
+            )
+    return lines + ([""] + notes if notes else [])
+
+
 def find_previous(out: Path, run: BenchRun) -> BenchRun | None:
-    """The newest earlier comparable run: same profile, GPU (name), iteration override and
-    config version (eval_at only measures, so it may differ)."""
+    """The newest earlier comparable run: same profile, GPU (name), iteration and Gaussian cap
+    overrides and config version (eval_at and variants only measure, so they may differ)."""
     candidates: list[BenchRun] = []
     for path in out.glob("*/bench.json"):
         try:
@@ -662,8 +719,14 @@ def find_previous(out: Path, run: BenchRun) -> BenchRun | None:
         if (
             other.run_id != run.run_id
             and other.started < run.started
-            and (other.profile, other.gpu_name, other.iterations, other.config_version)
-            == (run.profile, run.gpu_name, run.iterations, run.config_version)
+            and (
+                other.profile,
+                other.gpu_name,
+                other.iterations,
+                other.max_gaussians,
+                other.config_version,
+            )
+            == (run.profile, run.gpu_name, run.iterations, run.max_gaussians, run.config_version)
         ):
             candidates.append(other)
     return max(candidates, key=lambda r: r.started, default=None)
@@ -676,15 +739,69 @@ def _cli(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[st
 
 
 def stage_environment(
-    room: Room, eval_at: list[int], iterations: int | None, lock_timeout_s: int
+    room: Room,
+    eval_at: list[int],
+    iterations: int | None,
+    lock_timeout_s: int,
+    max_gaussians: int | None = None,
+    variants: list[SceneVariant] | None = None,
 ) -> dict[str, str]:
     env = {f"DRONESCAN_SPLAT__{k.upper()}": str(v) for k, v in room.overrides.items()}
     env["DRONESCAN_GPU__LOCK_TIMEOUT_S"] = str(lock_timeout_s)
     if iterations is not None:
         env["DRONESCAN_SPLAT__MAX_ITERATIONS"] = str(iterations)
+    if max_gaussians is not None:
+        env["DRONESCAN_SPLAT__MAX_GAUSSIANS"] = str(max_gaussians)
     if eval_at:
         env["DRONESCAN_SPLAT__EVAL_AT"] = json.dumps(eval_at)
+    if variants:
+        env["DRONESCAN_SPLAT__EVAL_VARIANTS"] = json.dumps([v.model_dump() for v in variants])
     return env
+
+
+def parse_variants(text: str, profile: str) -> list[SceneVariant]:
+    """``sh3,op0.002-sh2,cap1000000-sh1,raw-sh3``: phone scenes; unnamed values come from the
+    ``compress`` settings of ``profile``. ``raw`` skips the SPZ quantisation, ``rawpos``,
+    ``rawsh`` ... only that of one attribute (diagnosis), ``bits8`` sets the SH precision. The
+    spec is the variant's name; ``-`` separates its parts, so opacities are decimals (op0.001,
+    not op1e-3)."""
+    try:
+        base = load_settings(profile).compress
+    except (ProfileError, ValueError) as exc:
+        raise BenchError(f"Profil {profile} nicht ladbar.", "bench.room_failed") from exc
+    keys = {"sh": "sh_degree", "op": "min_opacity", "cap": "max_gaussians"}
+    variants: list[SceneVariant] = []
+    for spec in (part.strip() for part in text.split(",")):
+        if not spec:
+            continue
+        values: dict[str, Any] = base.model_dump()
+        for token in spec.split("-"):
+            if token.startswith("raw"):  # diagnosis: attributes without SPZ quantisation
+                attribute = token[len("raw") :]
+                if attribute and attribute not in RAW_FIELDS:
+                    raise BenchError(
+                        f"Variante {spec}: unbekannter Teil {token}.", "bench.invalid_variants"
+                    )
+                values.setdefault("raw", [])
+                values["raw"] += [attribute] if attribute else list(RAW_FIELDS)
+                continue
+            if token.startswith("bits"):  # SH precision of all degrees, e.g. bits8
+                values["sh1_bits"] = values["sh_rest_bits"] = token[len("bits") :]
+                continue
+            prefix = next((p for p in keys if token.startswith(p)), None)
+            if prefix is None:
+                raise BenchError(
+                    f"Variante {spec}: unbekannter Teil {token}.", "bench.invalid_variants"
+                )
+            values[keys[prefix]] = token[len(prefix) :]
+        try:
+            variants.append(SceneVariant(name=spec, **values))
+        except ValidationError as exc:
+            raise BenchError(f"Variante {spec} ungültig.", "bench.invalid_variants") from exc
+    names = [v.name for v in variants]
+    if len(set(names)) != len(names):
+        raise BenchError("Varianten doppelt.", "bench.invalid_variants")
+    return variants
 
 
 class ProgressRecorder:
@@ -850,6 +967,10 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
     parser.add_argument("--profile", default=None)
     parser.add_argument("--eval-at", default="", help="e.g. 3000,5000,7500 (training curve)")
     parser.add_argument("--iterations", type=int, default=None, help="splat.max_iterations")
+    parser.add_argument("--gaussians", type=int, default=None, help="splat.max_gaussians")
+    parser.add_argument(
+        "--variants", default="", help="phone scenes, e.g. sh1,sh3,op0.002-sh2 (KAN-96)"
+    )
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--keep", action="store_true", help="keep the scans (large)")
     args = parser.parse_args(argv)
@@ -867,6 +988,8 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
                 f"Unbekannte Raum-Ids: {', '.join(sorted(wanted - {r.id for r in rooms}))}.",
                 "bench.room_failed",
             )
+        profile = args.profile or config.profile
+        variants = parse_variants(args.variants, profile)
         gpu_name = require_free_gpu(gpu_index, config, smi)
     except BenchError as exc:
         print(f"Benchmark abgebrochen ({exc.code}): {exc}", file=sys.stderr)
@@ -882,10 +1005,12 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
         gpu_name=gpu_name,
         gpu_factor=target_factor(gpu_name, config),
         config_version=config.version,
-        profile=args.profile or config.profile,
+        profile=profile,
         vram_limit_gb=float(limit) if limit else None,
         eval_at=_ints(args.eval_at),
         iterations=args.iterations,
+        max_gaussians=args.gaussians,
+        variants=variants,
     )
     out: Path = args.out or root / OUT_DEFAULT
     run_dir = out / run.run_id
@@ -906,7 +1031,14 @@ def main(argv: list[str] | None = None, cli: Runner = _cli, smi: Runner = _run) 
             break
         log.info("bench_room_started", room=room.id, category=room.category)
         work = run_dir / "rooms" / room.id
-        env = stage_environment(room, run.eval_at, run.iterations, config.gpu_lock_timeout_s)
+        env = stage_environment(
+            room,
+            run.eval_at,
+            run.iterations,
+            config.gpu_lock_timeout_s,
+            run.max_gaussians,
+            run.variants,
+        )
         result = run_room(root, room, work, run.profile, env, cli)
         if result.eta_trace is not None:
             result.eta_trace.gpu = gpu_name

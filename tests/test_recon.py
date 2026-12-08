@@ -34,7 +34,7 @@ from dronescan.common.stage import (
     StageResult,
     run_stage,
 )
-from dronescan.recon.job import TrainJob
+from dronescan.recon.job import SceneVariant, TrainJob, TrainResult, VariantEvaluation
 from dronescan.recon.scene import (
     SceneError,
     View,
@@ -672,10 +672,12 @@ def test_cli_command_uses_environment_overrides(
 def test_worker_image_tag_matches_compose() -> None:
     """Given compose.yaml,
     When the stage starts the worker,
-    Then it uses the same image tag as `docker compose build worker`.
+    Then it uses the same image tag as `docker compose build worker`, also as the default of
+    `worker_image` (DRONESCAN_WORKER_IMAGE only for a bench of a branch build, KAN-96).
     """
     compose = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
     assert compose["services"]["worker"]["image"] == WORKER_IMAGE
+    assert load_settings().worker_image == WORKER_IMAGE
 
 
 def test_sampler_sums_only_the_containers_processes(
@@ -932,3 +934,112 @@ def test_eval_at_reports_the_quality_curve_without_invalidating_the_cache(
     assert TrainJob.model_validate(run["job"]).eval_at == [5000, 10000]
     assert result.manifest.metrics["curve"] == curve
     assert recon(scan).skipped
+
+
+# ---------- KAN-96: phone scenes measured after training ----------
+
+
+def test_eval_variants_reach_the_trainer_and_the_manifest_without_invalidating_the_cache(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given a bench override splat.eval_variants with two phone scenes
+    When the stage runs
+    Then the trainer gets both variants, their held-out values land in the manifest, and a
+    former result without variants stays a cache hit (they only measure)."""
+    variants = [
+        SceneVariant(name="sh1", min_opacity=0.005, max_gaussians=1_500_000, sh_degree=1),
+        SceneVariant(name="op0.002-sh3", min_opacity=0.002, max_gaussians=1_500_000, sh_degree=3),
+    ]
+    measured = [
+        {"name": "sh1", "gaussians": 900, "spz_bytes": 4000, "psnr_db": 24.1, "ssim": 0.8},
+        {"name": "op0.002-sh3", "gaussians": 950, "spz_bytes": 9000, "psnr_db": 24.9, "ssim": 0.82},
+    ]
+    docker.trainer((0, {"variants": measured}))
+
+    result = recon(scan, with_splat(eval_variants=variants))
+
+    [run] = docker.jobs()
+    assert TrainJob.model_validate(run["job"]).eval_variants == variants
+    assert "eval_variants" not in result.manifest.params
+    assert result.manifest.metrics["variants"] == measured
+    assert recon(scan).skipped
+
+
+def test_without_eval_variants_the_manifest_has_none(scan: Path, docker: FakeDocker) -> None:
+    """Given the profile default (no variants)
+    When the stage runs
+    Then the job has none and the manifest has no variants key."""
+    result = recon(scan)
+
+    [run] = docker.jobs()
+    assert TrainJob.model_validate(run["job"]).eval_variants == []
+    assert "variants" not in result.manifest.metrics
+
+
+# ---------- KAN-96: the shared worker image stays compatible in both directions ----------
+
+CONTRACT_0_1_0 = json.loads((ROOT / "tests" / "golden" / "train_contract_0.1.0.json").read_text())
+
+
+def test_a_normal_job_uses_only_fields_the_shared_image_knows(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given the profile defaults (no eval_variants)
+    When the stage writes job.json
+    Then it holds only fields of the 0.1.0 contract: an image built before KAN-96
+    (extra="forbid") still reads it."""
+    recon(scan)
+
+    [run] = docker.jobs()
+    assert set(run["job"]) <= set(CONTRACT_0_1_0["TrainJob"])
+
+
+def test_a_normal_result_uses_only_fields_the_shared_host_knows() -> None:
+    """Given a trainer result without phone scenes
+    When metrics.json is written
+    Then it holds only fields of the 0.1.0 contract (a host on main rejected `variants: []`
+    and failed two jobs with recon.prepare_failed); measured variants are written."""
+    result = TrainResult(ok=True, vram_limit_gb=5.0, psnr_db=25.0)
+    assert set(json.loads(result.to_json())) <= set(CONTRACT_0_1_0["TrainResult"])
+
+    measured = result.model_copy(
+        update={
+            "variants": [
+                VariantEvaluation(name="sh1", gaussians=1, spz_bytes=1, psnr_db=1.0, ssim=0.5)
+            ]
+        }
+    )
+    assert "variants" in json.loads(measured.to_json())
+    assert "variants_error" not in json.loads(measured.to_json())
+    assert TrainResult.model_validate_json(measured.to_json()) == measured
+
+
+def test_a_bench_image_tag_trains_with_that_image_and_its_own_cache_key(
+    scan: Path, docker: FakeDocker
+) -> None:
+    """Given `make bench WORKER_IMAGE=drone-scan/worker:kan96` (a branch build, KAN-96)
+    When the stage runs
+    Then the trainer runs in that image, and its result is no cache hit for the default image
+    (whose cache key stays as before)."""
+    settings = load_settings().model_copy(update={"worker_image": "drone-scan/worker:kan96"})
+
+    result = recon(scan, settings)
+
+    [run] = [call for call in docker.calls() if "drone-scan/worker:kan96" in call]
+    assert WORKER_IMAGE not in run
+    assert result.manifest.params["worker_image"] == "drone-scan/worker:kan96"
+    assert result.manifest.metrics["worker_image"] == "drone-scan/worker:kan96"
+    assert "worker_image" not in ReconStage().params(load_settings())
+    assert not recon(scan).skipped
+
+
+def test_variant_defaults_are_the_reference_sh_bits() -> None:
+    """Given the SPZ encoder, the compress settings and the variant contract
+    When their SH bit defaults are compared
+    Then all three are the reference 5/4 bits (job.py may not import the encoder)."""
+    from dronescan.export.spz import SH1_BITS, SH_REST_BITS
+
+    variant = SceneVariant(name="sh1", min_opacity=0.005, max_gaussians=1, sh_degree=1)
+    compress_cfg = load_settings().compress
+    assert (variant.sh1_bits, variant.sh_rest_bits) == (SH1_BITS, SH_REST_BITS) == (5, 4)
+    assert (compress_cfg.sh1_bits, compress_cfg.sh_rest_bits) == (SH1_BITS, SH_REST_BITS)

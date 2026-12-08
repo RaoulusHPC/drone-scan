@@ -27,7 +27,10 @@ FRACTIONAL_BITS = 12  # position resolution 1/4096 m, range ±2048 m
 _HEADER = struct.Struct("<IIIBBBB")
 _COLOR_SCALE = 0.15  # SH DC -> uint8 as in the reference implementation
 _SCALE_OFFSET, _SCALE_STEP = 10.0, 16.0  # log scale -> uint8
-_SH1_BUCKET, _SH_REST_BUCKET = 8, 16  # 5 bits for degree 1, 4 bits for higher degrees
+# Bits per SH coefficient as in the reference encoder: 5 for degree 1, 4 for higher degrees.
+# Only the encoder rounds to them; every reader decodes (x - 128) / 128, so up to 8 bits stay
+# standard SPZ version 2 (KAN-96: 4 bits cost ~2 dB held-out PSNR at SH degree 3).
+SH1_BITS, SH_REST_BITS = 5, 4
 _SH_DEGREE1 = 3  # coefficients of degree 1
 _GZIP_LEVEL = 9
 
@@ -67,8 +70,11 @@ def _quantize_sh(values: NDArray[np.float32], bucket: int) -> NDArray[np.uint8]:
     return np.clip(q, 0, 255).astype(np.uint8)
 
 
-def encode(splats: Splats) -> bytes:
-    """SPZ file content (gzip, deterministic) for splats in the COLMAP frame."""
+def encode(splats: Splats, sh1_bits: int = SH1_BITS, sh_rest_bits: int = SH_REST_BITS) -> bytes:
+    """SPZ file content (gzip, deterministic) for splats in the COLMAP frame; ``*_bits``: SH
+    precision of degree 1 and of the higher degrees (1-8)."""
+    if not (1 <= sh1_bits <= 8 and 1 <= sh_rest_bits <= 8):
+        raise ValueError("SH bits must be between 1 and 8")
     rub = to_rub(splats)
     count, rest = len(rub), rub.sh_rest.shape[1]
 
@@ -86,8 +92,8 @@ def encode(splats: Splats) -> bytes:
     rotations = _to_uint8(quats[:, 1:] * sign * 127.5 + 127.5)
 
     sh = np.empty((count, rest, 3), dtype=np.uint8)
-    sh[:, :_SH_DEGREE1] = _quantize_sh(rub.sh_rest[:, :_SH_DEGREE1], _SH1_BUCKET)
-    sh[:, _SH_DEGREE1:] = _quantize_sh(rub.sh_rest[:, _SH_DEGREE1:], _SH_REST_BUCKET)
+    sh[:, :_SH_DEGREE1] = _quantize_sh(rub.sh_rest[:, :_SH_DEGREE1], 1 << (8 - sh1_bits))
+    sh[:, _SH_DEGREE1:] = _quantize_sh(rub.sh_rest[:, _SH_DEGREE1:], 1 << (8 - sh_rest_bits))
 
     header = _HEADER.pack(MAGIC, VERSION, count, rub.sh_degree, FRACTIONAL_BITS, 0, 0)
     body = b"".join(
@@ -96,9 +102,11 @@ def encode(splats: Splats) -> bytes:
     return gzip.compress(header + body, compresslevel=_GZIP_LEVEL, mtime=0)
 
 
-def write_spz(path: Path, splats: Splats) -> int:
+def write_spz(
+    path: Path, splats: Splats, sh1_bits: int = SH1_BITS, sh_rest_bits: int = SH_REST_BITS
+) -> int:
     """Write ``path`` atomically; returns the file size in bytes."""
-    data = encode(splats)
+    data = encode(splats, sh1_bits, sh_rest_bits)
     tmp = path.with_suffix(".tmp")
     tmp.write_bytes(data)
     tmp.replace(path)
